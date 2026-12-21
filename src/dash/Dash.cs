@@ -739,12 +739,236 @@ namespace RoomfillDash
             // keys
             f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
             f.W(" MODES  ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "   "); }
+            foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" }, new[] { "T", "speaker test" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
             bool webOn = c.Web != null && c.Web.Running;
             foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "to TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
+            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
+            return f.Lines;
+        }
+
+        static void SpkBox(Fb f, string name, SpeakerTestSnapshot st)
+        {
+            string res = "";
+            if (st != null && st.Results != null)
+            {
+                var found = st.Results.FirstOrDefault(r => r.Expected == name);
+                if (found != null) res = found.Result;
+            }
+            bool isCur = st != null && st.Active && st.Current == name;
+            string tag = isCur ? (st.Playing ? " >" + name + "< " : " [" + name + "] ") : ("  " + name + "  ");
+            Col col = isCur ? Col.UpOn : res == "ok" ? Col.Green : res == "wrong" ? Col.Yellow : res == "silent" ? Col.Red : Col.DarkGray;
+            f.W(tag.PadRight(7), col);
+        }
+
+        static void DrawRoomDiagram(Fb f, SpeakerTestSnapshot st, int W)
+        {
+            bool is71 = st != null && st.LayoutCh == 8;
+            int bw = 45;
+            int pad = Math.Max(2, (W - bw) / 2);
+
+            f.Pad(pad); f.W(Glyph.TL + Glyph.Rep(Glyph.H, bw - 2) + Glyph.TR, Col.DarkGray); f.NL();
+            // front row: FL  C  FR
+            f.Pad(pad); f.W(Glyph.V + "      ", Col.DarkGray);
+            SpkBox(f, "FL", st); f.W("     "); SpkBox(f, "C", st); f.W("     "); SpkBox(f, "FR", st);
+            f.W("      " + Glyph.V, Col.DarkGray); f.NL();
+            // sub row: LFE
+            f.Pad(pad); f.W(Glyph.V + "                  ", Col.DarkGray);
+            SpkBox(f, "LFE", st);
+            f.W("                  " + Glyph.V, Col.DarkGray); f.NL();
+            // spacer
+            f.Pad(pad); f.W(Glyph.V + new string(' ', bw - 2) + Glyph.V, Col.DarkGray); f.NL();
+            if (is71)
+            {
+                // middle row: SL  (you)  SR
+                f.Pad(pad); f.W(Glyph.V + "  ", Col.DarkGray);
+                SpkBox(f, "SL", st); f.W("         ( you )         ", Col.White); SpkBox(f, "SR", st);
+                f.W("  " + Glyph.V, Col.DarkGray); f.NL();
+                f.Pad(pad); f.W(Glyph.V + new string(' ', bw - 2) + Glyph.V, Col.DarkGray); f.NL();
+                // back row: BL  BR
+                f.Pad(pad); f.W(Glyph.V + "        ", Col.DarkGray);
+                SpkBox(f, "BL", st); f.W("             "); SpkBox(f, "BR", st);
+                f.W("        " + Glyph.V, Col.DarkGray); f.NL();
+            }
+            else
+            {
+                // listener row
+                f.Pad(pad); f.W(Glyph.V + "                  ( you )                  " + Glyph.V, Col.White); f.NL();
+                f.Pad(pad); f.W(Glyph.V + new string(' ', bw - 2) + Glyph.V, Col.DarkGray); f.NL();
+                // rear row: SL  SR
+                f.Pad(pad); f.W(Glyph.V + "        ", Col.DarkGray);
+                SpkBox(f, "SL", st); f.W("             "); SpkBox(f, "SR", st);
+                f.W("        " + Glyph.V, Col.DarkGray); f.NL();
+            }
+            f.Pad(pad); f.W(Glyph.BL + Glyph.Rep(Glyph.H, bw - 2) + Glyph.BR, Col.DarkGray); f.NL();
+        }
+
+        public static List<SpeakerChannel> PickCandidates(SpeakerTestSnapshot st)
+        {
+            if (st == null || st.Channels == null) return new List<SpeakerChannel>();
+            return st.Channels.Where(ch => ch.Name != st.Current).ToList();
+        }
+
+        public static List<List<Seg>> BuildSpeakerTest(SpeakerTestSnapshot st, bool picking, int pickIdx, bool webOn, string version, string msg, int W)
+        {
+            var f = new Fb();
+            if (st == null) st = new SpeakerTestSnapshot();
+            string phase = st.Phase ?? "idle";
+            Col pcol = phase == "playing" || phase == "done" ? Col.Green : phase == "waiting" ? Col.Cyan : phase == "starting" ? Col.Yellow : phase == "aborted" ? Col.Yellow : phase == "error" ? Col.Red : Col.DarkGray;
+            string title = " ROOMFILL " + (version ?? "") + "  SPEAKER TEST ";
+            string now = DateTime.Now.ToString("HH:mm:ss");
+            string ptxt = phase.ToUpperInvariant();
+            int rightLen = 3 + ptxt.Length + 2 + now.Length + 1;
+            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
+            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length - rightLen)), Col.DarkGray);
+            f.W(" " + Glyph.On + " ", pcol); f.W(ptxt + "  " + now + " ", Col.White); f.W(Glyph.TR, Col.DarkGray); f.NL();
+            f.NL();
+
+            if (phase == "idle" || phase == "error")
+            {
+                if (!string.IsNullOrEmpty(st.Error))
+                {
+                    foreach (string l in Wrap("ERROR: " + st.Error, W - 4, 7)) { f.W("  " + l, Col.Red); f.NL(); }
+                    f.NL();
+                }
+                f.W("  Plays pink noise at -30 dBFS RMS (LFE: 30-120 Hz), 2.0 s per speaker + 0.5 s gap.", Col.White); f.NL();
+                f.W("  Switches Roomfill to off first so upmixing won't redistribute tones, then restores it.", Col.DarkGray); f.NL();
+                f.NL();
+                Title(f, "PREFLIGHT CHECKS", W);
+                if (st.PreflightOk)
+                {
+                    f.W("  " + Glyph.On + " Ready: TV is default output, 5.1/7.1 layout, no active app audio.", Col.Green); f.NL();
+                }
+                else
+                {
+                    foreach (string iss in st.PreflightIssues)
+                    {
+                        foreach (string l in Wrap(Glyph.Warn + " " + iss, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
+                    }
+                }
+                f.NL();
+                DrawRoomDiagram(f, st, W);
+                f.NL();
+                f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
+                f.W(" ", Col.DarkGray); f.W("[Enter]", Col.Cyan); f.W(" start test   ");
+                if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
+                f.W("[Esc]/[Q]", Col.Cyan); f.W(" back to dashboard"); f.NL();
+                if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
+                return f.Lines;
+            }
+
+            if (phase == "starting")
+            {
+                f.W("  Switching Roomfill to off before playing test tones...", Col.Yellow); f.NL();
+                f.W("  (Previous mode: " + st.PrevMode + ", restored when finished or aborted.)", Col.DarkGray); f.NL();
+                f.NL();
+                DrawRoomDiagram(f, st, W);
+                f.NL();
+                f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
+                f.W(" ", Col.DarkGray); f.W("[Esc]", Col.Cyan); f.W(" abort"); f.NL();
+                if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
+                return f.Lines;
+            }
+
+            if (phase == "playing" || phase == "waiting")
+            {
+                // progress strip
+                f.W("  Step " + (st.Index + 1) + "/" + st.Total + "   ", Col.White);
+                for (int i = 0; i < st.Channels.Count; i++)
+                {
+                    string nm = st.Channels[i].Name;
+                    if (i == st.Index) f.W("[" + Glyph.Arrow + nm + "] ", Col.Cyan);
+                    else if (i < st.Results.Count)
+                    {
+                        string res = st.Results[i].Result;
+                        f.W("[" + nm + ":" + (res == "ok" ? "ok" : res == "wrong" ? "!" : "-") + "] ", res == "ok" ? Col.Green : res == "wrong" ? Col.Yellow : Col.Red);
+                    }
+                    else f.W("[" + nm + "] ", Col.DarkGray);
+                }
+                f.NL();
+                f.NL();
+                DrawRoomDiagram(f, st, W);
+                f.NL();
+                string big = (st.CurrentLabel ?? st.Current).ToUpperInvariant() + "  (" + st.Current + ")";
+                int bpad = Math.Max(2, (W - big.Length) / 2);
+                f.Pad(bpad); f.W(big, st.Playing ? Col.Green : Col.White); f.NL();
+                string sub = st.Playing ? "Playing -30 dBFS pink noise (2.0 s)..." : "Did you hear it from the right place?";
+                int spad = Math.Max(2, (W - sub.Length) / 2);
+                f.Pad(spad); f.W(sub, st.Playing ? Col.Yellow : Col.Cyan); f.NL();
+                f.NL();
+
+                if (picking)
+                {
+                    var cands = PickCandidates(st);
+                    f.W("  Where did you actually hear " + st.Current + "?  ", Col.Yellow);
+                    f.NL(); f.W("  ");
+                    for (int i = 0; i < cands.Count; i++)
+                    {
+                        bool sel = i == pickIdx;
+                        string lbl = " " + (i + 1) + ":" + cands[i].Name + " ";
+                        f.W(lbl, sel ? Col.UpOn : Col.White);
+                        f.W(" ");
+                    }
+                    f.NL();
+                }
+                else if (webOn)
+                {
+                    f.W("  Phone companion can answer too (same step stays in sync).  [P] QR", Col.DarkGray); f.NL();
+                }
+                f.NL();
+                f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
+                if (picking)
+                {
+                    f.W(" ", Col.DarkGray); f.W("[Left/Right or 1-7]", Col.Cyan); f.W(" select   "); f.W("[Enter]", Col.Cyan); f.W(" confirm   "); f.W("[Esc]/[X]", Col.Cyan); f.W(" cancel"); f.NL();
+                }
+                else
+                {
+                    f.W(" ", Col.DarkGray); f.W("[Enter]", Col.Cyan); f.W(" heard it there   "); f.W("[X]", Col.Cyan); f.W(" wrong place   ");
+                    f.W("[S]", Col.Cyan); f.W(" silent   "); f.W("[R]", Col.Cyan); f.W(" repeat   "); f.W("[Esc]", Col.Cyan); f.W(" abort"); f.NL();
+                }
+                if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
+                return f.Lines;
+            }
+
+            // done or aborted
+            DrawRoomDiagram(f, st, W);
+            f.NL();
+            string headline = phase == "aborted" ? "TEST ABORTED" : (st.Summary.Length > 0 ? st.Summary : "TEST COMPLETE");
+            foreach (string l in Wrap(headline, W - 4, 2)) { f.W("  " + l, phase == "aborted" ? Col.Yellow : st.Results.All(r => r.Result == "ok") && st.Results.Count > 0 ? Col.Green : Col.Yellow); f.NL(); }
+            if (st.PrevMode != "off")
+                f.W("  Previous mode (" + st.PrevMode + "): " + (st.ModeRestored ? "restored." : "restoring..."), Col.DarkCyan); f.NL();
+            f.NL();
+            if (st.Results.Count > 0)
+            {
+                Title(f, "RESULTS", W);
+                foreach (var r in st.Results)
+                {
+                    Col rc = r.Result == "ok" ? Col.Green : r.Result == "wrong" ? Col.Yellow : Col.Red;
+                    string line = r.Expected.PadRight(4) + " " + r.Result + (r.Result == "wrong" ? " -> heard at " + r.HeardAt : "");
+                    f.W("  " + line, rc); f.W("  (" + r.By + " " + r.At + ")", Col.DarkGray); f.NL();
+                }
+                f.NL();
+            }
+            if (st.Fixes.Count > 0)
+            {
+                Title(f, "SUGGESTED FIXES", W);
+                foreach (string fx in st.Fixes)
+                {
+                    foreach (string l in Wrap("- " + fx, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
+                }
+                f.NL();
+            }
+            if (!string.IsNullOrEmpty(st.ReportPath))
+            {
+                f.W("  Saved: " + st.ReportPath, Col.DarkGray); f.NL();
+            }
+            f.NL();
+            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
+            f.W(" ", Col.DarkGray); f.W("[R]/[Enter]", Col.Cyan); f.W(" run again   ");
+            if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
+            f.W("[Esc]/[Q]/[T]", Col.Cyan); f.W(" back to dashboard"); f.NL();
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
         }
@@ -850,6 +1074,10 @@ namespace RoomfillDash
         static bool stats, forceWeb;
         static int webPort = 47621;
         static WebServer web;
+        static volatile Ctx latestCtx;
+        static SpeakerTestController speakerTest;
+        static readonly List<Tuple<string, Col>> spkEvents = new List<Tuple<string, Col>>();
+        static readonly object spkEvGate = new object();
 
         public static int Main(string[] args)
         {
@@ -921,6 +1149,7 @@ namespace RoomfillDash
         static string StartWeb()
         {
             if (web == null) web = new WebServer(webPort);
+            if (speakerTest != null) web.Router.AttachSpeakerTest(speakerTest);
             if (web.Running) return "phone web already running: " + web.Url;
             string err;
             if (!web.Start(out err)) return "phone web failed: " + err;
@@ -929,6 +1158,25 @@ namespace RoomfillDash
         static void StopWeb()
         {
             if (web != null) { web.Stop(); web = null; }
+        }
+        static bool SetModeSync(string mode)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" " + mode + " -Quiet")
+                { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+                using (var p = Process.Start(psi))
+                {
+                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return false; }
+                    keeper.Soon();
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+        static void QueueSpkEvent(string text, Col c)
+        {
+            lock (spkEvGate) spkEvents.Add(Tuple.Create(text, c));
         }
 
         static double dgCpu = -1, dgAt; static string dgText = "-"; static DateTime dgNext = DateTime.MinValue;
@@ -1013,7 +1261,10 @@ namespace RoomfillDash
             Console.CursorVisible = false; Console.Clear();
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
-            bool qrView = false;
+            bool qrView = false, testView = false, pickingWrong = false;
+            int pickIdx = 0;
+            string lastSpkKey = "";
+            speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data);
             var clock = Stopwatch.StartNew(); int frames = 0;
             if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
             if (forceWeb || string.Equals(Setting("companion", "off"), "on", StringComparison.OrdinalIgnoreCase))
@@ -1031,6 +1282,15 @@ namespace RoomfillDash
                     string done = JobDone(); if (done != null) { msg = done; msgUntil = DateTime.Now.AddSeconds(6); }
                     if (job == null && DateTime.Now > msgUntil) msg = "";
                     var c = Gather();
+                    latestCtx = c;
+                    lock (spkEvGate)
+                    {
+                        foreach (var se in spkEvents) dash.AddEvent(se.Item1, se.Item2);
+                        spkEvents.Clear();
+                    }
+                    var spkSnap = speakerTest.Snapshot();
+                    string spkKey = spkSnap.Phase + ":" + spkSnap.Index;
+                    if (spkKey != lastSpkKey) { pickingWrong = false; pickIdx = 0; lastSpkKey = spkKey; }
                     if (web != null && web.Running)
                     {
                         Tuple<string, Col> ev;
@@ -1054,9 +1314,14 @@ namespace RoomfillDash
                             }
                         }
                         bool tgtAct = c.Au != null && c.Au.Target != null && c.Au.Target.Active;
-                        web.Router.UpdateState(Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web), c.Mode, c.AiInstalled, tgtAct);
+                        web.Router.UpdateState(Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web, spkSnap), c.Mode, c.AiInstalled, tgtAct);
                     }
-                    var frame = qrView ? Dashboard.BuildQrModal(c.Web, msg, W) : dash.Build(c, msg, W, maxEv); frames++;
+                    string showMsg = (!testView && !qrView && spkSnap.Active && string.IsNullOrEmpty(msg)) ? "speaker test running  [T] open" : msg;
+                    bool webRunning = web != null && web.Running;
+                    var frame = qrView ? Dashboard.BuildQrModal(c.Web, showMsg, W)
+                              : testView ? Dashboard.BuildSpeakerTest(spkSnap, pickingWrong, pickIdx, webRunning, c.Version, showMsg, W)
+                              : dash.Build(c, showMsg, W, maxEv);
+                    frames++;
                     if (vt) Screen.Vt(frame, W); else Screen.Plain(frame, W, true, true);
                     var until = DateTime.Now.AddMilliseconds(250);
                     ConsoleKeyInfo? key = null;
@@ -1069,6 +1334,99 @@ namespace RoomfillDash
                         if (ch == 'w') { StopWeb(); qrView = false; msg = "phone web stopped"; msgUntil = DateTime.Now.AddSeconds(6); Console.Clear(); }
                         continue;
                     }
+                    if (testView)
+                    {
+                        msgUntil = DateTime.Now.AddSeconds(6);
+                        if (spkSnap.Phase == "idle" || spkSnap.Phase == "error")
+                        {
+                            if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 't') { testView = false; Console.Clear(); continue; }
+                            if (key.Value.Key == ConsoleKey.Enter)
+                            {
+                                string err; int code;
+                                if (!speakerTest.Start("tui", out err, out code)) msg = "cannot start: " + err;
+                                else msg = "";
+                            }
+                            else if (ch == 'p')
+                            {
+                                if (web == null || !web.Running) msg = StartWeb();
+                                if (web != null && web.Running) { qrView = true; Console.Clear(); }
+                            }
+                            continue;
+                        }
+                        if (spkSnap.Phase == "starting")
+                        {
+                            if (key.Value.Key == ConsoleKey.Escape) { speakerTest.Abort("tui"); msg = "aborted"; }
+                            continue;
+                        }
+                        if (spkSnap.Phase == "playing" || spkSnap.Phase == "waiting")
+                        {
+                            if (pickingWrong)
+                            {
+                                var cands = Dashboard.PickCandidates(spkSnap);
+                                if (key.Value.Key == ConsoleKey.Escape || ch == 'x') { pickingWrong = false; continue; }
+                                if (key.Value.Key == ConsoleKey.LeftArrow || key.Value.Key == ConsoleKey.UpArrow) { pickIdx = (pickIdx - 1 + cands.Count) % Math.Max(1, cands.Count); continue; }
+                                if (key.Value.Key == ConsoleKey.RightArrow || key.Value.Key == ConsoleKey.DownArrow) { pickIdx = (pickIdx + 1) % Math.Max(1, cands.Count); continue; }
+                                if (ch >= '1' && ch <= '9')
+                                {
+                                    int di = ch - '1';
+                                    if (di >= 0 && di < cands.Count)
+                                    {
+                                        string err; int code;
+                                        if (!speakerTest.Answer("wrong", cands[di].Name, spkSnap.Index, "tui", out err, out code)) msg = err;
+                                        else { pickingWrong = false; msg = ""; }
+                                    }
+                                    continue;
+                                }
+                                if (key.Value.Key == ConsoleKey.Enter && cands.Count > 0)
+                                {
+                                    string err; int code;
+                                    if (!speakerTest.Answer("wrong", cands[pickIdx].Name, spkSnap.Index, "tui", out err, out code)) msg = err;
+                                    else { pickingWrong = false; msg = ""; }
+                                }
+                                continue;
+                            }
+                            if (key.Value.Key == ConsoleKey.Escape) { speakerTest.Abort("tui"); msg = "aborted"; continue; }
+                            if (key.Value.Key == ConsoleKey.Enter)
+                            {
+                                string err; int code;
+                                if (!speakerTest.Answer("ok", "", spkSnap.Index, "tui", out err, out code)) msg = err;
+                                else msg = "";
+                            }
+                            else if (ch == 'x') { pickingWrong = true; pickIdx = 0; }
+                            else if (ch == 's')
+                            {
+                                string err; int code;
+                                if (!speakerTest.Answer("silent", "", spkSnap.Index, "tui", out err, out code)) msg = err;
+                                else msg = "";
+                            }
+                            else if (ch == 'r')
+                            {
+                                string err; int code;
+                                if (!speakerTest.Repeat("tui", out err, out code)) msg = err;
+                                else msg = "repeating " + spkSnap.Current;
+                            }
+                            else if (ch == 'p')
+                            {
+                                if (web == null || !web.Running) msg = StartWeb();
+                                if (web != null && web.Running) { qrView = true; Console.Clear(); }
+                            }
+                            continue;
+                        }
+                        // done or aborted
+                        if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 't') { testView = false; Console.Clear(); continue; }
+                        if (ch == 'r' || key.Value.Key == ConsoleKey.Enter)
+                        {
+                            string err; int code;
+                            if (!speakerTest.Start("tui", out err, out code)) msg = "cannot start: " + err;
+                            else msg = "";
+                        }
+                        else if (ch == 'p')
+                        {
+                            if (web == null || !web.Running) msg = StartWeb();
+                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
+                        }
+                        continue;
+                    }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
                     switch (ch)
@@ -1077,6 +1435,7 @@ namespace RoomfillDash
                         case '2': if (c.Mode != "off") RunScript("off", ref msg); else msg = "already original stereo"; break;
                         case ' ': RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
                         case 'a': if (!c.AiInstalled) msg = "the AI is not installed"; else RunScript(c.Mode == "ai" ? "dsp" : "ai", ref msg); break;
+                        case 't': testView = true; pickingWrong = false; pickIdx = 0; Console.Clear(); break;
                         case 'l': RunScript(c.Layout == "stereo" ? "surround" : "stereo", ref msg); break;
                         case 'o':
                             if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "the TV is off: nothing to switch to";
@@ -1101,6 +1460,7 @@ namespace RoomfillDash
             }
             finally
             {
+                if (speakerTest != null) speakerTest.AbortAndWait();
                 StopWeb();
                 Console.CursorVisible = true;
                 if (vt) Console.Out.Write("\x1b[0m");
@@ -1182,7 +1542,19 @@ namespace RoomfillDash
             Console.WriteLine((wQr == 0 ? "PASS  " : "FAIL  ") + "QR modal fits 104 cols");
             if (wDash != 0) fail++;
             if (wQr != 0) fail++;
+            // speaker test view width checks (idle, 5.1 playing, 7.1 picking, done)
+            var spIdle = new SpeakerTestSnapshot { Phase = "idle", LayoutCh = 6, PreflightOk = true, Channels = TestSignal.OrderFor(6).ToList() };
+            var spPlay = new SpeakerTestSnapshot { Phase = "playing", Playing = true, LayoutCh = 6, Index = 1, Total = 6, Current = "C", CurrentLabel = "Center", Channels = TestSignal.OrderFor(6).ToList(), Results = new List<SpeakerAnswer> { new SpeakerAnswer { Expected = "FL", Result = "ok", By = "tui", At = "12:00:00" } } };
+            var sp71 = new SpeakerTestSnapshot { Phase = "waiting", LayoutCh = 8, Index = 4, Total = 8, Current = "BR", CurrentLabel = "Back Right", Channels = TestSignal.OrderFor(8).ToList() };
+            var spDone = new SpeakerTestSnapshot { Phase = "done", LayoutCh = 6, PrevMode = "ai", ModeRestored = true, Summary = "speaker test: 4/6 ok, SL heard at SR, SR heard at SL", ReportPath = @"C:\ProgramData\Roomfill\speaker-test-20261221-120000.txt", Channels = TestSignal.OrderFor(6).ToList(), Results = new List<SpeakerAnswer> { new SpeakerAnswer { Expected = "SL", Result = "wrong", HeardAt = "SR", By = "phone", At = "12:00:05" } }, Fixes = new List<string> { "swap detected (SL/SR): check the soundbar's rear pairing / L-R placement and Windows speaker layout (0x60F vs 0x3F)." } };
+            int wSpk = Dashboard.BuildSpeakerTest(spIdle, false, 0, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
+                     + Dashboard.BuildSpeakerTest(spPlay, false, 0, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
+                     + Dashboard.BuildSpeakerTest(sp71, true, 2, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
+                     + Dashboard.BuildSpeakerTest(spDone, false, 0, true, "test", "", 104).Count(l => Fb.Len(l) > 104);
+            Console.WriteLine((wSpk == 0 ? "PASS  " : "FAIL  ") + "speaker test TUI views fit 104 cols");
+            if (wSpk != 0) fail++;
             fail += QrSelfTest.Run();
+            fail += SpeakerTestSelfTest.Run();
             fail += WebSelfTest.Run();
             Console.WriteLine();
             Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s)");

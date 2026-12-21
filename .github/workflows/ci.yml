@@ -16,7 +16,7 @@ jobs:
         run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:exe /out:RoomfillKeeper.exe /r:System.ServiceProcess.dll src\keeper\Keeper.cs
       - name: Dashboard compiles with the stock compiler and passes its self-test
         shell: cmd
-        run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:exe /out:RoomfillDash.exe /r:System.Core.dll src\dash\Dash.cs src\dash\Qr.cs src\dash\Web.cs && RoomfillDash.exe --selftest
+        run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:exe /out:RoomfillDash.exe /r:System.Core.dll src\dash\Dash.cs src\dash\Qr.cs src\dash\Web.cs src\dash\SpeakerTest.cs && RoomfillDash.exe --selftest
       - name: Bundled script matches the sources and parses
         shell: pwsh
         run: |

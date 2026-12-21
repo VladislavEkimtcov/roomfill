@@ -51,6 +51,7 @@ namespace RoomfillDash
         bool aiInstalled;
         string mode = "off";
         bool targetActive;
+        SpeakerTestController speakerTest;
 
         static readonly string[] AllowedCmds = { "ai", "dsp", "off", "toggle", "surround", "stereo", "output_tv" };
 
@@ -58,6 +59,11 @@ namespace RoomfillDash
         {
             if (string.IsNullOrEmpty(token)) throw new ArgumentException("token required");
             Token = token;
+        }
+
+        public void AttachSpeakerTest(SpeakerTestController ctrl)
+        {
+            lock (gate) speakerTest = ctrl;
         }
 
         public void UpdateState(string json, string currentMode, bool hasAi, bool hasTarget)
@@ -188,6 +194,74 @@ namespace RoomfillDash
             return null;
         }
 
+        static string ParseJsonStr(string body, string key)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            var mj = Regex.Match(body, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"([a-zA-Z0-9_\\- ]*)\"");
+            if (mj.Success) return mj.Groups[1].Value;
+            var mf = Regex.Match(body, "(?:^|&)" + Regex.Escape(key) + "=([a-zA-Z0-9_\\-%+]*)(?:&|$)");
+            if (mf.Success) return Uri.UnescapeDataString(mf.Groups[1].Value.Replace('+', ' '));
+            return null;
+        }
+
+        static int? ParseJsonInt(string body, string key)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            var mj = Regex.Match(body, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(-?\\d+)");
+            if (mj.Success) { int v; if (int.TryParse(mj.Groups[1].Value, out v)) return v; }
+            var mf = Regex.Match(body, "(?:^|&)" + Regex.Escape(key) + "=(-?\\d+)(?:&|$)");
+            if (mf.Success) { int v; if (int.TryParse(mf.Groups[1].Value, out v)) return v; }
+            return null;
+        }
+
+        WebResponse HandleSpeakerTest(string method, string p, string body, string setCookie, DateTime now)
+        {
+            SpeakerTestController st;
+            lock (gate) st = speakerTest;
+            if (st == null)
+                return new WebResponse { Status = 503, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"speaker test unavailable\"}", SetCookie = setCookie };
+
+            if (method == "GET" && p == "/api/test/state")
+                return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = SpeakerTestJson.ToJson(st.Snapshot()), SetCookie = setCookie };
+
+            if (method == "POST" && p == "/api/test/stop")
+            {
+                // Stop is never rate-limited so audio halts immediately
+                st.Abort("phone");
+                return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = SpeakerTestJson.ToJson(st.Snapshot()), SetCookie = setCookie };
+            }
+
+            if (method == "POST" && (p == "/api/test/start" || p == "/api/test/repeat" || p == "/api/test/answer"))
+            {
+                if (!AllowCommand(now))
+                    return new WebResponse { Status = 429, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"rate limited\"}", SetCookie = setCookie };
+                if (body != null && body.Length > 4096)
+                    return new WebResponse { Status = 413, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"body too large\"}", SetCookie = setCookie };
+
+                string err;
+                int code;
+                bool ok;
+                if (p == "/api/test/start")
+                    ok = st.Start("phone", out err, out code);
+                else if (p == "/api/test/repeat")
+                    ok = st.Repeat("phone", out err, out code);
+                else
+                {
+                    string ans = ParseJsonStr(body, "answer");
+                    string heardAt = ParseJsonStr(body, "heardAt");
+                    int? step = ParseJsonInt(body, "step");
+                    ok = st.Answer(ans, heardAt, step, "phone", out err, out code);
+                }
+
+                string state = SpeakerTestJson.ToJson(st.Snapshot());
+                if (ok)
+                    return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = state, SetCookie = setCookie };
+                return new WebResponse { Status = code, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":" + Json.Esc(err) + ",\"state\":" + state + "}", SetCookie = setCookie };
+            }
+
+            return new WebResponse { Status = 404, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"not found\"}", SetCookie = setCookie };
+        }
+
         public WebResponse Handle(string method, string path, string query, string cookieHeader, string headerToken, string body, string remoteIp, DateTime now)
         {
             bool fromQuery;
@@ -236,7 +310,9 @@ namespace RoomfillDash
                 }
                 return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":true,\"cmd\":\"" + cmd + "\",\"queued\":true}", SetCookie = setCookie };
             }
-            if (p.StartsWith("/api/test/") || p.StartsWith("/api/ab/") || p.StartsWith("/api/room/") || p == "/api/dialogue")
+            if (p.StartsWith("/api/test/"))
+                return HandleSpeakerTest(method, p, body, setCookie, now);
+            if (p.StartsWith("/api/ab/") || p.StartsWith("/api/room/") || p == "/api/dialogue")
                 return new WebResponse { Status = 501, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"not implemented yet\"}", SetCookie = setCookie };
             return new WebResponse
             {
@@ -300,6 +376,11 @@ namespace RoomfillDash
         static double Db(double a) { return a <= 1e-6 ? -120.0 : 20.0 * Math.Log10(a); }
 
         public static string BuildState(Ctx c, Diag d, List<Tuple<string, string, Col>> events, WebInfo web)
+        {
+            return BuildState(c, d, events, web, null);
+        }
+
+        public static string BuildState(Ctx c, Diag d, List<Tuple<string, string, Col>> events, WebInfo web, SpeakerTestSnapshot test)
         {
             var sb = new StringBuilder(4096);
             var shm = c.Shm;
@@ -472,6 +553,9 @@ namespace RoomfillDash
             sb.Append(",\"web\":{\"connectedPhones\":").Append(web != null ? web.ConnectedPhones : 0)
               .Append(",\"localhostOnly\":").Append(web != null && web.LocalhostOnly ? "true" : "false")
               .Append('}');
+
+            sb.Append(",\"testActive\":").Append(test != null && test.Active ? "true" : "false")
+              .Append(",\"testPhase\":").Append(Esc(test != null ? test.Phase : "idle"));
 
             sb.Append('}');
             return sb.ToString();
@@ -772,6 +856,29 @@ namespace RoomfillDash
             ".msg{margin-top:10px;font-size:13px;color:var(--cyan);min-height:18px}" +
             ".muted{color:var(--dim);font-size:13px}.hide{display:none}" +
             ".ev{font-size:12px;color:var(--dim);padding:3px 0;border-top:1px solid #20262e}.ev:first-child{border-top:0}.ev b{color:var(--fg);font-weight:500}" +
+            ".banner{background:#122a38;border:1px solid var(--cyan);border-radius:10px;padding:8px 12px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;font-size:13px;cursor:pointer}" +
+            ".room{background:#0f1318;border:1px solid var(--line);border-radius:12px;padding:14px 10px;margin:8px 0 12px;display:flex;flex-direction:column;gap:16px}" +
+            ".rrow{display:flex;justify-content:space-around;align-items:center;gap:6px}.rrow.mid{justify-content:space-between;padding:0 4px}" +
+            ".spk{min-width:52px;padding:7px 8px;border-radius:8px;border:1px solid var(--line);background:#161b22;color:var(--dim);font-family:ui-monospace,Consolas,monospace;font-size:12px;font-weight:700;text-align:center}" +
+            ".spk.cur{background:var(--green);border-color:var(--green);color:#09140e;box-shadow:0 0 0 4px #45d48333}" +
+            ".spk.cur.play{animation:pulse .8s ease-in-out infinite alternate}" +
+            ".spk.ok{background:#123426;border-color:var(--green);color:#9ef5c0}" +
+            ".spk.wrong{background:#3a2f12;border-color:var(--yellow);color:#f9de8a}" +
+            ".spk.silent{background:#3b1616;border-color:var(--red);color:#ffb0b0}" +
+            ".seat{font-size:11px;color:var(--dim);border:1px dashed var(--line);border-radius:99px;padding:5px 14px;letter-spacing:.04em}" +
+            "@keyframes pulse{from{transform:scale(1)}to{transform:scale(1.08)}}" +
+            ".btn.okbtn{background:#123426;border-color:var(--green);color:#c7f9db}" +
+            ".btn.warnbtn{background:#2d2612;border-color:var(--yellow);color:#fae29b}" +
+            ".btn.badbtn{background:#2f1515;border-color:var(--red);color:#ffb5b5}" +
+            ".btn.stopbtn{background:#1b222c;border-color:var(--red);color:var(--red)}" +
+            ".pickgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}" +
+            ".stepdots{display:flex;gap:4px;flex-wrap:wrap;margin:6px 0 8px}" +
+            ".sdot{padding:2px 7px;border-radius:6px;font-size:11px;font-family:ui-monospace,Consolas,monospace;border:1px solid var(--line);color:var(--dim)}" +
+            ".sdot.cur{border-color:var(--cyan);color:var(--cyan);font-weight:700}.sdot.ok{border-color:var(--green);color:var(--green)}.sdot.wrong{border-color:var(--yellow);color:var(--yellow)}.sdot.silent{border-color:var(--red);color:var(--red)}" +
+            ".tbig{font-size:20px;font-weight:700;margin:4px 0 2px}.tsub{font-size:13px;color:var(--dim);margin-bottom:10px}" +
+            ".fix{font-size:13px;color:var(--yellow);padding:4px 0;border-top:1px solid #20262e}.fix:first-child{border-top:0}" +
+            ".pf{font-size:13px;padding:4px 0}.pf.err{color:var(--red)}.pf.ok{color:var(--green)}" +
+            ".mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all}" +
             "</style></head><body>" +
             "<header><div class='top'><div class='brand'>ROOMFILL <span id='ver' class='muted'></span></div>" +
             "<div id='sev' class='pill'><span class='dot'></span><span id='sevTxt'>CONNECTING</span></div></div>" +
@@ -784,6 +891,7 @@ namespace RoomfillDash
             "<button data-t='dlg'>Dialogue</button>" +
             "</nav></header><main>" +
             "<div id='conn' class='card hide'><div class='head c-red'>Disconnected from RoomfillDash</div><div class='muted'>Retrying automatically. Keep Roomfill open on the PC.</div></div>" +
+            "<div id='tban' class='banner hide' onclick=\"openTab('test')\"><span><b>Speaker test running</b></span><span class='c-cyan'>Open &gt;</span></div>" +
             "<section id='t-status'>" +
             "<div class='card'><div class='h'><span>SIGNAL PATH</span><span id='ts'></span></div>" +
             "<div id='head' class='head'>Loading...</div><div id='notes'></div><div id='stages' class='stages'></div></div>" +
@@ -807,7 +915,11 @@ namespace RoomfillDash
             "<button id='b-tv' class='btn wide' onclick=\"send('output_tv')\">Send Windows audio to TV</button>" +
             "</div><div id='msg' class='msg'></div></div>" +
             "</section>" +
-            "<section id='t-test' class='hide'><div class='card'><div class='h'>SPEAKER TEST</div><p class='muted'>Not built yet (backlog R4). Per-channel pink noise test and wiring check will live here.</p></div></section>" +
+            "<section id='t-test' class='hide'>" +
+            "<div class='card'><div class='h'><span>SPEAKER TEST</span><span id='t-tag'></span></div>" +
+            "<div id='t-body'><div class='muted'>Loading speaker test state...</div></div>" +
+            "<div id='t-msg' class='msg'></div></div>" +
+            "</section>" +
             "<section id='t-ab' class='hide'><div class='card'><div class='h'>BLIND A/B</div><p class='muted'>Not built yet (backlog R5). Level-matched blind listening test voting will live here.</p></div></section>" +
             "<section id='t-room' class='hide'><div class='card'><div class='h'>ROOM CHECK</div><p class='muted'>Not built yet (backlog R1). Phone mic capture for level/delay alignment will live here.</p></div></section>" +
             "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>Not built yet (backlog R3). Live AI dialogue-mask spectrogram will live here.</p></div></section>" +
@@ -815,7 +927,10 @@ namespace RoomfillDash
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
             "var $=function(id){return document.getElementById(id)};" +
             "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],stop:['STOPPED','stop'],idle:['READY','']};" +
-            "var tabs=document.querySelectorAll('#tabs button');for(var i=0;i<tabs.length;i++){tabs[i].onclick=function(){var t=this.getAttribute('data-t');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j]===this?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';};}" +
+            "var curTab='status',testState=null,picking=false,lastPickKey='';" +
+            "function openTab(t){curTab=t;var tabs=document.querySelectorAll('#tabs button');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j].getAttribute('data-t')===t?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';if(t==='test')pollTest();updateBanner();}" +
+            "var tabs=document.querySelectorAll('#tabs button');for(var i=0;i<tabs.length;i++){tabs[i].onclick=function(){openTab(this.getAttribute('data-t'));};}" +
+            "function updateBanner(){var on=testState&&testState.active&&curTab!=='test';$('tban').className=on?'banner':'banner hide';}" +
             "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
             "function meter(lbl,db,cls){var p=Math.max(0,Math.min(100,(db+60)/60*100));var c=cls||(db>-6?'r':db>-18?'y':'');var t=db<=-90?'-inf':db.toFixed(1)+' dB';return \"<div class='row'><div class='lbl'>\"+esc(lbl)+\"</div><div class='bar'><div class='fill \"+c+\"' style='width:\"+p+\"%'></div></div><div class='val'>\"+t+\"</div></div>\";}" +
             "function frac(lbl,v,cls){var p=Math.max(0,Math.min(100,v*100));return \"<div class='row'><div class='lbl'>\"+esc(lbl)+\"</div><div class='bar'><div class='fill \"+cls+\"' style='width:\"+p+\"%'></div></div><div class='val'>\"+Math.round(p)+\"%</div></div>\";}" +
@@ -841,11 +956,61 @@ namespace RoomfillDash
             "$('b-dsp').className='btn'+(d.mode==='dsp'?' on':'');$('b-off').className='btn'+(d.mode==='off'?' on':'');" +
             "$('b-sur').className='btn'+(d.layout!=='stereo'?' on':'');$('b-ste').className='btn'+(d.layout==='stereo'?' on':'');" +
             "$('b-tv').disabled=!(d.target&&d.target.active);" +
+            "if(d.testActive&&curTab!=='test'){$('tban').className='banner';}else if(!d.testActive){$('tban').className='banner hide';}" +
             "}" +
+            "function spkNode(name,st){var res='',i;for(i=0;i<(st.results||[]).length;i++)if(st.results[i].expected===name)res=st.results[i].result;var cls='spk';if(st.active&&st.current===name)cls+=' cur'+(st.playing?' play':'');else if(res)cls+=' '+res;return \"<div class='\"+cls+\"'>\"+esc(name)+\"</div>\";}" +
+            "function roomHtml(st){var is71=st.layoutCh===8;var h=\"<div class='room'>\";" +
+            "h+=\"<div class='rrow'>\"+spkNode('FL',st)+spkNode('C',st)+spkNode('FR',st)+\"</div>\";" +
+            "h+=\"<div class='rrow'>\"+spkNode('LFE',st)+\"</div>\";" +
+            "if(is71){h+=\"<div class='rrow mid'>\"+spkNode('SL',st)+\"<div class='seat'>YOU</div>\"+spkNode('SR',st)+\"</div>\";h+=\"<div class='rrow'>\"+spkNode('BL',st)+spkNode('BR',st)+\"</div>\";}" +
+            "else{h+=\"<div class='rrow'><div class='seat'>YOU</div></div>\";h+=\"<div class='rrow'>\"+spkNode('SL',st)+spkNode('SR',st)+\"</div>\";}" +
+            "h+=\"</div>\";return h;}" +
+            "function renderTest(st){testState=st;updateBanner();$('t-tag').textContent=(st.phase||'idle').toUpperCase();var key=st.phase+':'+st.index;if(key!==lastPickKey){picking=false;lastPickKey=key;}" +
+            "var b=$('t-body'),h='';" +
+            "if(st.phase==='idle'||st.phase==='error'){" +
+            "if(st.error)h+=\"<div class='pf err'>\"+esc(st.error)+\"</div>\";" +
+            "h+=\"<p class='muted'>Plays -30 dBFS pink noise (LFE: 30-120 Hz) one speaker at a time in Roomfill mode off, then restores your previous mode.</p>\";" +
+            "if(st.preflightOk){h+=\"<div class='pf ok'>Ready: TV is default output, 5.1/7.1 layout, no active app audio.</div>\";}" +
+            "else{for(var i=0;i<(st.preflightIssues||[]).length;i++)h+=\"<div class='pf err'>- \"+esc(st.preflightIssues[i])+\"</div>\";}" +
+            "h+=\"<div class='btns' style='margin-top:10px'><button class='btn wide okbtn' onclick='testStart()'\"+(st.preflightOk?'':' disabled')+\">Start speaker test</button></div>\";" +
+            "b.innerHTML=h;return;}" +
+            "if(st.phase==='starting'){" +
+            "h+=\"<div class='tbig'>Preparing...</div><div class='tsub'>Switching Roomfill to off before playing tones.</div>\";" +
+            "h+=\"<div class='btns'><button class='btn wide stopbtn' onclick='testStop()'>Stop</button></div>\";" +
+            "b.innerHTML=h;return;}" +
+            "if(st.phase==='playing'||st.phase==='waiting'){" +
+            "h+=\"<div class='stepdots'>\";for(var i=0;i<(st.channels||[]).length;i++){var ch=st.channels[i],cls='sdot';if(i===st.index)cls+=' cur';else if(i<(st.results||[]).length)cls+=' '+st.results[i].result;h+=\"<span class='\"+cls+\"'>\"+esc(ch.name)+\"</span>\";}h+=\"</div>\";" +
+            "h+=roomHtml(st);" +
+            "h+=\"<div class='tbig'>\"+esc(st.currentLabel||st.current)+\" (\"+esc(st.current)+\")</div>\";" +
+            "h+=\"<div class='tsub'>Step \"+(st.index+1)+\" of \"+st.total+\" - \"+(st.playing?'Playing -30 dBFS pink noise...':'Did you hear it from the right place?')+\"</div>\";" +
+            "if(picking){h+=\"<div class='muted'>Where did you actually hear \"+esc(st.current)+\"?</div><div class='pickgrid'>\";" +
+            "for(var i=0;i<(st.channels||[]).length;i++){var cn=st.channels[i].name;if(cn===st.current)continue;h+=\"<button class='btn' onclick=\\\"testAnswer('wrong','\"+cn+\"')\\\">\"+esc(cn)+\"</button>\";}" +
+            "h+=\"</div><div class='btns' style='margin-top:8px'><button class='btn wide' onclick='picking=false;renderTest(testState)'>Cancel</button></div>\";}" +
+            "else{h+=\"<div class='btns'>\"+" +
+            "\"<button class='btn wide okbtn' onclick=\\\"testAnswer('ok','')\\\">Heard it there</button>\"+" +
+            "\"<button class='btn warnbtn' onclick='picking=true;renderTest(testState)'>Wrong place</button>\"+" +
+            "\"<button class='btn badbtn' onclick=\\\"testAnswer('silent','')\\\">Silent</button>\"+" +
+            "\"<button class='btn' onclick='testRepeat()'>Repeat</button>\"+" +
+            "\"<button class='btn stopbtn' onclick='testStop()'>Stop</button></div>\";}" +
+            "b.innerHTML=h;return;}" +
+            "h+=roomHtml(st);" +
+            "h+=\"<div class='tbig'>\"+esc(st.phase==='aborted'?'Test aborted':(st.summary||'Test complete'))+\"</div>\";" +
+            "if(st.prevMode&&st.prevMode!=='off')h+=\"<div class='tsub'>\"+(st.modeRestored?('Restored mode: '+esc(st.prevMode)):('Restoring mode: '+esc(st.prevMode)+'...'))+\"</div>\";" +
+            "if((st.results||[]).length){h+=\"<div style='margin:8px 0'>\";for(var i=0;i<st.results.length;i++){var r=st.results[i],t=r.expected+': '+r.result+(r.result==='wrong'?' -> heard at '+r.heardAt:'');h+=\"<div class='ev'><b>\"+esc(t)+\"</b> <span class='muted'>(\"+esc(r.by)+\")</span></div>\";}h+=\"</div>\";}" +
+            "if((st.fixes||[]).length){h+=\"<div class='card' style='margin:10px 0;background:#0f1318'><div class='h'><span>SUGGESTIONS</span></div>\";for(var i=0;i<st.fixes.length;i++)h+=\"<div class='fix'>\"+esc(st.fixes[i])+\"</div>\";h+=\"</div>\";}" +
+            "if(st.reportPath)h+=\"<div class='mono muted' style='margin-bottom:10px'>Saved: \"+esc(st.reportPath)+\"</div>\";" +
+            "h+=\"<div class='btns'><button class='btn wide okbtn' onclick='testStart()'\"+(st.preflightOk?'':' disabled')+\">Run again</button></div>\";" +
+            "b.innerHTML=h;}" +
+            "function testPost(url,payload){$('t-msg').textContent='';fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{})}).then(function(r){return r.json().then(function(j){if(j&&j.phase)renderTest(j);else if(j&&j.state)renderTest(j.state);if(!j.ok)$('t-msg').textContent='Error: '+(j.error||r.status);});}).catch(function(){$('t-msg').textContent='Request failed';});}" +
+            "function testStart(){testPost('/api/test/start',{});}" +
+            "function testRepeat(){testPost('/api/test/repeat',{});}" +
+            "function testStop(){testPost('/api/test/stop',{});}" +
+            "function testAnswer(ans,heard){if(!testState)return;testPost('/api/test/answer',{answer:ans,heardAt:heard,step:testState.index});}" +
+            "var tBusy=false;function pollTest(){if(tBusy||document.hidden)return;tBusy=true;fetch('/api/test/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderTest).catch(function(){}).then(function(){tBusy=false;});}" +
             "function send(cmd){$('msg').textContent='Sending '+cmd+'...';fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json().then(function(j){$('msg').textContent=j.ok?('Sent: '+cmd):('Error: '+(j.error||r.status));poll();});}).catch(function(e){$('msg').textContent='Request failed';});}" +
             "var busy=false;function poll(){if(busy||document.hidden)return;busy=true;fetch('/api/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(render).catch(function(){$('conn').className='card';}).then(function(){busy=false;});}" +
-            "poll();setInterval(poll,500);" +
-            "document.addEventListener('visibilitychange',function(){if(!document.hidden)poll();});" +
+            "poll();setInterval(poll,500);setInterval(function(){if(curTab==='test'||(testState&&testState.active))pollTest();},250);" +
+            "document.addEventListener('visibilitychange',function(){if(!document.hidden){poll();if(curTab==='test')pollTest();}});" +
             "</script></body></html>";
     }
 
@@ -895,11 +1060,30 @@ namespace RoomfillDash
             res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, new string('x', 5000), "10.0.0.20", t0.AddSeconds(2.3));
             Check("web: oversized body -> 413", res.Status == 413, ref fail);
 
-            // 9. Placeholder routes -> 501 (behind auth)
-            res = r.Handle("POST", "/api/test/start", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
-            Check("web: placeholder /api/test/start -> 501", res.Status == 501, ref fail);
+            // 9. Placeholder routes -> 501 (behind auth); unattached /api/test/* -> 503 / 403
+            res = r.Handle("POST", "/api/ab/start", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
+            Check("web: placeholder /api/ab/start -> 501", res.Status == 501, ref fail);
             res = r.Handle("POST", "/api/test/start", "", null, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
-            Check("web: placeholder without token -> 403", res.Status == 403, ref fail);
+            Check("web: /api/test/start without token -> 403", res.Status == 403, ref fail);
+            res = r.Handle("GET", "/api/test/state", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(2.4));
+            Check("web: unattached /api/test/state -> 503", res.Status == 503, ref fail);
+
+            // 9b. Attached speaker test endpoints
+            var tv = new Endpoint { Id = "tv", Name = "INSIGNIA-TV", Desc = "INSIGNIA-TV", FormFactor = 9, Active = true };
+            var au = new Snap { Default = tv, Target = tv, TargetCount = 1 };
+            var spkCtx = new Ctx { Au = au, K = new KeeperInfo { Format = "5.1 (0x60F) 48000 Hz", Present = true, Hooked = true, HookKnown = true }, Mode = "off" };
+            var spkCtrl = new SpeakerTestController(delegate { return spkCtx; }, delegate(string m) { return true; }, null, new NullSpeakerPlayer(), "");
+            r.AttachSpeakerTest(spkCtrl);
+            res = r.Handle("GET", "/api/test/state", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(2.5));
+            Check("web: /api/test/state returns idle json", res.Status == 200 && res.Body.Contains("\"phase\":\"idle\"") && res.Body.Contains("\"preflightOk\":true"), ref fail);
+            res = r.Handle("POST", "/api/test/start", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(3.0));
+            Check("web: /api/test/start starts test", res.Status == 200 && res.Body.Contains("\"active\":true"), ref fail);
+            Thread.Sleep(50);
+            res = r.Handle("POST", "/api/test/answer", "", "rf_token=" + r.Token, null, "{\"answer\":\"ok\",\"step\":0}", "10.0.0.20", t0.AddSeconds(3.2));
+            Check("web: /api/test/answer advances to C", res.Status == 200 && res.Body.Contains("\"current\":\"C\""), ref fail);
+            res = r.Handle("POST", "/api/test/stop", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(3.3));
+            Check("web: /api/test/stop aborts immediately", res.Status == 200 && res.Body.Contains("\"phase\":\"aborted\""), ref fail);
+            r.AttachSpeakerTest(null);
 
             // 10. Rate limit (>5 cmds in 1 s) -> 429
             int limited = 0;
@@ -935,6 +1119,17 @@ namespace RoomfillDash
         {
             Console.WriteLine((ok ? "PASS  " : "FAIL  ") + name);
             if (!ok) fail++;
+        }
+
+        class NullSpeakerPlayer : ISpeakerPlayer
+        {
+            public bool PlayPcm16(byte[] pcm, int channels, int sampleRate, uint channelMask, Func<bool> shouldStop, out bool cancelled, out string error)
+            {
+                cancelled = false;
+                error = "";
+                return true;
+            }
+            public void Stop() { }
         }
     }
 }
