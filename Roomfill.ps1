@@ -189,7 +189,7 @@ class Shm:
         i64 = lambda off: self.raw[off:off + 8].view(np.int64)
         u64 = lambda off: self.raw[off:off + 8].view(np.uint64)
         f32 = lambda off, n=1: self.raw[off:off + 4 * n].view(np.float32)
-        self.magic, self.version = u32(0), u32(4)
+        self.magic, self.version, self.rate = u32(0), u32(4), u32(8)
         self.owner, self.mode = u32(24), u32(28)
         self.writer, self.plugin_beat = i64(32), u64(40)
         self.mask_frame, self.side_beat = i64(48), u64(56)
@@ -202,7 +202,12 @@ class Shm:
         self.mask_idx = self.raw[OFF_MASKIDX:OFF_INDATA].view(np.int64)
         self.in_data = self.raw[OFF_INDATA:OFF_MASKDATA].view(np.float32).reshape(RING, 2, HOP)
         self.mask_data = self.raw[OFF_MASKDATA:SHM_SIZE].view(np.float32).reshape(RING, BINS)
+        h = self.h
         if int(self.magic[0]) != MAGIC or int(self.version[0]) != VERSION:
+            del buf, u32, i64, u64, f32
+            self.__dict__ = {}                        # drop every view before unmapping
+            k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]; k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.UnmapViewOfFile(addr); k32.CloseHandle(h)
             raise OSError(0, "shared memory has wrong magic/version")
 
     def now(self):
@@ -572,6 +577,11 @@ def vlc_playing(AudioUtilities):
     return False
 
 
+def rate_ok(rate):
+    """The models know 48 kHz only; 44.1 is close enough. At 96 kHz they would steer the wrong frequencies."""
+    return 44000 <= rate <= 48100
+
+
 # ---- main loop ---------------------------------------------------------------
 def serve(args):
     model = Model(args.provider, args.window)
@@ -611,7 +621,7 @@ def serve(args):
             mon.publish(shm)
             next_tele = time.monotonic() + 0.5
         plugin_alive = now - int(shm.plugin_beat[0]) < 1000
-        if not plugin_alive or int(shm.mode[0]) != 1:
+        if not plugin_alive or int(shm.mode[0]) != 1 or not rate_ok(int(shm.rate[0])):
             shm.side_state[0] = SIDE_IDLE
             shm.scene_delta[:] = 0
             last = -1
@@ -808,6 +818,7 @@ $KeeperCs = @'
 //   RoomfillKeeper.exe            run (service-like loop)
 //   RoomfillKeeper.exe --once     reconcile once, print what happened
 //   RoomfillKeeper.exe --unhook   remove the hook from matching endpoints, restore originals
+//   RoomfillKeeper.exe --selftest check the logic, change nothing
 //   RoomfillKeeper.exe --status   print endpoints, hook state and formats
 using System;
 using System.Collections.Generic;
@@ -842,6 +853,7 @@ namespace Roomfill
         static string LogPath { get { return Path.Combine(DataDir, "keeper.log"); } }
         static readonly AutoResetEvent Wake = new AutoResetEvent(false);
         static DateTime lastRestart = DateTime.MinValue;
+        static string restartDue = "", waitLogged = "";
         static bool verbose;
 
         static int Main(string[] args)
@@ -851,9 +863,10 @@ namespace Roomfill
             try
             {
                 Directory.CreateDirectory(DataDir);
+                if (mode == "--selftest") return SelfTest();
                 if (mode == "--status") { Status(); return 0; }
                 if (mode == "--unhook") { int n = Unhook(); RestartAudio("unhook"); Log("unhooked " + n + " endpoint(s)"); return 0; }
-                if (mode == "--once") { Reconcile(); return 0; }
+                if (mode == "--once") { Reconcile(true); return 0; }
                 Run();
                 return 0;
             }
@@ -894,42 +907,82 @@ namespace Roomfill
         }
 
         // ------------------------------------------------------------------ main loop
+        // Windows takes no reference on the callback. As locals both were garbage-collected after a while, and the
+        // next output that came or went (Bluetooth headphones, the TV) made Windows call freed memory: crash.
+        static IMMDeviceEnumerator notifyEnum;
+        static Notify notifyClient;
+
         static void Run()
         {
             Log("keeper starting (pid " + System.Diagnostics.Process.GetCurrentProcess().Id + ")");
-            IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            var client = new Notify();
-            en.RegisterEndpointNotificationCallback(client);
+            Subscribe();
             var fsw = new FileSystemWatcher(DataDir, "keeper.conf");
             fsw.Changed += delegate { Wake.Set(); };
             fsw.Created += delegate { Wake.Set(); };
             fsw.EnableRaisingEvents = true;
             while (true)
             {
-                try { Reconcile(); } catch (Exception e) { Log("reconcile: " + e.Message); }
+                try { Reconcile(false); } catch (Exception e) { Log("reconcile: " + e.Message); }
                 Wake.WaitOne(10000);            // safety poll: eARC links come back without a device event
                 Thread.Sleep(1500);            // debounce bursts of device events
                 Wake.Reset();
             }
         }
 
-        static void Reconcile()
+        static string WhyWait(bool now, bool tvInUse, double sinceRestart)
+        {
+            return !now && !tvInUse ? "another output is in use" : sinceRestart < 60 ? "restarted less than a minute ago" : "";
+        }
+
+        static void Subscribe()
+        {
+            notifyEnum = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            notifyClient = new Notify();
+            notifyEnum.RegisterEndpointNotificationCallback(notifyClient);
+        }
+
+        static int SelfTest()
+        {
+            int fail = 0;
+            Action<string, bool> check = delegate(string n, bool ok) { Console.WriteLine((ok ? "PASS  " : "FAIL  ") + n); if (!ok) fail++; };
+            Subscribe();
+            var wc = new WeakReference(notifyClient); var we = new WeakReference(notifyEnum);
+            for (int i = 0; i < 3; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); }
+            check("device callback survives garbage collection", wc.IsAlive && we.IsAlive);
+            check("headphones in use: the audio restart waits", WhyWait(false, false, 1e9) == "another output is in use");
+            check("TV in use: restart", WhyWait(false, true, 1e9) == "");
+            check("installer: restart whatever is in use", WhyWait(true, false, 1e9) == "");
+            check("just restarted: wait, don't drop it", WhyWait(false, true, 5).Length > 0);
+            Audio.DefaultId();
+            check("asking for the default output is safe", true);
+            Console.WriteLine(fail == 0 ? "ALL PASSED" : fail + " FAILED");
+            return fail == 0 ? 0 : 1;
+        }
+
+        /// <summary>now: restart Windows Audio at once if needed (the installer). The background keeper waits until the
+        /// TV is the output, so plugging it in never cuts off someone listening on headphones.</summary>
+        static void Reconcile(bool now)
         {
             var conf = Conf();
             string want = conf["device"];
             if (want.Length == 0) { if (verbose) Log("keeper.conf has no device= yet"); return; }
             bool hookWanted = conf["hook"] != "0";
-            bool restart = false;
+            bool tvInUse = false; string def = null;
+            if (!now) def = Audio.DefaultId();
             foreach (Endpoint ep in Endpoints(want))
             {
                 if (hookWanted && ApoInstalled())
                 {
                     string what = Hook(ep.Guid);
-                    if (what != null) { Log("hooked Equalizer APO into " + ep + ": " + what); if (ep.Active) restart = true; }
+                    if (what != null) { Log("hooked Equalizer APO into " + ep + ": " + what); if (ep.Active) restartDue = "new hook"; }
                 }
                 if (ep.Active) SetLayout(ep, conf);
+                if (ep.Active && (def == null || def.EndsWith(ep.Guid, StringComparison.OrdinalIgnoreCase))) tvInUse = true;
             }
-            if (restart) RestartAudio("new hook");
+            if (restartDue.Length == 0) return;
+            string wait = WhyWait(now, tvInUse, (DateTime.Now - lastRestart).TotalSeconds);
+            if (wait.Length == 0) { string why = restartDue; restartDue = waitLogged = ""; RestartAudio(why); }
+            else if (wait != waitLogged) { waitLogged = wait; Log("audio restart (" + restartDue + ") waits: " + wait); }
         }
 
         // ------------------------------------------------------------------ endpoints
@@ -1099,7 +1152,6 @@ namespace Roomfill
 
         static void RestartAudio(string why)
         {
-            if ((DateTime.Now - lastRestart).TotalSeconds < 60) { Log("audio restart skipped (rate limit): " + why); return; }
             lastRestart = DateTime.Now;
             try
             {
@@ -1201,6 +1253,13 @@ namespace Roomfill
             IMMDevice d;
             return en.GetDevice(id, out d) == 0 ? d : null;
         }
+        /// <summary>The output Windows plays to, or null when there is none.</summary>
+        public static string DefaultId()
+        {
+            IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            IMMDevice d; string id;
+            return en.GetDefaultAudioEndpoint(0, 1, out d) == 0 && d != null && d.GetId(out id) == 0 ? id : null;
+        }
         static IAudioClient Client(string id)
         {
             IMMDevice d = Device(id); if (d == null) return null;
@@ -1290,6 +1349,8 @@ namespace Roomfill
     interface IMMDevice
     {
         [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+        [PreserveSig] int OpenPropertyStore(int access, out IntPtr store);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
     }
     [Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioClient
@@ -1420,13 +1481,13 @@ Night 0
     }
     # the plugin reports its parameter names cut to 8 characters (VST2) and Equalizer APO only matches those;
     # "companion = on" and the like are not for the plugin
-    ((Get-Content $t) | ForEach-Object { if ($_ -match '^\s*([A-Za-z]+)\s+([0-9.]+)\s*$') { $Matches[1].Substring(0, [Math]::Min(8, $Matches[1].Length)) + " " + $Matches[2] } }) -join ' '
+    ((Get-Content $t) | ForEach-Object { if ($_ -match '^\s*(Center|Rear|DialogLock|LFE|RearDelay|Sharpness|Boost|Night|Scene)\s+([0-9]+(\.[0-9]*)?|\.[0-9]+)\s*$') { $Matches[1].Substring(0, [Math]::Min(8, $Matches[1].Length)) + " " + $Matches[2] } }) -join ' '
 }
 function Set-Tuning([string]$key, [double]$v) {
     $null = Get-Tuning                                       # creates the file if it is missing
     $t = Join-Path $Data "tuning.txt"
     $line = $key + " " + $v.ToString([Globalization.CultureInfo]::InvariantCulture)
-    $rx = "^\s*$key\s+[0-9.]+\s*$"; $old = @(Get-Content $t)
+    $rx = "^\s*$key(\s.*)?$"; $old = @(Get-Content $t)          # a mistyped value is replaced too
     $new = if ($old -match $rx) { @($old -replace $rx, $line) } else { $old + $line }
     [IO.File]::WriteAllLines($t, [string[]]$new)
 }
@@ -1529,7 +1590,8 @@ function Get-ConfValue([string]$key, [string]$default) {
 }
 function Set-Layout([string]$l) {
     if (-not (Test-Path $Conf)) { throw "not installed" }
-    $txt = (Get-Content $Conf) -replace '^\s*layout\s*=.*$', "layout=$l"
+    $txt = @(Get-Content $Conf) -replace '^\s*layout\s*=.*$', "layout=$l"
+    if (-not ($txt -match '^layout=')) { $txt = @($txt) + "layout=$l" }
     [IO.File]::WriteAllLines($Conf, $txt)
     "layout -> $l (the keeper applies it within a few seconds)"
 }
@@ -1599,7 +1661,7 @@ namespace RoomfillDash
                         if (isTarget)
                         {
                             s.TargetCount++;
-                            if (s.Target == null || (e.Active && !s.Target.Active)) s.Target = e;
+                            if (s.Target == null || (e.Active && (!s.Target.Active || e.Id == defId))) s.Target = e;      // two TV outputs: the one in use
                         }
                         if (!e.Active || !(isTarget || e.Id == defId)) continue;
                         if (isTarget) s.TargetPeaks = Peaks(dev);
@@ -1831,22 +1893,23 @@ namespace RoomfillDash
                     s.SideFresh = now - (long)v.ReadUInt64(56) < 3000;
                     s.TeleFresh = now - (long)v.ReadUInt64(232) < 3000;
                     s.Rate = (int)v.ReadUInt32(8); s.Mode = (int)v.ReadUInt32(28); s.Channels = (int)v.ReadUInt32(96);
-                    s.NnWeight = v.ReadSingle(68); s.InferMs = v.ReadSingle(72); s.LimiterDb = v.ReadSingle(76);
-                    s.SidePid = (int)v.ReadUInt32(80); s.MaskAge = v.ReadSingle(84); s.Hops = v.ReadUInt64(88);
+                    s.NnWeight = One(v, 68); s.InferMs = One(v, 72); s.LimiterDb = One(v, 76);
+                    s.SidePid = (int)v.ReadUInt32(80); s.MaskAge = One(v, 84); s.Hops = v.ReadUInt64(88);
                     s.SideState = (int)v.ReadUInt32(64); s.SceneId = (int)v.ReadUInt32(164);
                     Floats(v, 104, s.Params); Floats(v, 168, s.Score); Floats(v, 184, s.Applied);
-                    s.CpuOther = v.ReadSingle(196); s.Gpu = v.ReadSingle(200); s.OwnCpu = v.ReadSingle(204); s.OwnMb = v.ReadSingle(208);
-                    s.Flags = (int)v.ReadUInt32(212); s.Vram = v.ReadSingle(216); s.VramTot = v.ReadSingle(220); s.Temp = v.ReadSingle(224); s.Duty = v.ReadSingle(228);
+                    s.CpuOther = One(v, 196); s.Gpu = One(v, 200); s.OwnCpu = One(v, 204); s.OwnMb = One(v, 208);
+                    s.Flags = (int)v.ReadUInt32(212); s.Vram = One(v, 216); s.VramTot = One(v, 220); s.Temp = One(v, 224); s.Duty = One(v, 228);
                     var b = new byte[16]; v.ReadArray(240, b, 0, 16); s.Reason = Encoding.ASCII.GetString(b).TrimEnd('\0');
                     Floats(v, 256, s.InRms); Floats(v, 264, s.InPeak); Floats(v, 272, s.OutRms); Floats(v, 304, s.OutPeak);
-                    s.Corr = v.ReadSingle(336); s.CentreShare = v.ReadSingle(340); s.RearShare = v.ReadSingle(344); s.Dialogue = v.ReadSingle(348); s.MixW = v.ReadSingle(356);
-                    s.VoiceDb = v.ReadSingle(368); s.RestDb = v.ReadSingle(372); s.NightDb = v.ReadSingle(376);      // 0 with an older plugin
+                    s.Corr = One(v, 336); s.CentreShare = One(v, 340); s.RearShare = One(v, 344); s.Dialogue = One(v, 348); s.MixW = One(v, 356);
+                    s.VoiceDb = One(v, 368); s.RestDb = One(v, 372); s.NightDb = One(v, 376);      // 0 with an older plugin
                     return s;
                 }
             }
             catch { return null; }
         }
-        static void Floats(MemoryMappedViewAccessor v, int off, float[] a) { for (int i = 0; i < a.Length; i++) { float x = v.ReadSingle(off + 4 * i); a[i] = float.IsNaN(x) || float.IsInfinity(x) ? 0f : x; } }
+        static float One(MemoryMappedViewAccessor v, int off) { float x = v.ReadSingle(off); return float.IsNaN(x) || float.IsInfinity(x) ? 0f : x; }
+        static void Floats(MemoryMappedViewAccessor v, int off, float[] a) { for (int i = 0; i < a.Length; i++) a[i] = One(v, off + 4 * i); }
     }
 
     // ======================================================================== keeper status (async, every 3 s)
@@ -1982,6 +2045,7 @@ namespace RoomfillDash
             int pm = live ? shm.Mode : -1;
             bool aiOn = c.Mode == "ai", sideOk = shm != null && shm.SideFresh;
             string who = Who(onTgt);
+            bool paused = defElsewhere && onTgt.Count == 0;      // an app that keeps playing to the TV is still upmixed
             string fmt = live && shm.Channels > 0 ? (shm.Channels == 8 ? "7.1 " : "5.1 ") + (shm.Rate / 1000) + " kHz"
                        : k.Format.Length > 0 ? Regex.Replace(k.Format, @" \(0x[0-9A-Fa-f]+\)", "").Replace(" 48000 Hz", " 48k") : "-";
             bool stereoOut = (live && pm == 4) || Regex.IsMatch(k.Format, @"^(2ch|stereo)");
@@ -2007,11 +2071,11 @@ namespace RoomfillDash
             else if (shm.SideState == 2) ai = new Stage("AI ASSIST", "YIELDING", Col.Yellow);
             else if (shm.SideState == 3) ai = new Stage("AI ASSIST", "idle", Col.DarkGray);
             else ai = new Stage("AI ASSIST", "starting", Col.DarkGray);
-            Stage tv = tgtOn ? (defElsewhere ? new Stage("TV / BAR", "not default", Col.Yellow) : new Stage("TV / BAR", "on", Col.Green)) : new Stage("TV / BAR", "off", Col.Red);
+            Stage tv = tgtOn ? (paused ? new Stage("TV / BAR", "not in use", Col.DarkGray) : defElsewhere ? new Stage("TV / BAR", "not default", Col.Yellow) : new Stage("TV / BAR", "on", Col.Green)) : new Stage("TV / BAR", "off", Col.Red);
             d.Stages.AddRange(new[] { apps, mix, apo, rf, ai, tv });
 
             if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. The keeper waits and restores surround when it is back."; }
-            else if (defElsewhere) { d.Sev = "halt"; d.Head = "HALTED   Windows is playing to \"" + def.Name + "\", not the TV. Roomfill only works on the TV.  [O] switch back"; }
+            else if (paused) { d.Sev = "pause"; d.Head = "PAUSED   Windows plays to \"" + def.Name + "\", which Roomfill leaves alone. It carries on when the TV is the output again.  [O] switch back"; }
             else if (k.HookKnown && !k.Hooked) { d.Sev = "halt"; d.Head = "HALTED   the TV output is not hooked into the audio engine.  [R] repair"; }
             else if (stereoOut) { d.Sev = "halt"; d.Head = c.Layout == "stereo" ? "HALTED   layout is set to stereo: nothing to upmix into.  [L] back to surround" : "HALTED   the TV offers stereo only right now (eARC renegotiating?). The keeper switches to surround as soon as it can."; }
             else if (c.Mode == "off") { d.Sev = "info"; d.Head = "ORIGINAL stereo plays on the front speakers only; real 5.1/7.1 still passes through.  [1] upmix"; }
@@ -2030,7 +2094,8 @@ namespace RoomfillDash
             }
             else { d.Sev = "idle"; d.Head = "READY    nothing playing. " + (aiOn ? "Roomfill and the AI start" : "Roomfill starts") + " with the next sound."; }
             if ((c.Night > 0 || c.Boost > 0) && c.Mode != "off" && c.Mode != "hidden" && !c.ExtrasReached) d.Notes.Add(new Seg("night mode / voices are set but the plugin isn't using them: press the key again; if that doesn't help, [R] repair updates the plugin", Col.Yellow));
-            if (elsewhere.Count > 0 && !defElsewhere) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
+            if (live && pm == 1 && aiOn && (shm.Rate < 44000 || shm.Rate > 48100)) d.Notes.Add(new Seg("the TV output runs at " + shm.Rate + " Hz: the AI only works at 48000. Set 48000 Hz in Windows' sound settings", Col.Yellow));
+            if (elsewhere.Count > 0 && !paused) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
             if (live && shm.LimiterDb < -3) d.Notes.Add(new Seg(string.Format(CultureInfo.InvariantCulture, "limiter working hard ({0:0.0} dB): turn the source down a little", shm.LimiterDb), Col.Yellow));
             return d;
         }
@@ -2109,7 +2174,7 @@ namespace RoomfillDash
             // header
             var sev = new Dictionary<string, Tuple<string, Col>> {
                 { "ok", Tuple.Create("LIVE", Col.Green) }, { "info", Tuple.Create("LIVE", Col.Cyan) }, { "warn", Tuple.Create("CHECK", Col.Yellow) },
-                { "halt", Tuple.Create("HALTED", Col.Red) }, { "stop", Tuple.Create("STOPPED", Col.Red) }, { "idle", Tuple.Create("READY", Col.DarkGray) } }[d.Sev];
+                { "halt", Tuple.Create("HALTED", Col.Red) }, { "stop", Tuple.Create("STOPPED", Col.Red) }, { "pause", Tuple.Create("PAUSED", Col.Yellow) }, { "idle", Tuple.Create("READY", Col.DarkGray) } }[d.Sev];
             string title = " ROOMFILL " + c.Version + " ", now = DateTime.Now.ToString("HH:mm:ss");
             string upd = c.Installed.Length > 0 && c.Version.Length > 0 && c.Installed != c.Version ? " script " + c.Version + ", installed " + c.Installed + ": [R] updates " : "";
             int rightLen = 3 + sev.Item1.Length + 2 + now.Length + 1;
@@ -2947,6 +3012,7 @@ namespace RoomfillDash
             if (abTest != null && abTest.Locked) return "blind A/B test is running: Esc stops it";
             return "";
         }
+        static string TvId() { var c = latestCtx; return c != null && c.Au != null && c.Au.Target != null && c.Au.Target.Active ? c.Au.Target.Id : null; }
         static bool SetModeSync(string mode)
         {
             try
@@ -3058,15 +3124,15 @@ namespace RoomfillDash
             var tap = new DialogueTap();
             int pickIdx = 0;
             string lastSpkKey = "";
-            speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data);
-            roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data, delegate { return RoomTxtStore.PathFor(eq); });
+            speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data);
+            roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data, delegate { return RoomTxtStore.PathFor(eq); });
             speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : abTest.Locked ? "blind A/B test is running" : ""; };
             roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : abTest.Locked ? "blind A/B test is running" : ""; };
             string incPath = eq == null ? "" : Path.Combine(eq, @"config\roomfill.txt");
             if (eq != null && AbFiles.Recover(incPath, Data)) dash.AddEvent("blind A/B was cut off last time: your mode is restored", Col.Yellow);
             abTest = new AbTestController(delegate { return latestCtx; }, ShmView.Read, SetModeSync, QueueSpkEvent, delegate { if (eq == null) throw new InvalidOperationException("Equalizer APO is not installed"); return new AbFiles(incPath, Data); }, Data);
             abTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : roomProbe.Locked ? "room check is running" : ""; };
-            onClose = delegate(int ev) { abTest.AbortAndWait(); return false; };      // the window's X button: put the mode back first
+            onClose = delegate(int ev) { speakerTest.AbortAndWait(); roomProbe.AbortAndWait(); abTest.AbortAndWait(); return false; };      // the window's X button: put the mode back first
             SetConsoleCtrlHandler(onClose, true);
             var clock = Stopwatch.StartNew(); int frames = 0;
             if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
@@ -3397,7 +3463,8 @@ namespace RoomfillDash
             var hot = Shm(); hot.LimiterDb = -6.5f;
             var cases = new List<Case> {
                 new Case { N = "TV off", K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^STOPPED", StageLabel = "TV / BAR", StageText = "off" },
-                new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^HALTED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not default" },
+                new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^PAUSED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not in use", Shows = @"PAUSED  \d" },
+                new Case { N = "headphones default, vlc still on the TV", K = K(), Shm = Shm(1, 1), Au = Au(Ep("bt", "Headphones"), Tv, S("vlc"), S("chrome", true, false, "Headphones")), Head = "^UPMIXING +stereo from vlc", Note = "chrome -> Headphones", StageLabel = "TV / BAR", StageText = "not default" },
                 new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
                 new Case { N = "TV offers stereo only", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*stereo only", StageLabel = "WINDOWS MIX", StageText = "stereo" },
                 new Case { N = "output not hooked", K = K("5.1 (0x60F) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
@@ -3437,6 +3504,27 @@ namespace RoomfillDash
                 Console.WriteLine((ok ? "PASS  " : "FAIL  ") + t.N.PadRight(38) + d.Head);
                 if (!ok) { fail++; Console.WriteLine("      stage " + t.StageLabel + " = " + (st == null ? "?" : st.Text) + " (want " + t.StageText + "); notes: " + string.Join(" | ", d.Notes.Select(n => n.T).ToArray()) + "; lines over 104: " + wide); }
             }
+            // every combination of states must give a headline and a frame that fits
+            int combos = 0, broken = 0; string firstBroken = "";
+            var bt = Ep("bt", "Headphones (a very long Bluetooth name that goes on and on Stereo)"); var off = Ep("tv", "INSIGNIA-TV", false);
+            var snaps = new Snap[] { null, new Snap(), Au(null, null), Au(null, off), Au(bt, null), Au(bt, off, S("chrome", true, false, "Headphones")), Au(bt, Tv), Au(bt, Tv, S("vlc")), Au(Tv, Tv), Au(Tv, Tv, S("vlc"), S("a process with a really long name.exe"), S("discord", true, false, "Headset")) };
+            var oddShm = Shm(1, 1); oddShm.Rate = 96000; oddShm.InferMs = float.NaN; oddShm.LimiterDb = float.NegativeInfinity; oddShm.Dialogue = float.NaN; oddShm.Corr = float.NaN; oddShm.CentreShare = float.PositiveInfinity; oddShm.SceneId = 99; oddShm.Channels = 0; oddShm.Reason = "";
+            foreach (string mo in new[] { "off", "dsp", "ai", "matrix", "weird" }) foreach (string la in new[] { "auto", "stereo", "" })
+                foreach (var ki in new[] { new KeeperInfo(), K(), K("", false), K("stereo (0x3) 48000 Hz"), K("5.1 (0x60F) 48000 Hz", true, false), K("?") })
+                    foreach (var sn in snaps) foreach (var sh in new[] { null, Shm(0, 0), Shm(1, 1), Shm(1, 2), Shm(2, 3), Shm(3, 3), Shm(4, 0), Shm(77, 77), dead, oddShm })
+                    {
+                        combos++;
+                        try
+                        {
+                            var x = new Ctx { Shm = sh, Au = sn, K = ki, Mode = mo, Layout = la, Version = "test", Installed = "", AiInstalled = combos % 2 == 0, Night = combos % 3 == 0 ? 1 : 0, Boost = combos % 5 == 0 ? .5 : 0 };
+                            var dg = Dashboard.Diagnose(x); var fr = new Dashboard().Build(x, "", combos % 7 == 0 ? 80 : 104, 5);
+                            string js = Json.BuildState(x, dg, new List<Tuple<string, string, Col>>(), null, null, null, false);
+                            int wmax = fr.Max(l => Fb.Len(l)), wlim = combos % 7 == 0 ? 80 : 104;
+                            if (dg.Head.Length < 5 || (wmax > wlim && wlim == 104) || Regex.IsMatch(js, @"[:,\[]-?(NaN|Infinity)")) { broken++; if (firstBroken.Length == 0) firstBroken = "width " + wmax + "/" + wlim + ", json " + (Regex.IsMatch(js, @"[:,\[]-?(NaN|Infinity)")) + ", mode " + mo + ": " + dg.Head; }
+                        }
+                        catch (Exception e) { broken++; if (firstBroken.Length == 0) firstBroken = e.ToString(); }
+                    }
+            Console.WriteLine((broken == 0 ? "PASS  " : "FAIL  ") + combos + " state combinations draw and export cleanly" + (broken == 0 ? "" : ": " + broken + " don't, first: " + firstBroken)); if (broken > 0) fail++;
             var cc = new Ctx { Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), K = K(), Mode = "ai", Version = "test", AiInstalled = true };
             var dash = new Dashboard(); var sw = Stopwatch.StartNew();
             for (int i = 0; i < 200; i++) dash.Build(cc, "", 104, 5);
@@ -5112,6 +5200,7 @@ namespace RoomfillDash
                 l = new HttpListener();
                 l.Prefixes.Add(prefix);
                 l.Start();
+                try { l.TimeoutManager.EntityBody = l.TimeoutManager.DrainEntityBody = TimeSpan.FromSeconds(10); } catch { }      // a stalled phone must not hold a thread for 2 minutes
                 listener = l;
                 return true;
             }
@@ -5145,8 +5234,22 @@ namespace RoomfillDash
             if (ns != null) PublicNetwork = ns.PublicNetwork;
         }
 
+        DateTime nextHost = DateTime.MinValue; int hostBusy;
+        /// <summary>The PC's address can change (sleep, another network): the link and the QR code follow.</summary>
+        void FollowAddress()
+        {
+            if (!Running || LocalhostOnly || DateTime.Now < nextHost || Interlocked.Exchange(ref hostBusy, 1) == 1) return;
+            nextHost = DateTime.Now.AddSeconds(15);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { string ip = DetectLanIp(); if (ip != null && ip != Host) { Host = ip; Url = "http://" + ip + ":" + Port + "/?t=" + Token; } }
+                finally { Interlocked.Exchange(ref hostBusy, 0); }
+            });
+        }
+
         public WebInfo Info()
         {
+            FollowAddress();
             int count, lastSec;
             Router.ClientSummary(DateTime.Now, out count, out lastSec);
             return new WebInfo
@@ -5170,8 +5273,14 @@ namespace RoomfillDash
             while (!stopping)
             {
                 HttpListenerContext ctx;
-                try { ctx = listener.GetContext(); }
-                catch { break; }
+                var l = listener;
+                try { ctx = l.GetContext(); }
+                catch
+                {
+                    // one broken connection must not end the server
+                    if (stopping || l == null || !l.IsListening) break;
+                    Thread.Sleep(50); continue;
+                }
                 ThreadPool.QueueUserWorkItem(delegate { Serve(ctx); });
             }
         }
@@ -5290,7 +5399,7 @@ namespace RoomfillDash
             ".brand{font-weight:700;letter-spacing:.08em;color:var(--cyan);font-size:14px}" +
             ".pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:700;background:var(--card);border:1px solid var(--line)}" +
             ".dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}" +
-            ".ok .dot{background:var(--green)}.info .dot{background:var(--cyan)}.warn .dot{background:var(--yellow)}.halt .dot,.stop .dot{background:var(--red)}" +
+            ".ok .dot{background:var(--green)}.info .dot{background:var(--cyan)}.warn .dot{background:var(--yellow)}.pause .dot{background:var(--yellow)}.halt .dot,.stop .dot{background:var(--red)}" +
             "nav{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}nav::-webkit-scrollbar{display:none}" +
             "nav button{flex:0 0 auto;background:none;border:0;color:var(--dim);padding:10px 12px;font-family:inherit;font-size:13px;font-weight:600;border-bottom:2px solid transparent}" +
             "nav button.on{color:var(--fg);border-bottom-color:var(--cyan)}" +
@@ -5408,7 +5517,7 @@ namespace RoomfillDash
             "</main><script>" +
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
             "var $=function(id){return document.getElementById(id)};" +
-            "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],stop:['STOPPED','stop'],idle:['READY','']};" +
+            "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],pause:['PAUSED','pause'],stop:['STOPPED','stop'],idle:['READY','']};" +
             "var curTab='status',testState=null,abState=null,abHtml='',picking=false,lastPickKey='',roomState=null,micCtx=null,micStream=null,micNode=null,micOk=false,micProcOff=false,micBad='',micSr=0,micRmsDb=-120,micClip=false,recActive=false,recChunks=[],recLen=0,roomQuick=false,uploadPct=0,uploadingNow=false;" +
             "function openTab(t){curTab=t;var tabs=document.querySelectorAll('#tabs button');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j].getAttribute('data-t')===t?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';if(t==='test')pollTest();if(t==='ab')pollAb();if(t==='room'){renderMicBox();pollRoom();}updateBanner();}" +
             "var tabs=document.querySelectorAll('#tabs button');for(var i=0;i<tabs.length;i++){tabs[i].onclick=function(){openTab(this.getAttribute('data-t'));};}" +
@@ -6152,7 +6261,6 @@ namespace RoomfillDash
 
     public sealed class WaveOutPlayer : ISpeakerPlayer
     {
-        const uint WAVE_MAPPER = 0xFFFFFFFFu;
         const int CALLBACK_NULL = 0;
         const int WAVE_FORMAT_EXTENSIBLE = 0xFFFE;
         const int WHDR_DONE = 1;
@@ -6189,6 +6297,8 @@ namespace RoomfillDash
             public IntPtr reserved;
         }
 
+        [DllImport("winmm.dll")] static extern uint waveOutGetNumDevs();
+        [DllImport("winmm.dll")] static extern int waveOutMessage(IntPtr dev, int msg, IntPtr p1, IntPtr p2);
         [DllImport("winmm.dll")] static extern int waveOutOpen(out IntPtr hwo, uint devId, ref WAVEFORMATEXTENSIBLE fmt, IntPtr cb, IntPtr inst, int flags);
         [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr hwo, IntPtr hdr, int size);
         [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr hwo, IntPtr hdr, int size);
@@ -6198,6 +6308,38 @@ namespace RoomfillDash
 
         volatile bool stopRequested;
         readonly ManualResetEvent stopEvent = new ManualResetEvent(false);
+
+        readonly Func<string> endpoint;
+        /// <summary>endpoint: id of the output to play to. Test sounds are bound to it: the "default device" would
+        /// carry them over to headphones that connect halfway.</summary>
+        public WaveOutPlayer(Func<string> endpoint) { this.endpoint = endpoint; }
+
+        /// <summary>waveOut's number for a Core Audio endpoint, -1 if it isn't there (any more).</summary>
+        public static int FindDevice(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return -1;
+            uint n = waveOutGetNumDevs();
+            IntPtr len = Marshal.AllocHGlobal(8);
+            try
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    Marshal.WriteInt64(len, 0);
+                    if (waveOutMessage((IntPtr)i, 0x811, len, IntPtr.Zero) != 0) continue;       // DRV_QUERYFUNCTIONINSTANCEIDSIZE
+                    int bytes = Marshal.ReadInt32(len); if (bytes <= 2 || bytes > 4096) continue;
+                    IntPtr s = Marshal.AllocHGlobal(bytes + 2);
+                    try
+                    {
+                        if (waveOutMessage((IntPtr)i, 0x812, s, (IntPtr)bytes) != 0) continue;   // DRV_QUERYFUNCTIONINSTANCEID
+                        Marshal.WriteInt16(s, bytes, 0);
+                        if (string.Equals(Marshal.PtrToStringUni(s), id, StringComparison.OrdinalIgnoreCase)) return i;
+                    }
+                    finally { Marshal.FreeHGlobal(s); }
+                }
+            }
+            finally { Marshal.FreeHGlobal(len); }
+            return -1;
+        }
 
         public static WAVEFORMATEXTENSIBLE MakeFormat(int channels, int sampleRate, uint channelMask)
         {
@@ -6232,7 +6374,10 @@ namespace RoomfillDash
 
             var fmt = MakeFormat(channels, sampleRate, channelMask);
             IntPtr hwo;
-            int mmr = waveOutOpen(out hwo, WAVE_MAPPER, ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
+            string id = null; try { id = endpoint == null ? null : endpoint(); } catch { }
+            int dev = FindDevice(id);
+            if (dev < 0) { error = "the TV output is gone: is the TV / soundbar on?"; return false; }
+            int mmr = waveOutOpen(out hwo, (uint)dev, ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
             if (mmr != 0)
             {
                 error = "waveOutOpen failed (code " + mmr + ")";
@@ -6258,8 +6403,10 @@ namespace RoomfillDash
                 }
 
                 int pos = 0;
+                var progress = System.Diagnostics.Stopwatch.StartNew();      // an output that vanishes may never hand a buffer back
                 while (true)
                 {
+                    if (progress.ElapsedMilliseconds > 3000) { error = "the TV output stopped taking sound (switched off?)"; waveOutReset(hwo); return false; }
                     if (stopRequested || (shouldStop != null && shouldStop()))
                     {
                         cancelled = true;
@@ -6278,6 +6425,7 @@ namespace RoomfillDash
                                 waveOutUnprepareHeader(hwo, hdrPtrs[i], hdrSize);
                                 prepared[i] = false;
                                 inFlight[i] = false;
+                                progress.Restart();
                             }
                             else anyBusy = true;
                         }
@@ -7007,6 +7155,9 @@ namespace RoomfillDash
             int fail = 0;
 
             // 1. WAVEFORMATEXTENSIBLE layout & masks
+            Check("spk: an output that isn't there is not played to", WaveOutPlayer.FindDevice(null) == -1 && WaveOutPlayer.FindDevice("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}") == -1, ref fail);
+            bool goneC; string goneE;
+            Check("spk: gone TV is an error, not the default output", !new WaveOutPlayer(delegate { return "gone"; }).PlayPcm16(new byte[9600], 2, 48000, 3, null, out goneC, out goneE) && goneE.Contains("TV output is gone"), ref fail);
             var fmt6 = WaveOutPlayer.MakeFormat(6, 48000, 0x60F);
             var fmt8 = WaveOutPlayer.MakeFormat(8, 48000, 0x63F);
             Check("spk: WAVEFORMATEXTENSIBLE size == 40", Marshal.SizeOf(typeof(WaveOutPlayer.WAVEFORMATEXTENSIBLE)) == 40, ref fail);
@@ -10717,8 +10868,10 @@ Get-Process RoomfillKeeper -ErrorAction SilentlyContinue | Stop-Process -Force
 $r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$kexe", "/r:System.ServiceProcess.dll", $ks)
 if ($r.Code -ne 0) { throw "keeper build failed:`n$($r.Out -join "`n")" }
 $act = New-ScheduledTaskAction -Execute $kexe
-$trg = New-ScheduledTaskTrigger -AtStartup
-$set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+# the task's own "restart on failure" only covers a failed start, not a crash: the second trigger looks every minute
+# and does nothing while the keeper runs (IgnoreNew)
+$trg = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)))
+$set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
 $pri = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 Register-ScheduledTask -TaskName "Roomfill Keeper" -Action $act -Trigger $trg -Settings $set -Principal $pri -Force | Out-Null
 (Invoke-Native $kexe @("--once")).Out | ForEach-Object { Say "  $_" }
@@ -10811,7 +10964,7 @@ else {
         $pyw = Join-Path $venv "Scripts\pythonw.exe"
         Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         $act = New-ScheduledTaskAction -Execute $pyw -Argument "-I `"$sc`"" -WorkingDirectory $Data
-        $trg = New-ScheduledTaskTrigger -AtLogOn
+        $trg = @((New-ScheduledTaskTrigger -AtLogOn), (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)))      # back within a minute after a crash, like the keeper
         $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 5 -MultipleInstances IgnoreNew
         $users = (New-Object Security.Principal.SecurityIdentifier "S-1-5-32-545").Translate([Security.Principal.NTAccount]).Value
         $pri = New-ScheduledTaskPrincipal -GroupId $users -RunLevel Limited     # any signed-in user, in their session

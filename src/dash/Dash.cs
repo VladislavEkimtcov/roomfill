@@ -61,7 +61,7 @@ namespace RoomfillDash
                         if (isTarget)
                         {
                             s.TargetCount++;
-                            if (s.Target == null || (e.Active && !s.Target.Active)) s.Target = e;
+                            if (s.Target == null || (e.Active && (!s.Target.Active || e.Id == defId))) s.Target = e;      // two TV outputs: the one in use
                         }
                         if (!e.Active || !(isTarget || e.Id == defId)) continue;
                         if (isTarget) s.TargetPeaks = Peaks(dev);
@@ -293,22 +293,23 @@ namespace RoomfillDash
                     s.SideFresh = now - (long)v.ReadUInt64(56) < 3000;
                     s.TeleFresh = now - (long)v.ReadUInt64(232) < 3000;
                     s.Rate = (int)v.ReadUInt32(8); s.Mode = (int)v.ReadUInt32(28); s.Channels = (int)v.ReadUInt32(96);
-                    s.NnWeight = v.ReadSingle(68); s.InferMs = v.ReadSingle(72); s.LimiterDb = v.ReadSingle(76);
-                    s.SidePid = (int)v.ReadUInt32(80); s.MaskAge = v.ReadSingle(84); s.Hops = v.ReadUInt64(88);
+                    s.NnWeight = One(v, 68); s.InferMs = One(v, 72); s.LimiterDb = One(v, 76);
+                    s.SidePid = (int)v.ReadUInt32(80); s.MaskAge = One(v, 84); s.Hops = v.ReadUInt64(88);
                     s.SideState = (int)v.ReadUInt32(64); s.SceneId = (int)v.ReadUInt32(164);
                     Floats(v, 104, s.Params); Floats(v, 168, s.Score); Floats(v, 184, s.Applied);
-                    s.CpuOther = v.ReadSingle(196); s.Gpu = v.ReadSingle(200); s.OwnCpu = v.ReadSingle(204); s.OwnMb = v.ReadSingle(208);
-                    s.Flags = (int)v.ReadUInt32(212); s.Vram = v.ReadSingle(216); s.VramTot = v.ReadSingle(220); s.Temp = v.ReadSingle(224); s.Duty = v.ReadSingle(228);
+                    s.CpuOther = One(v, 196); s.Gpu = One(v, 200); s.OwnCpu = One(v, 204); s.OwnMb = One(v, 208);
+                    s.Flags = (int)v.ReadUInt32(212); s.Vram = One(v, 216); s.VramTot = One(v, 220); s.Temp = One(v, 224); s.Duty = One(v, 228);
                     var b = new byte[16]; v.ReadArray(240, b, 0, 16); s.Reason = Encoding.ASCII.GetString(b).TrimEnd('\0');
                     Floats(v, 256, s.InRms); Floats(v, 264, s.InPeak); Floats(v, 272, s.OutRms); Floats(v, 304, s.OutPeak);
-                    s.Corr = v.ReadSingle(336); s.CentreShare = v.ReadSingle(340); s.RearShare = v.ReadSingle(344); s.Dialogue = v.ReadSingle(348); s.MixW = v.ReadSingle(356);
-                    s.VoiceDb = v.ReadSingle(368); s.RestDb = v.ReadSingle(372); s.NightDb = v.ReadSingle(376);      // 0 with an older plugin
+                    s.Corr = One(v, 336); s.CentreShare = One(v, 340); s.RearShare = One(v, 344); s.Dialogue = One(v, 348); s.MixW = One(v, 356);
+                    s.VoiceDb = One(v, 368); s.RestDb = One(v, 372); s.NightDb = One(v, 376);      // 0 with an older plugin
                     return s;
                 }
             }
             catch { return null; }
         }
-        static void Floats(MemoryMappedViewAccessor v, int off, float[] a) { for (int i = 0; i < a.Length; i++) { float x = v.ReadSingle(off + 4 * i); a[i] = float.IsNaN(x) || float.IsInfinity(x) ? 0f : x; } }
+        static float One(MemoryMappedViewAccessor v, int off) { float x = v.ReadSingle(off); return float.IsNaN(x) || float.IsInfinity(x) ? 0f : x; }
+        static void Floats(MemoryMappedViewAccessor v, int off, float[] a) { for (int i = 0; i < a.Length; i++) a[i] = One(v, off + 4 * i); }
     }
 
     // ======================================================================== keeper status (async, every 3 s)
@@ -444,6 +445,7 @@ namespace RoomfillDash
             int pm = live ? shm.Mode : -1;
             bool aiOn = c.Mode == "ai", sideOk = shm != null && shm.SideFresh;
             string who = Who(onTgt);
+            bool paused = defElsewhere && onTgt.Count == 0;      // an app that keeps playing to the TV is still upmixed
             string fmt = live && shm.Channels > 0 ? (shm.Channels == 8 ? "7.1 " : "5.1 ") + (shm.Rate / 1000) + " kHz"
                        : k.Format.Length > 0 ? Regex.Replace(k.Format, @" \(0x[0-9A-Fa-f]+\)", "").Replace(" 48000 Hz", " 48k") : "-";
             bool stereoOut = (live && pm == 4) || Regex.IsMatch(k.Format, @"^(2ch|stereo)");
@@ -469,11 +471,11 @@ namespace RoomfillDash
             else if (shm.SideState == 2) ai = new Stage("AI ASSIST", "YIELDING", Col.Yellow);
             else if (shm.SideState == 3) ai = new Stage("AI ASSIST", "idle", Col.DarkGray);
             else ai = new Stage("AI ASSIST", "starting", Col.DarkGray);
-            Stage tv = tgtOn ? (defElsewhere ? new Stage("TV / BAR", "not default", Col.Yellow) : new Stage("TV / BAR", "on", Col.Green)) : new Stage("TV / BAR", "off", Col.Red);
+            Stage tv = tgtOn ? (paused ? new Stage("TV / BAR", "not in use", Col.DarkGray) : defElsewhere ? new Stage("TV / BAR", "not default", Col.Yellow) : new Stage("TV / BAR", "on", Col.Green)) : new Stage("TV / BAR", "off", Col.Red);
             d.Stages.AddRange(new[] { apps, mix, apo, rf, ai, tv });
 
             if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. The keeper waits and restores surround when it is back."; }
-            else if (defElsewhere) { d.Sev = "halt"; d.Head = "HALTED   Windows is playing to \"" + def.Name + "\", not the TV. Roomfill only works on the TV.  [O] switch back"; }
+            else if (paused) { d.Sev = "pause"; d.Head = "PAUSED   Windows plays to \"" + def.Name + "\", which Roomfill leaves alone. It carries on when the TV is the output again.  [O] switch back"; }
             else if (k.HookKnown && !k.Hooked) { d.Sev = "halt"; d.Head = "HALTED   the TV output is not hooked into the audio engine.  [R] repair"; }
             else if (stereoOut) { d.Sev = "halt"; d.Head = c.Layout == "stereo" ? "HALTED   layout is set to stereo: nothing to upmix into.  [L] back to surround" : "HALTED   the TV offers stereo only right now (eARC renegotiating?). The keeper switches to surround as soon as it can."; }
             else if (c.Mode == "off") { d.Sev = "info"; d.Head = "ORIGINAL stereo plays on the front speakers only; real 5.1/7.1 still passes through.  [1] upmix"; }
@@ -492,7 +494,8 @@ namespace RoomfillDash
             }
             else { d.Sev = "idle"; d.Head = "READY    nothing playing. " + (aiOn ? "Roomfill and the AI start" : "Roomfill starts") + " with the next sound."; }
             if ((c.Night > 0 || c.Boost > 0) && c.Mode != "off" && c.Mode != "hidden" && !c.ExtrasReached) d.Notes.Add(new Seg("night mode / voices are set but the plugin isn't using them: press the key again; if that doesn't help, [R] repair updates the plugin", Col.Yellow));
-            if (elsewhere.Count > 0 && !defElsewhere) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
+            if (live && pm == 1 && aiOn && (shm.Rate < 44000 || shm.Rate > 48100)) d.Notes.Add(new Seg("the TV output runs at " + shm.Rate + " Hz: the AI only works at 48000. Set 48000 Hz in Windows' sound settings", Col.Yellow));
+            if (elsewhere.Count > 0 && !paused) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
             if (live && shm.LimiterDb < -3) d.Notes.Add(new Seg(string.Format(CultureInfo.InvariantCulture, "limiter working hard ({0:0.0} dB): turn the source down a little", shm.LimiterDb), Col.Yellow));
             return d;
         }
@@ -571,7 +574,7 @@ namespace RoomfillDash
             // header
             var sev = new Dictionary<string, Tuple<string, Col>> {
                 { "ok", Tuple.Create("LIVE", Col.Green) }, { "info", Tuple.Create("LIVE", Col.Cyan) }, { "warn", Tuple.Create("CHECK", Col.Yellow) },
-                { "halt", Tuple.Create("HALTED", Col.Red) }, { "stop", Tuple.Create("STOPPED", Col.Red) }, { "idle", Tuple.Create("READY", Col.DarkGray) } }[d.Sev];
+                { "halt", Tuple.Create("HALTED", Col.Red) }, { "stop", Tuple.Create("STOPPED", Col.Red) }, { "pause", Tuple.Create("PAUSED", Col.Yellow) }, { "idle", Tuple.Create("READY", Col.DarkGray) } }[d.Sev];
             string title = " ROOMFILL " + c.Version + " ", now = DateTime.Now.ToString("HH:mm:ss");
             string upd = c.Installed.Length > 0 && c.Version.Length > 0 && c.Installed != c.Version ? " script " + c.Version + ", installed " + c.Installed + ": [R] updates " : "";
             int rightLen = 3 + sev.Item1.Length + 2 + now.Length + 1;
@@ -1409,6 +1412,7 @@ namespace RoomfillDash
             if (abTest != null && abTest.Locked) return "blind A/B test is running: Esc stops it";
             return "";
         }
+        static string TvId() { var c = latestCtx; return c != null && c.Au != null && c.Au.Target != null && c.Au.Target.Active ? c.Au.Target.Id : null; }
         static bool SetModeSync(string mode)
         {
             try
@@ -1520,15 +1524,15 @@ namespace RoomfillDash
             var tap = new DialogueTap();
             int pickIdx = 0;
             string lastSpkKey = "";
-            speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data);
-            roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data, delegate { return RoomTxtStore.PathFor(eq); });
+            speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data);
+            roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data, delegate { return RoomTxtStore.PathFor(eq); });
             speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : abTest.Locked ? "blind A/B test is running" : ""; };
             roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : abTest.Locked ? "blind A/B test is running" : ""; };
             string incPath = eq == null ? "" : Path.Combine(eq, @"config\roomfill.txt");
             if (eq != null && AbFiles.Recover(incPath, Data)) dash.AddEvent("blind A/B was cut off last time: your mode is restored", Col.Yellow);
             abTest = new AbTestController(delegate { return latestCtx; }, ShmView.Read, SetModeSync, QueueSpkEvent, delegate { if (eq == null) throw new InvalidOperationException("Equalizer APO is not installed"); return new AbFiles(incPath, Data); }, Data);
             abTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : roomProbe.Locked ? "room check is running" : ""; };
-            onClose = delegate(int ev) { abTest.AbortAndWait(); return false; };      // the window's X button: put the mode back first
+            onClose = delegate(int ev) { speakerTest.AbortAndWait(); roomProbe.AbortAndWait(); abTest.AbortAndWait(); return false; };      // the window's X button: put the mode back first
             SetConsoleCtrlHandler(onClose, true);
             var clock = Stopwatch.StartNew(); int frames = 0;
             if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
@@ -1859,7 +1863,8 @@ namespace RoomfillDash
             var hot = Shm(); hot.LimiterDb = -6.5f;
             var cases = new List<Case> {
                 new Case { N = "TV off", K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^STOPPED", StageLabel = "TV / BAR", StageText = "off" },
-                new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^HALTED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not default" },
+                new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^PAUSED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not in use", Shows = @"PAUSED  \d" },
+                new Case { N = "headphones default, vlc still on the TV", K = K(), Shm = Shm(1, 1), Au = Au(Ep("bt", "Headphones"), Tv, S("vlc"), S("chrome", true, false, "Headphones")), Head = "^UPMIXING +stereo from vlc", Note = "chrome -> Headphones", StageLabel = "TV / BAR", StageText = "not default" },
                 new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
                 new Case { N = "TV offers stereo only", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*stereo only", StageLabel = "WINDOWS MIX", StageText = "stereo" },
                 new Case { N = "output not hooked", K = K("5.1 (0x60F) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
@@ -1899,6 +1904,27 @@ namespace RoomfillDash
                 Console.WriteLine((ok ? "PASS  " : "FAIL  ") + t.N.PadRight(38) + d.Head);
                 if (!ok) { fail++; Console.WriteLine("      stage " + t.StageLabel + " = " + (st == null ? "?" : st.Text) + " (want " + t.StageText + "); notes: " + string.Join(" | ", d.Notes.Select(n => n.T).ToArray()) + "; lines over 104: " + wide); }
             }
+            // every combination of states must give a headline and a frame that fits
+            int combos = 0, broken = 0; string firstBroken = "";
+            var bt = Ep("bt", "Headphones (a very long Bluetooth name that goes on and on Stereo)"); var off = Ep("tv", "INSIGNIA-TV", false);
+            var snaps = new Snap[] { null, new Snap(), Au(null, null), Au(null, off), Au(bt, null), Au(bt, off, S("chrome", true, false, "Headphones")), Au(bt, Tv), Au(bt, Tv, S("vlc")), Au(Tv, Tv), Au(Tv, Tv, S("vlc"), S("a process with a really long name.exe"), S("discord", true, false, "Headset")) };
+            var oddShm = Shm(1, 1); oddShm.Rate = 96000; oddShm.InferMs = float.NaN; oddShm.LimiterDb = float.NegativeInfinity; oddShm.Dialogue = float.NaN; oddShm.Corr = float.NaN; oddShm.CentreShare = float.PositiveInfinity; oddShm.SceneId = 99; oddShm.Channels = 0; oddShm.Reason = "";
+            foreach (string mo in new[] { "off", "dsp", "ai", "matrix", "weird" }) foreach (string la in new[] { "auto", "stereo", "" })
+                foreach (var ki in new[] { new KeeperInfo(), K(), K("", false), K("stereo (0x3) 48000 Hz"), K("5.1 (0x60F) 48000 Hz", true, false), K("?") })
+                    foreach (var sn in snaps) foreach (var sh in new[] { null, Shm(0, 0), Shm(1, 1), Shm(1, 2), Shm(2, 3), Shm(3, 3), Shm(4, 0), Shm(77, 77), dead, oddShm })
+                    {
+                        combos++;
+                        try
+                        {
+                            var x = new Ctx { Shm = sh, Au = sn, K = ki, Mode = mo, Layout = la, Version = "test", Installed = "", AiInstalled = combos % 2 == 0, Night = combos % 3 == 0 ? 1 : 0, Boost = combos % 5 == 0 ? .5 : 0 };
+                            var dg = Dashboard.Diagnose(x); var fr = new Dashboard().Build(x, "", combos % 7 == 0 ? 80 : 104, 5);
+                            string js = Json.BuildState(x, dg, new List<Tuple<string, string, Col>>(), null, null, null, false);
+                            int wmax = fr.Max(l => Fb.Len(l)), wlim = combos % 7 == 0 ? 80 : 104;
+                            if (dg.Head.Length < 5 || (wmax > wlim && wlim == 104) || Regex.IsMatch(js, @"[:,\[]-?(NaN|Infinity)")) { broken++; if (firstBroken.Length == 0) firstBroken = "width " + wmax + "/" + wlim + ", json " + (Regex.IsMatch(js, @"[:,\[]-?(NaN|Infinity)")) + ", mode " + mo + ": " + dg.Head; }
+                        }
+                        catch (Exception e) { broken++; if (firstBroken.Length == 0) firstBroken = e.ToString(); }
+                    }
+            Console.WriteLine((broken == 0 ? "PASS  " : "FAIL  ") + combos + " state combinations draw and export cleanly" + (broken == 0 ? "" : ": " + broken + " don't, first: " + firstBroken)); if (broken > 0) fail++;
             var cc = new Ctx { Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), K = K(), Mode = "ai", Version = "test", AiInstalled = true };
             var dash = new Dashboard(); var sw = Stopwatch.StartNew();
             for (int i = 0; i < 200; i++) dash.Build(cc, "", 104, 5);

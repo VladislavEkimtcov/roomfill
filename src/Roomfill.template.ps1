@@ -209,13 +209,13 @@ Night 0
     }
     # the plugin reports its parameter names cut to 8 characters (VST2) and Equalizer APO only matches those;
     # "companion = on" and the like are not for the plugin
-    ((Get-Content $t) | ForEach-Object { if ($_ -match '^\s*([A-Za-z]+)\s+([0-9.]+)\s*$') { $Matches[1].Substring(0, [Math]::Min(8, $Matches[1].Length)) + " " + $Matches[2] } }) -join ' '
+    ((Get-Content $t) | ForEach-Object { if ($_ -match '^\s*(Center|Rear|DialogLock|LFE|RearDelay|Sharpness|Boost|Night|Scene)\s+([0-9]+(\.[0-9]*)?|\.[0-9]+)\s*$') { $Matches[1].Substring(0, [Math]::Min(8, $Matches[1].Length)) + " " + $Matches[2] } }) -join ' '
 }
 function Set-Tuning([string]$key, [double]$v) {
     $null = Get-Tuning                                       # creates the file if it is missing
     $t = Join-Path $Data "tuning.txt"
     $line = $key + " " + $v.ToString([Globalization.CultureInfo]::InvariantCulture)
-    $rx = "^\s*$key\s+[0-9.]+\s*$"; $old = @(Get-Content $t)
+    $rx = "^\s*$key(\s.*)?$"; $old = @(Get-Content $t)          # a mistyped value is replaced too
     $new = if ($old -match $rx) { @($old -replace $rx, $line) } else { $old + $line }
     [IO.File]::WriteAllLines($t, [string[]]$new)
 }
@@ -318,7 +318,8 @@ function Get-ConfValue([string]$key, [string]$default) {
 }
 function Set-Layout([string]$l) {
     if (-not (Test-Path $Conf)) { throw "not installed" }
-    $txt = (Get-Content $Conf) -replace '^\s*layout\s*=.*$', "layout=$l"
+    $txt = @(Get-Content $Conf) -replace '^\s*layout\s*=.*$', "layout=$l"
+    if (-not ($txt -match '^layout=')) { $txt = @($txt) + "layout=$l" }
     [IO.File]::WriteAllLines($Conf, $txt)
     "layout -> $l (the keeper applies it within a few seconds)"
 }
@@ -500,8 +501,10 @@ Get-Process RoomfillKeeper -ErrorAction SilentlyContinue | Stop-Process -Force
 $r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$kexe", "/r:System.ServiceProcess.dll", $ks)
 if ($r.Code -ne 0) { throw "keeper build failed:`n$($r.Out -join "`n")" }
 $act = New-ScheduledTaskAction -Execute $kexe
-$trg = New-ScheduledTaskTrigger -AtStartup
-$set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+# the task's own "restart on failure" only covers a failed start, not a crash: the second trigger looks every minute
+# and does nothing while the keeper runs (IgnoreNew)
+$trg = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)))
+$set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
 $pri = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 Register-ScheduledTask -TaskName "Roomfill Keeper" -Action $act -Trigger $trg -Settings $set -Principal $pri -Force | Out-Null
 (Invoke-Native $kexe @("--once")).Out | ForEach-Object { Say "  $_" }
@@ -594,7 +597,7 @@ else {
         $pyw = Join-Path $venv "Scripts\pythonw.exe"
         Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         $act = New-ScheduledTaskAction -Execute $pyw -Argument "-I `"$sc`"" -WorkingDirectory $Data
-        $trg = New-ScheduledTaskTrigger -AtLogOn
+        $trg = @((New-ScheduledTaskTrigger -AtLogOn), (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)))      # back within a minute after a crash, like the keeper
         $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 5 -MultipleInstances IgnoreNew
         $users = (New-Object Security.Principal.SecurityIdentifier "S-1-5-32-545").Translate([Security.Principal.NTAccount]).Value
         $pri = New-ScheduledTaskPrincipal -GroupId $users -RunLevel Limited     # any signed-in user, in their session

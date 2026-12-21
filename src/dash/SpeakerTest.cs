@@ -389,7 +389,6 @@ namespace RoomfillDash
 
     public sealed class WaveOutPlayer : ISpeakerPlayer
     {
-        const uint WAVE_MAPPER = 0xFFFFFFFFu;
         const int CALLBACK_NULL = 0;
         const int WAVE_FORMAT_EXTENSIBLE = 0xFFFE;
         const int WHDR_DONE = 1;
@@ -426,6 +425,8 @@ namespace RoomfillDash
             public IntPtr reserved;
         }
 
+        [DllImport("winmm.dll")] static extern uint waveOutGetNumDevs();
+        [DllImport("winmm.dll")] static extern int waveOutMessage(IntPtr dev, int msg, IntPtr p1, IntPtr p2);
         [DllImport("winmm.dll")] static extern int waveOutOpen(out IntPtr hwo, uint devId, ref WAVEFORMATEXTENSIBLE fmt, IntPtr cb, IntPtr inst, int flags);
         [DllImport("winmm.dll")] static extern int waveOutPrepareHeader(IntPtr hwo, IntPtr hdr, int size);
         [DllImport("winmm.dll")] static extern int waveOutWrite(IntPtr hwo, IntPtr hdr, int size);
@@ -435,6 +436,38 @@ namespace RoomfillDash
 
         volatile bool stopRequested;
         readonly ManualResetEvent stopEvent = new ManualResetEvent(false);
+
+        readonly Func<string> endpoint;
+        /// <summary>endpoint: id of the output to play to. Test sounds are bound to it: the "default device" would
+        /// carry them over to headphones that connect halfway.</summary>
+        public WaveOutPlayer(Func<string> endpoint) { this.endpoint = endpoint; }
+
+        /// <summary>waveOut's number for a Core Audio endpoint, -1 if it isn't there (any more).</summary>
+        public static int FindDevice(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return -1;
+            uint n = waveOutGetNumDevs();
+            IntPtr len = Marshal.AllocHGlobal(8);
+            try
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    Marshal.WriteInt64(len, 0);
+                    if (waveOutMessage((IntPtr)i, 0x811, len, IntPtr.Zero) != 0) continue;       // DRV_QUERYFUNCTIONINSTANCEIDSIZE
+                    int bytes = Marshal.ReadInt32(len); if (bytes <= 2 || bytes > 4096) continue;
+                    IntPtr s = Marshal.AllocHGlobal(bytes + 2);
+                    try
+                    {
+                        if (waveOutMessage((IntPtr)i, 0x812, s, (IntPtr)bytes) != 0) continue;   // DRV_QUERYFUNCTIONINSTANCEID
+                        Marshal.WriteInt16(s, bytes, 0);
+                        if (string.Equals(Marshal.PtrToStringUni(s), id, StringComparison.OrdinalIgnoreCase)) return i;
+                    }
+                    finally { Marshal.FreeHGlobal(s); }
+                }
+            }
+            finally { Marshal.FreeHGlobal(len); }
+            return -1;
+        }
 
         public static WAVEFORMATEXTENSIBLE MakeFormat(int channels, int sampleRate, uint channelMask)
         {
@@ -469,7 +502,10 @@ namespace RoomfillDash
 
             var fmt = MakeFormat(channels, sampleRate, channelMask);
             IntPtr hwo;
-            int mmr = waveOutOpen(out hwo, WAVE_MAPPER, ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
+            string id = null; try { id = endpoint == null ? null : endpoint(); } catch { }
+            int dev = FindDevice(id);
+            if (dev < 0) { error = "the TV output is gone: is the TV / soundbar on?"; return false; }
+            int mmr = waveOutOpen(out hwo, (uint)dev, ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
             if (mmr != 0)
             {
                 error = "waveOutOpen failed (code " + mmr + ")";
@@ -495,8 +531,10 @@ namespace RoomfillDash
                 }
 
                 int pos = 0;
+                var progress = System.Diagnostics.Stopwatch.StartNew();      // an output that vanishes may never hand a buffer back
                 while (true)
                 {
+                    if (progress.ElapsedMilliseconds > 3000) { error = "the TV output stopped taking sound (switched off?)"; waveOutReset(hwo); return false; }
                     if (stopRequested || (shouldStop != null && shouldStop()))
                     {
                         cancelled = true;
@@ -515,6 +553,7 @@ namespace RoomfillDash
                                 waveOutUnprepareHeader(hwo, hdrPtrs[i], hdrSize);
                                 prepared[i] = false;
                                 inFlight[i] = false;
+                                progress.Restart();
                             }
                             else anyBusy = true;
                         }
@@ -1244,6 +1283,9 @@ namespace RoomfillDash
             int fail = 0;
 
             // 1. WAVEFORMATEXTENSIBLE layout & masks
+            Check("spk: an output that isn't there is not played to", WaveOutPlayer.FindDevice(null) == -1 && WaveOutPlayer.FindDevice("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}") == -1, ref fail);
+            bool goneC; string goneE;
+            Check("spk: gone TV is an error, not the default output", !new WaveOutPlayer(delegate { return "gone"; }).PlayPcm16(new byte[9600], 2, 48000, 3, null, out goneC, out goneE) && goneE.Contains("TV output is gone"), ref fail);
             var fmt6 = WaveOutPlayer.MakeFormat(6, 48000, 0x60F);
             var fmt8 = WaveOutPlayer.MakeFormat(8, 48000, 0x63F);
             Check("spk: WAVEFORMATEXTENSIBLE size == 40", Marshal.SizeOf(typeof(WaveOutPlayer.WAVEFORMATEXTENSIBLE)) == 40, ref fail);

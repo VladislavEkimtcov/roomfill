@@ -1054,6 +1054,7 @@ namespace RoomfillDash
                 l = new HttpListener();
                 l.Prefixes.Add(prefix);
                 l.Start();
+                try { l.TimeoutManager.EntityBody = l.TimeoutManager.DrainEntityBody = TimeSpan.FromSeconds(10); } catch { }      // a stalled phone must not hold a thread for 2 minutes
                 listener = l;
                 return true;
             }
@@ -1087,8 +1088,22 @@ namespace RoomfillDash
             if (ns != null) PublicNetwork = ns.PublicNetwork;
         }
 
+        DateTime nextHost = DateTime.MinValue; int hostBusy;
+        /// <summary>The PC's address can change (sleep, another network): the link and the QR code follow.</summary>
+        void FollowAddress()
+        {
+            if (!Running || LocalhostOnly || DateTime.Now < nextHost || Interlocked.Exchange(ref hostBusy, 1) == 1) return;
+            nextHost = DateTime.Now.AddSeconds(15);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { string ip = DetectLanIp(); if (ip != null && ip != Host) { Host = ip; Url = "http://" + ip + ":" + Port + "/?t=" + Token; } }
+                finally { Interlocked.Exchange(ref hostBusy, 0); }
+            });
+        }
+
         public WebInfo Info()
         {
+            FollowAddress();
             int count, lastSec;
             Router.ClientSummary(DateTime.Now, out count, out lastSec);
             return new WebInfo
@@ -1112,8 +1127,14 @@ namespace RoomfillDash
             while (!stopping)
             {
                 HttpListenerContext ctx;
-                try { ctx = listener.GetContext(); }
-                catch { break; }
+                var l = listener;
+                try { ctx = l.GetContext(); }
+                catch
+                {
+                    // one broken connection must not end the server
+                    if (stopping || l == null || !l.IsListening) break;
+                    Thread.Sleep(50); continue;
+                }
                 ThreadPool.QueueUserWorkItem(delegate { Serve(ctx); });
             }
         }
@@ -1232,7 +1253,7 @@ namespace RoomfillDash
             ".brand{font-weight:700;letter-spacing:.08em;color:var(--cyan);font-size:14px}" +
             ".pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:700;background:var(--card);border:1px solid var(--line)}" +
             ".dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}" +
-            ".ok .dot{background:var(--green)}.info .dot{background:var(--cyan)}.warn .dot{background:var(--yellow)}.halt .dot,.stop .dot{background:var(--red)}" +
+            ".ok .dot{background:var(--green)}.info .dot{background:var(--cyan)}.warn .dot{background:var(--yellow)}.pause .dot{background:var(--yellow)}.halt .dot,.stop .dot{background:var(--red)}" +
             "nav{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}nav::-webkit-scrollbar{display:none}" +
             "nav button{flex:0 0 auto;background:none;border:0;color:var(--dim);padding:10px 12px;font-family:inherit;font-size:13px;font-weight:600;border-bottom:2px solid transparent}" +
             "nav button.on{color:var(--fg);border-bottom-color:var(--cyan)}" +
@@ -1350,7 +1371,7 @@ namespace RoomfillDash
             "</main><script>" +
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
             "var $=function(id){return document.getElementById(id)};" +
-            "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],stop:['STOPPED','stop'],idle:['READY','']};" +
+            "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],pause:['PAUSED','pause'],stop:['STOPPED','stop'],idle:['READY','']};" +
             "var curTab='status',testState=null,abState=null,abHtml='',picking=false,lastPickKey='',roomState=null,micCtx=null,micStream=null,micNode=null,micOk=false,micProcOff=false,micBad='',micSr=0,micRmsDb=-120,micClip=false,recActive=false,recChunks=[],recLen=0,roomQuick=false,uploadPct=0,uploadingNow=false;" +
             "function openTab(t){curTab=t;var tabs=document.querySelectorAll('#tabs button');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j].getAttribute('data-t')===t?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';if(t==='test')pollTest();if(t==='ab')pollAb();if(t==='room'){renderMicBox();pollRoom();}updateBanner();}" +
             "var tabs=document.querySelectorAll('#tabs button');for(var i=0;i<tabs.length;i++){tabs[i].onclick=function(){openTab(this.getAttribute('data-t'));};}" +

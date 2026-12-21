@@ -70,7 +70,7 @@ class Shm:
         i64 = lambda off: self.raw[off:off + 8].view(np.int64)
         u64 = lambda off: self.raw[off:off + 8].view(np.uint64)
         f32 = lambda off, n=1: self.raw[off:off + 4 * n].view(np.float32)
-        self.magic, self.version = u32(0), u32(4)
+        self.magic, self.version, self.rate = u32(0), u32(4), u32(8)
         self.owner, self.mode = u32(24), u32(28)
         self.writer, self.plugin_beat = i64(32), u64(40)
         self.mask_frame, self.side_beat = i64(48), u64(56)
@@ -83,7 +83,12 @@ class Shm:
         self.mask_idx = self.raw[OFF_MASKIDX:OFF_INDATA].view(np.int64)
         self.in_data = self.raw[OFF_INDATA:OFF_MASKDATA].view(np.float32).reshape(RING, 2, HOP)
         self.mask_data = self.raw[OFF_MASKDATA:SHM_SIZE].view(np.float32).reshape(RING, BINS)
+        h = self.h
         if int(self.magic[0]) != MAGIC or int(self.version[0]) != VERSION:
+            del buf, u32, i64, u64, f32
+            self.__dict__ = {}                        # drop every view before unmapping
+            k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]; k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.UnmapViewOfFile(addr); k32.CloseHandle(h)
             raise OSError(0, "shared memory has wrong magic/version")
 
     def now(self):
@@ -453,6 +458,11 @@ def vlc_playing(AudioUtilities):
     return False
 
 
+def rate_ok(rate):
+    """The models know 48 kHz only; 44.1 is close enough. At 96 kHz they would steer the wrong frequencies."""
+    return 44000 <= rate <= 48100
+
+
 # ---- main loop ---------------------------------------------------------------
 def serve(args):
     model = Model(args.provider, args.window)
@@ -492,7 +502,7 @@ def serve(args):
             mon.publish(shm)
             next_tele = time.monotonic() + 0.5
         plugin_alive = now - int(shm.plugin_beat[0]) < 1000
-        if not plugin_alive or int(shm.mode[0]) != 1:
+        if not plugin_alive or int(shm.mode[0]) != 1 or not rate_ok(int(shm.rate[0])):
             shm.side_state[0] = SIDE_IDLE
             shm.scene_delta[:] = 0
             last = -1

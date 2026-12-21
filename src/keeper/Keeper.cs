@@ -15,6 +15,7 @@
 //   RoomfillKeeper.exe            run (service-like loop)
 //   RoomfillKeeper.exe --once     reconcile once, print what happened
 //   RoomfillKeeper.exe --unhook   remove the hook from matching endpoints, restore originals
+//   RoomfillKeeper.exe --selftest check the logic, change nothing
 //   RoomfillKeeper.exe --status   print endpoints, hook state and formats
 using System;
 using System.Collections.Generic;
@@ -49,6 +50,7 @@ namespace Roomfill
         static string LogPath { get { return Path.Combine(DataDir, "keeper.log"); } }
         static readonly AutoResetEvent Wake = new AutoResetEvent(false);
         static DateTime lastRestart = DateTime.MinValue;
+        static string restartDue = "", waitLogged = "";
         static bool verbose;
 
         static int Main(string[] args)
@@ -58,9 +60,10 @@ namespace Roomfill
             try
             {
                 Directory.CreateDirectory(DataDir);
+                if (mode == "--selftest") return SelfTest();
                 if (mode == "--status") { Status(); return 0; }
                 if (mode == "--unhook") { int n = Unhook(); RestartAudio("unhook"); Log("unhooked " + n + " endpoint(s)"); return 0; }
-                if (mode == "--once") { Reconcile(); return 0; }
+                if (mode == "--once") { Reconcile(true); return 0; }
                 Run();
                 return 0;
             }
@@ -101,42 +104,82 @@ namespace Roomfill
         }
 
         // ------------------------------------------------------------------ main loop
+        // Windows takes no reference on the callback. As locals both were garbage-collected after a while, and the
+        // next output that came or went (Bluetooth headphones, the TV) made Windows call freed memory: crash.
+        static IMMDeviceEnumerator notifyEnum;
+        static Notify notifyClient;
+
         static void Run()
         {
             Log("keeper starting (pid " + System.Diagnostics.Process.GetCurrentProcess().Id + ")");
-            IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            var client = new Notify();
-            en.RegisterEndpointNotificationCallback(client);
+            Subscribe();
             var fsw = new FileSystemWatcher(DataDir, "keeper.conf");
             fsw.Changed += delegate { Wake.Set(); };
             fsw.Created += delegate { Wake.Set(); };
             fsw.EnableRaisingEvents = true;
             while (true)
             {
-                try { Reconcile(); } catch (Exception e) { Log("reconcile: " + e.Message); }
+                try { Reconcile(false); } catch (Exception e) { Log("reconcile: " + e.Message); }
                 Wake.WaitOne(10000);            // safety poll: eARC links come back without a device event
                 Thread.Sleep(1500);            // debounce bursts of device events
                 Wake.Reset();
             }
         }
 
-        static void Reconcile()
+        static string WhyWait(bool now, bool tvInUse, double sinceRestart)
+        {
+            return !now && !tvInUse ? "another output is in use" : sinceRestart < 60 ? "restarted less than a minute ago" : "";
+        }
+
+        static void Subscribe()
+        {
+            notifyEnum = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            notifyClient = new Notify();
+            notifyEnum.RegisterEndpointNotificationCallback(notifyClient);
+        }
+
+        static int SelfTest()
+        {
+            int fail = 0;
+            Action<string, bool> check = delegate(string n, bool ok) { Console.WriteLine((ok ? "PASS  " : "FAIL  ") + n); if (!ok) fail++; };
+            Subscribe();
+            var wc = new WeakReference(notifyClient); var we = new WeakReference(notifyEnum);
+            for (int i = 0; i < 3; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); }
+            check("device callback survives garbage collection", wc.IsAlive && we.IsAlive);
+            check("headphones in use: the audio restart waits", WhyWait(false, false, 1e9) == "another output is in use");
+            check("TV in use: restart", WhyWait(false, true, 1e9) == "");
+            check("installer: restart whatever is in use", WhyWait(true, false, 1e9) == "");
+            check("just restarted: wait, don't drop it", WhyWait(false, true, 5).Length > 0);
+            Audio.DefaultId();
+            check("asking for the default output is safe", true);
+            Console.WriteLine(fail == 0 ? "ALL PASSED" : fail + " FAILED");
+            return fail == 0 ? 0 : 1;
+        }
+
+        /// <summary>now: restart Windows Audio at once if needed (the installer). The background keeper waits until the
+        /// TV is the output, so plugging it in never cuts off someone listening on headphones.</summary>
+        static void Reconcile(bool now)
         {
             var conf = Conf();
             string want = conf["device"];
             if (want.Length == 0) { if (verbose) Log("keeper.conf has no device= yet"); return; }
             bool hookWanted = conf["hook"] != "0";
-            bool restart = false;
+            bool tvInUse = false; string def = null;
+            if (!now) def = Audio.DefaultId();
             foreach (Endpoint ep in Endpoints(want))
             {
                 if (hookWanted && ApoInstalled())
                 {
                     string what = Hook(ep.Guid);
-                    if (what != null) { Log("hooked Equalizer APO into " + ep + ": " + what); if (ep.Active) restart = true; }
+                    if (what != null) { Log("hooked Equalizer APO into " + ep + ": " + what); if (ep.Active) restartDue = "new hook"; }
                 }
                 if (ep.Active) SetLayout(ep, conf);
+                if (ep.Active && (def == null || def.EndsWith(ep.Guid, StringComparison.OrdinalIgnoreCase))) tvInUse = true;
             }
-            if (restart) RestartAudio("new hook");
+            if (restartDue.Length == 0) return;
+            string wait = WhyWait(now, tvInUse, (DateTime.Now - lastRestart).TotalSeconds);
+            if (wait.Length == 0) { string why = restartDue; restartDue = waitLogged = ""; RestartAudio(why); }
+            else if (wait != waitLogged) { waitLogged = wait; Log("audio restart (" + restartDue + ") waits: " + wait); }
         }
 
         // ------------------------------------------------------------------ endpoints
@@ -306,7 +349,6 @@ namespace Roomfill
 
         static void RestartAudio(string why)
         {
-            if ((DateTime.Now - lastRestart).TotalSeconds < 60) { Log("audio restart skipped (rate limit): " + why); return; }
             lastRestart = DateTime.Now;
             try
             {
@@ -408,6 +450,13 @@ namespace Roomfill
             IMMDevice d;
             return en.GetDevice(id, out d) == 0 ? d : null;
         }
+        /// <summary>The output Windows plays to, or null when there is none.</summary>
+        public static string DefaultId()
+        {
+            IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            IMMDevice d; string id;
+            return en.GetDefaultAudioEndpoint(0, 1, out d) == 0 && d != null && d.GetId(out id) == 0 ? id : null;
+        }
         static IAudioClient Client(string id)
         {
             IMMDevice d = Device(id); if (d == null) return null;
@@ -497,6 +546,8 @@ namespace Roomfill
     interface IMMDevice
     {
         [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+        [PreserveSig] int OpenPropertyStore(int access, out IntPtr store);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
     }
     [Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioClient
