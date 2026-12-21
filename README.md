@@ -172,6 +172,7 @@ src/plugin/      roomfill.cpp (+ minimal VST2 ABI, shared-memory layout), test_h
 src/sidecar/     roomfill_ai.py   (--offline, --scene, --bench, --selftest)
 src/keeper/      Keeper.cs        (--status, --once, --unhook)
 src/dash/        Dash.cs          the dashboard (--once, --selftest: diagnosis checks for mocked situations)
+                 Dialogue.cs      the dialogue view ([D]): spectrogram of the input, tinted where the AI hears speech
 src/Roomfill.template.ps1         installer/toggle; tools/bundle.py splices the sources in -> Roomfill.ps1
 tests/           test material and checks (speech mix with ground truth, masks, provider parity, yield, scenes)
 ```

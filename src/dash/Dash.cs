@@ -356,13 +356,19 @@ namespace RoomfillDash
 
     // ======================================================================== frame building
     public enum Col { DarkGray, Gray, White, Red, Green, DarkGreen, Yellow, DarkYellow, Cyan, DarkCyan, Blue, DarkBlue, Magenta, DarkMagenta, UpOn, Qr }
-    public struct Seg { public string T; public Col C; public Seg(string t, Col c) { T = t; C = c; } }
+    public struct Seg
+    {
+        public string T; public Col C;
+        public int Fg, Bg;      // 24-bit colours for pictures, stored + 1 (0 = use C)
+        public Seg(string t, Col c) { T = t; C = c; Fg = Bg = 0; }
+    }
 
     public class Fb
     {
         public List<List<Seg>> Lines = new List<List<Seg>>();
         List<Seg> cur = new List<Seg>();
         public void W(string t, Col c = Col.Gray) { if (!string.IsNullOrEmpty(t)) cur.Add(new Seg(t, c)); }
+        public void Px(string t, int fg, int bg) { cur.Add(new Seg(t, Col.Gray) { Fg = fg + 1, Bg = bg + 1 }); }
         public void NL() { Lines.Add(cur); cur = new List<Seg>(); }
         public int CurLen { get { return Len(cur); } }
         public void Pad(int n) { if (n > 0) W(new string(' ', n)); }
@@ -496,7 +502,7 @@ namespace RoomfillDash
             if (pk >= fill) { f.W(Glyph.Rep(Glyph.Light, pk - fill), Col.DarkGray); f.W(Glyph.Peak, pk >= zy ? Col.Red : pk >= zg ? Col.Yellow : Col.Green); f.W(Glyph.Rep(Glyph.Light, w - pk - 1), Col.DarkGray); }
             else f.W(Glyph.Rep(Glyph.Light, w - fill), Col.DarkGray);
         }
-        static void Frac(Fb f, double v, int w, Col c)
+        internal static void Frac(Fb f, double v, int w, Col c)
         {
             int n = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, v)) * w);
             f.W(Glyph.Rep(Glyph.Full, n), c); f.W(Glyph.Rep(Glyph.Light, w - n), Col.DarkGray);
@@ -515,7 +521,7 @@ namespace RoomfillDash
             if (right.Length > 0) f.W(" " + right + " ", Col.DarkGray);
             f.NL();
         }
-        static List<string> Wrap(string t, int w, int indent)
+        internal static List<string> Wrap(string t, int w, int indent)
         {
             var o = new List<string>(); string line = "";
             foreach (string word in t.Split(' '))
@@ -529,7 +535,7 @@ namespace RoomfillDash
         static string F(string fmt, params object[] a) { return string.Format(CultureInfo.InvariantCulture, fmt, a); }
         static string Pct(double v) { return F("{0:0}%", 100 * v); }
         static string Dur(double s) { var t = TimeSpan.FromSeconds(s); return t.TotalHours >= 1 ? F("{0}h {1:00}m", (int)t.TotalHours, t.Minutes) : F("{0}m {1:00}s", t.Minutes, t.Seconds); }
-        static readonly string[] SceneNames = { "speech", "music", "crowd", "nature" };
+        internal static readonly string[] SceneNames = { "speech", "music", "crowd", "nature" };
 
         public List<List<Seg>> Build(Ctx c, string msg, int W, int maxEvents)
         {
@@ -744,7 +750,7 @@ namespace RoomfillDash
             foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" ROOM   ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "correction" }, new[] { "T", "speaker test" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "correction" }, new[] { "T", "speaker test" }, new[] { "D", "dialogue view" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
             bool webOn = c.Web != null && c.Web.Running;
@@ -1179,7 +1185,14 @@ namespace RoomfillDash
                 foreach (var s in ln)
                 {
                     string t = s.T; if (len + t.Length > W) t = t.Substring(0, Math.Max(0, W - len)); if (t.Length == 0) continue;
-                    if (s.C != last) { b.Append("\x1b[0;").Append(sgr[s.C]).Append('m'); last = s.C; }
+                    if (s.Fg != 0)
+                    {
+                        int fg = s.Fg - 1, bk = s.Bg - 1;
+                        b.Append("\x1b[38;2;").Append(fg >> 16).Append(';').Append((fg >> 8) & 255).Append(';').Append(fg & 255)
+                         .Append(";48;2;").Append(bk >> 16).Append(';').Append((bk >> 8) & 255).Append(';').Append(bk & 255).Append('m');
+                        last = (Col)(-1);
+                    }
+                    else if (s.C != last) { b.Append("\x1b[0;").Append(sgr[s.C]).Append('m'); last = s.C; }
                     b.Append(t); len += t.Length;
                 }
                 b.Append("\x1b[0m\x1b[K\n");
@@ -1460,7 +1473,8 @@ namespace RoomfillDash
             Console.CursorVisible = false; Console.Clear();
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
-            bool qrView = false, testView = false, roomView = false, pickingWrong = false;
+            bool qrView = false, testView = false, roomView = false, dlgView = false, pickingWrong = false;
+            var tap = new DialogueTap();
             int pickIdx = 0;
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data);
@@ -1528,10 +1542,11 @@ namespace RoomfillDash
                     var frame = qrView ? Dashboard.BuildQrModal(c.Web, showMsg, W)
                               : testView ? Dashboard.BuildSpeakerTest(spkSnap, pickingWrong, pickIdx, webRunning, c.Version, showMsg, W)
                               : roomView ? Dashboard.BuildRoomProbe(roomSnap, webRunning, c.Version, showMsg, W)
+                              : dlgView ? DialogueView.Build(c, tap.Snapshot(DialogueView.Columns(W)), vt, showMsg, W)
                               : dash.Build(c, showMsg, W, maxEv);
                     frames++;
                     if (vt) Screen.Vt(frame, W); else Screen.Plain(frame, W, true, true);
-                    var until = DateTime.Now.AddMilliseconds(250);
+                    var until = DateTime.Now.AddMilliseconds(dlgView && !qrView ? 100 : 250);
                     ConsoleKeyInfo? key = null;
                     while (DateTime.Now < until) { if (Console.KeyAvailable) { key = Console.ReadKey(true); break; } Thread.Sleep(20); }
                     if (key == null) continue;
@@ -1672,6 +1687,11 @@ namespace RoomfillDash
                         }
                         continue;
                     }
+                    if (dlgView)
+                    {
+                        if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 'd') { dlgView = false; tap.Stop(); Console.Clear(); continue; }
+                        if (ch != 'a') continue;                          // [A] works as on the main screen, below
+                    }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
                     if ("12 alorc".IndexOf(ch) >= 0)
@@ -1686,6 +1706,7 @@ namespace RoomfillDash
                         case ' ': RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
                         case 'a': if (!c.AiInstalled) msg = "the AI is not installed"; else RunScript(c.Mode == "ai" ? "dsp" : "ai", ref msg); break;
                         case 't': testView = true; pickingWrong = false; pickIdx = 0; Console.Clear(); break;
+                        case 'd': dlgView = true; tap.Start(); Console.Clear(); break;
                         case 'm': roomView = true; Console.Clear(); break;
                         case 'c': msg = ToggleRoomCorrection(); break;
                         case 'f': msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); break;
@@ -1713,6 +1734,7 @@ namespace RoomfillDash
             }
             finally
             {
+                tap.Dispose();
                 if (roomProbe != null) roomProbe.AbortAndWait();
                 if (speakerTest != null) speakerTest.AbortAndWait();
                 StopWeb();
@@ -1820,6 +1842,27 @@ namespace RoomfillDash
             fail += SpeakerTestSelfTest.Run();
             fail += RoomProbeSelfTest.Run();
             fail += WebSelfTest.Run();
+            fail += DialogueSelfTest.Run();
+            // dialogue view: what it says in each situation, and that it fits
+            var dlOff = Shm(1, 3); var dlDead = Shm(1, 1); dlDead.SideFresh = false;
+            var dlMask = new DialogueSnapshot { AnyMask = true };
+            foreach (var t in new[] {
+                new { N = "AI steering", Mode = "ai", Shm = Shm(1, 1), Want = "^AI ACTIVE" }, new { N = "AI off", Mode = "dsp", Shm = dlOff, Want = @"AI is off.*\[A\]" },
+                new { N = "AI yielding", Mode = "ai", Shm = Shm(1, 2, "steam app 440"), Want = @"^AI PAUSED.*steam app 440" }, new { N = "AI not running", Mode = "ai", Shm = dlDead, Want = "isn't running" },
+                new { N = "real 5.1", Mode = "ai", Shm = Shm(2, 3), Want = "^REAL SURROUND" }, new { N = "nothing playing", Mode = "ai", Shm = Shm(3, 3), Want = "^READY" },
+                new { N = "audio engine asleep", Mode = "ai", Shm = (ShmView)null, Want = "^READY" }, new { N = "original stereo", Mode = "off", Shm = Shm(0, 3), Want = "^ORIGINAL" } })
+            {
+                var dc = new Ctx { Shm = t.Shm, Au = Au(Tv, Tv), K = K(), Mode = t.Mode, Version = "test", AiInstalled = true };
+                string said = DialogueView.Status(dc, dlMask).T; int bad = 0;
+                foreach (int w in new[] { 80, 104, 118 }) foreach (bool colour in new[] { true, false })
+                {
+                    int n = DialogueView.Columns(w); var pic = new DialogueSnapshot { Cols = n, Db = new float[n, DialogueTap.Rows], Mask = new float[n, DialogueTap.Rows], AnyMask = true, Dropped = 12 };
+                    bad += DialogueView.Build(dc, pic, colour, "", w).Count(l => Fb.Len(l) > w);
+                }
+                bool ok = Regex.IsMatch(said, t.Want) && bad == 0;
+                Console.WriteLine((ok ? "PASS  " : "FAIL  ") + "dialogue view: " + t.N + "  " + said + (bad > 0 ? "  (" + bad + " lines too wide)" : ""));
+                if (!ok) fail++;
+            }
             Console.WriteLine();
             Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s)");
             return fail;

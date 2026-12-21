@@ -17,7 +17,8 @@ qr = (root / "src" / "dash" / "Qr.cs").read_text(encoding="utf-8")
 web = (root / "src" / "dash" / "Web.cs").read_text(encoding="utf-8")
 spk = (root / "src" / "dash" / "SpeakerTest.cs").read_text(encoding="utf-8")
 rpr = (root / "src" / "dash" / "RoomProbe.cs").read_text(encoding="utf-8")
-for name, body in (("sidecar", side), ("keeper", keep), ("dash", dash), ("qr", qr), ("web", web), ("speakertest", spk), ("roomprobe", rpr)):
+dlg = (root / "src" / "dash" / "Dialogue.cs").read_text(encoding="utf-8")
+for name, body in (("sidecar", side), ("keeper", keep), ("dash", dash), ("qr", qr), ("web", web), ("speakertest", spk), ("roomprobe", rpr), ("dialogue", dlg)):
     if any(line.startswith("'@") for line in body.splitlines()):
         sys.exit(f"{name} contains a line starting with '@ (would end the here-string)")
 out = (tpl.replace("@@SIDECAR@@", side.rstrip("\n"))
@@ -27,9 +28,10 @@ out = (tpl.replace("@@SIDECAR@@", side.rstrip("\n"))
           .replace("@@WEB@@", web.rstrip("\n"))
           .replace("@@SPEAKERTEST@@", spk.rstrip("\n"))
           .replace("@@ROOMPROBE@@", rpr.rstrip("\n"))
+          .replace("@@DIALOGUE@@", dlg.rstrip("\n"))
           .replace("@@VERSION@@", version)
           .replace("@@DLL_SHA@@", dll_sha))
-assert not any(k in out for k in ("@@SIDECAR@@", "@@KEEPER@@", "@@DASH@@", "@@QR@@", "@@WEB@@", "@@SPEAKERTEST@@", "@@ROOMPROBE@@", "@@VERSION@@", "@@DLL_SHA@@")), "unfilled placeholder"
+assert not any(k in out for k in ("@@SIDECAR@@", "@@KEEPER@@", "@@DASH@@", "@@QR@@", "@@WEB@@", "@@SPEAKERTEST@@", "@@ROOMPROBE@@", "@@DIALOGUE@@", "@@VERSION@@", "@@DLL_SHA@@")), "unfilled placeholder"
 dst = root / "Roomfill.ps1"
 # UTF-8 with BOM: Windows PowerShell 5.1 reads BOM-less files as ANSI
 dst.write_bytes(b"\xef\xbb\xbf" + out.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
