@@ -78,6 +78,7 @@ class Shm:
         self.side_pid, self.mask_age, self.hops, self.channels = u32(80), f32(84), u64(88), u32(96)
         self.params = f32(104, 12)
         self.scene_delta, self.scene_id, self.scene_score, self.scene_applied = f32(152, 3), u32(164), f32(168, 4), f32(184, 3)
+        self.tele_f, self.tele_flags, self.tele_g, self.tele_beat = f32(196, 4), u32(212), f32(216, 4), u64(232)
         self.in_idx = self.raw[OFF_INIDX:OFF_MASKIDX].view(np.int64)
         self.mask_idx = self.raw[OFF_MASKIDX:OFF_INDATA].view(np.int64)
         self.in_data = self.raw[OFF_INDATA:OFF_MASKDATA].view(np.float32).reshape(RING, 2, HOP)
@@ -354,6 +355,8 @@ class LoadMonitor(threading.Thread):
         self.reason = ""
         self.vlc_active = False
         self.infer_duty = 0.0          # fraction of wall time we spend in inference (set by main loop)
+        self.tele = dict(cpu=0.0, gpu=-1.0, own_cpu=0.0, own_mb=0.0, flags=0, vram=-1.0, vram_tot=-1.0, temp=-1.0)
+        self.gpu_flags = 0             # 8 dialogue model on GPU, 16 scene model on GPU (set by serve)
         self.hist = collections.deque(maxlen=4)
         self.calm_since = time.monotonic()
 
@@ -380,7 +383,8 @@ class LoadMonitor(threading.Thread):
         while True:
             time.sleep(1.0)
             try:
-                cpu_other = max(0.0, psutil.cpu_percent(None) - me.cpu_percent(None) / ncpu)
+                own = me.cpu_percent(None)
+                cpu_other = max(0.0, psutil.cpu_percent(None) - own / ncpu)
                 gpu = gpu_other = -1.0
                 if nvml:
                     gpu = float(nvml[0].nvmlDeviceGetUtilizationRates(nvml[1]).gpu)
@@ -389,6 +393,14 @@ class LoadMonitor(threading.Thread):
                 quns = ctypes.c_int(0)
                 d3d_full = shell32.SHQueryUserNotificationState(ctypes.byref(quns)) == 0 and quns.value == 3
                 self.vlc_active = vlc_playing(AudioUtilities)
+                t = self.tele
+                t["cpu"], t["gpu"] = cpu_other, gpu
+                t["own_cpu"], t["own_mb"] = own / ncpu, me.memory_info().rss / 2**20
+                t["flags"] = (1 if self.vlc_active else 0) | (2 if steam_game else 0) | (4 if d3d_full else 0) | self.gpu_flags
+                if nvml:
+                    mem = nvml[0].nvmlDeviceGetMemoryInfo(nvml[1])
+                    t["vram"], t["vram_tot"] = mem.used / 2**20, mem.total / 2**20
+                    t["temp"] = float(nvml[0].nvmlDeviceGetTemperature(nvml[1], 0))
                 hot = []
                 if cpu_other > 85: hot.append(f"cpu {cpu_other:.0f}%")
                 if gpu_other > 75: hot.append(f"gpu {gpu_other:.0f}%")
@@ -407,6 +419,16 @@ class LoadMonitor(threading.Thread):
                     self.yielding, self.reason = False, ""
             except Exception as e:  # noqa: BLE001
                 log.warning("load monitor: %s", e)
+
+
+    def publish(self, shm):
+        t = self.tele
+        shm.tele_f[:] = (t["cpu"], t["gpu"], t["own_cpu"], t["own_mb"])
+        shm.tele_flags[0] = t["flags"]
+        shm.tele_g[:] = (t["vram"], t["vram_tot"], t["temp"], 100.0 * self.infer_duty)
+        shm.tele_beat[0] = shm.now()
+        r = (self.reason if self.yielding else "").encode("ascii", "replace")[:15]
+        shm.raw[240:256] = np.frombuffer(r.ljust(16, b"\0"), np.uint8)
 
 
 def steam_running_app():
@@ -444,7 +466,9 @@ def serve(args):
         except Exception as e:  # noqa: BLE001
             log.warning("scene classifier unavailable (%s): fixed tuning only", e)
     mon = LoadMonitor()
+    mon.gpu_flags = (8 if "Dml" in model.provider else 0) | (16 if scene and "Dml" in scene.sess.get_providers()[0] else 0)
     mon.start()
+    next_tele = 0.0
     shm = None
     last = -1
     times = collections.deque(maxlen=500)
@@ -461,6 +485,12 @@ def serve(args):
                 continue
         now = shm.now()
         shm.side_beat[0] = now
+        el = time.perf_counter() - duty_t0
+        if el > 2.0:
+            mon.infer_duty, duty_busy, duty_t0 = duty_busy / el, 0.0, time.perf_counter()
+        if time.monotonic() > next_tele:
+            mon.publish(shm)
+            next_tele = time.monotonic() + 0.5
         plugin_alive = now - int(shm.plugin_beat[0]) < 1000
         if not plugin_alive or int(shm.mode[0]) != 1:
             shm.side_state[0] = SIDE_IDLE
@@ -511,9 +541,6 @@ def serve(args):
                 log.info("scene -> %s (speech %.2f music %.2f crowd %.2f nature %.2f)", (("none",) + SceneClassifier.SCENES)[sid], *score)
             shm.scene_id[0] = sid
             duty_busy += time.perf_counter() - t
-        el = time.perf_counter() - duty_t0
-        if el > 2.0:
-            mon.infer_duty, duty_busy, duty_t0 = duty_busy / el, 0.0, time.perf_counter()
         if time.monotonic() > next_report and times:
             a = np.array(times)
             log.info("infer p50 %.1f ms p95 %.1f ms, duty %.0f%%, plugin AI weight %.2f, mask age %.0f frames, vlc %s",

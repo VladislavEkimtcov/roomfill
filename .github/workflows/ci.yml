@@ -25,3 +25,5 @@ jobs:
           $tokens = $null; $errs = $null
           $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\Roomfill.ps1", [ref]$tokens, [ref]$errs)
           if ($errs) { $errs; throw "parse errors" }
+          $built = (Get-FileHash src\plugin\build\Roomfill.dll).Hash
+          if ($built -ne $sha) { Write-Output "::warning::built Roomfill.dll $built differs from the pinned $sha (toolchain drift?)" } else { "plugin build reproduces the pinned hash" }

@@ -11,9 +11,9 @@ Roomfill: one script that gives a Windows PC proper surround on an HDMI soundbar
 
 Run it again at any time: it repairs whatever is missing. Every download is pinned by SHA-256.
 
-  .\Roomfill.ps1                      install or repair (asks for admin)
-  .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos
-  .\Roomfill.ps1 status | ai | dsp | off | toggle | surround | stereo
+  .\Roomfill.ps1                      dashboard once installed (live status + mode keys); otherwise install
+  .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos      install or repair (asks for admin)
+  .\Roomfill.ps1 dashboard [-Once] | status | ai | dsp | off | toggle | surround | stereo
   .\Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
 
 https://github.com/VladislavEkimtcov/roomfill  (MIT)
@@ -21,8 +21,8 @@ https://github.com/VladislavEkimtcov/roomfill  (MIT)
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("install", "repair", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "uninstall")]
-    [string]$Command = "install",
+    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "uninstall")]
+    [string]$Command = "",
     [string]$Device = "",
     [ValidateSet("auto", "7.1", "5.1")][string]$Layout = "auto",
     [ValidateSet("ai", "dsp", "off", "")][string]$Mode = "",
@@ -30,6 +30,7 @@ param(
     [switch]$Atmos,
     [switch]$NoDesktop,
     [switch]$RemoveEqualizerAPO,
+    [switch]$Once,                # dashboard: print one frame and exit
     [string]$Source = ""          # local folder with release assets (offline install / testing)
 )
 
@@ -38,7 +39,7 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ------------------------------------------------------------------------------------------ pins
-$Version = "0.1.0"
+$Version = "0.2.0"
 $Rel = "https://github.com/VladislavEkimtcov/roomfill/releases/download/v$Version"
 $Pins = @{
     EqualizerAPO = @{ Url = "https://sourceforge.net/projects/equalizerapo/files/1.4.2/EqualizerAPO-x64-1.4.2.exe/download"; Sha = "7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA501F0AE055AFA"; File = "EqualizerAPO-x64-1.4.2.exe" }
@@ -190,6 +191,7 @@ class Shm:
         self.side_pid, self.mask_age, self.hops, self.channels = u32(80), f32(84), u64(88), u32(96)
         self.params = f32(104, 12)
         self.scene_delta, self.scene_id, self.scene_score, self.scene_applied = f32(152, 3), u32(164), f32(168, 4), f32(184, 3)
+        self.tele_f, self.tele_flags, self.tele_g, self.tele_beat = f32(196, 4), u32(212), f32(216, 4), u64(232)
         self.in_idx = self.raw[OFF_INIDX:OFF_MASKIDX].view(np.int64)
         self.mask_idx = self.raw[OFF_MASKIDX:OFF_INDATA].view(np.int64)
         self.in_data = self.raw[OFF_INDATA:OFF_MASKDATA].view(np.float32).reshape(RING, 2, HOP)
@@ -466,6 +468,8 @@ class LoadMonitor(threading.Thread):
         self.reason = ""
         self.vlc_active = False
         self.infer_duty = 0.0          # fraction of wall time we spend in inference (set by main loop)
+        self.tele = dict(cpu=0.0, gpu=-1.0, own_cpu=0.0, own_mb=0.0, flags=0, vram=-1.0, vram_tot=-1.0, temp=-1.0)
+        self.gpu_flags = 0             # 8 dialogue model on GPU, 16 scene model on GPU (set by serve)
         self.hist = collections.deque(maxlen=4)
         self.calm_since = time.monotonic()
 
@@ -492,7 +496,8 @@ class LoadMonitor(threading.Thread):
         while True:
             time.sleep(1.0)
             try:
-                cpu_other = max(0.0, psutil.cpu_percent(None) - me.cpu_percent(None) / ncpu)
+                own = me.cpu_percent(None)
+                cpu_other = max(0.0, psutil.cpu_percent(None) - own / ncpu)
                 gpu = gpu_other = -1.0
                 if nvml:
                     gpu = float(nvml[0].nvmlDeviceGetUtilizationRates(nvml[1]).gpu)
@@ -501,6 +506,14 @@ class LoadMonitor(threading.Thread):
                 quns = ctypes.c_int(0)
                 d3d_full = shell32.SHQueryUserNotificationState(ctypes.byref(quns)) == 0 and quns.value == 3
                 self.vlc_active = vlc_playing(AudioUtilities)
+                t = self.tele
+                t["cpu"], t["gpu"] = cpu_other, gpu
+                t["own_cpu"], t["own_mb"] = own / ncpu, me.memory_info().rss / 2**20
+                t["flags"] = (1 if self.vlc_active else 0) | (2 if steam_game else 0) | (4 if d3d_full else 0) | self.gpu_flags
+                if nvml:
+                    mem = nvml[0].nvmlDeviceGetMemoryInfo(nvml[1])
+                    t["vram"], t["vram_tot"] = mem.used / 2**20, mem.total / 2**20
+                    t["temp"] = float(nvml[0].nvmlDeviceGetTemperature(nvml[1], 0))
                 hot = []
                 if cpu_other > 85: hot.append(f"cpu {cpu_other:.0f}%")
                 if gpu_other > 75: hot.append(f"gpu {gpu_other:.0f}%")
@@ -519,6 +532,16 @@ class LoadMonitor(threading.Thread):
                     self.yielding, self.reason = False, ""
             except Exception as e:  # noqa: BLE001
                 log.warning("load monitor: %s", e)
+
+
+    def publish(self, shm):
+        t = self.tele
+        shm.tele_f[:] = (t["cpu"], t["gpu"], t["own_cpu"], t["own_mb"])
+        shm.tele_flags[0] = t["flags"]
+        shm.tele_g[:] = (t["vram"], t["vram_tot"], t["temp"], 100.0 * self.infer_duty)
+        shm.tele_beat[0] = shm.now()
+        r = (self.reason if self.yielding else "").encode("ascii", "replace")[:15]
+        shm.raw[240:256] = np.frombuffer(r.ljust(16, b"\0"), np.uint8)
 
 
 def steam_running_app():
@@ -556,7 +579,9 @@ def serve(args):
         except Exception as e:  # noqa: BLE001
             log.warning("scene classifier unavailable (%s): fixed tuning only", e)
     mon = LoadMonitor()
+    mon.gpu_flags = (8 if "Dml" in model.provider else 0) | (16 if scene and "Dml" in scene.sess.get_providers()[0] else 0)
     mon.start()
+    next_tele = 0.0
     shm = None
     last = -1
     times = collections.deque(maxlen=500)
@@ -573,6 +598,12 @@ def serve(args):
                 continue
         now = shm.now()
         shm.side_beat[0] = now
+        el = time.perf_counter() - duty_t0
+        if el > 2.0:
+            mon.infer_duty, duty_busy, duty_t0 = duty_busy / el, 0.0, time.perf_counter()
+        if time.monotonic() > next_tele:
+            mon.publish(shm)
+            next_tele = time.monotonic() + 0.5
         plugin_alive = now - int(shm.plugin_beat[0]) < 1000
         if not plugin_alive or int(shm.mode[0]) != 1:
             shm.side_state[0] = SIDE_IDLE
@@ -623,9 +654,6 @@ def serve(args):
                 log.info("scene -> %s (speech %.2f music %.2f crowd %.2f nature %.2f)", (("none",) + SceneClassifier.SCENES)[sid], *score)
             shm.scene_id[0] = sid
             duty_busy += time.perf_counter() - t
-        el = time.perf_counter() - duty_t0
-        if el > 2.0:
-            mon.infer_duty, duty_busy, duty_t0 = duty_busy / el, 0.0, time.perf_counter()
         if time.monotonic() > next_report and times:
             a = np.array(times)
             log.info("infer p50 %.1f ms p95 %.1f ms, duty %.0f%%, plugin AI weight %.2f, mask age %.0f frames, vlc %s",
@@ -1442,12 +1470,11 @@ function Show-Status {
     } catch { Say "plugin        : not loaded (nothing has played on the output since the audio engine started, or mode off)" }
 }
 
-# ------------------------------------------------------------------------------------------ commands that do not need admin
-if ($Command -in "status") { Show-Status; return }
-if ($Command -in "ai", "dsp", "off", "toggle") {
+# ------------------------------------------------------------------------------------------ mode / layout switches (no admin)
+function Switch-Mode([string]$new) {
     $cur = Get-RoomfillMode
-    $new = switch ($Command) { "toggle" { if ($cur -eq "off") { "ai" } else { "off" } } default { $Command } }
-    if ($new -eq "ai" -and -not (Test-Path (Join-Path $Data "venv\Scripts\pythonw.exe"))) { Warn "AI not installed: using dsp"; $new = "dsp" }
+    if ($new -eq "toggle") { $new = if ($cur -eq "off") { "ai" } else { "off" } }
+    if ($new -eq "ai" -and -not (Test-Path (Join-Path $Data "venv\Scripts\pythonw.exe"))) { $new = "dsp" }
     $new = Set-RoomfillMode $new
     if ($new -eq "ai") {
         $running = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" | Where-Object { $_.CommandLine -match 'roomfill_ai\.py' }
@@ -1456,17 +1483,260 @@ if ($Command -in "ai", "dsp", "off", "toggle") {
             catch { Start-Process (Join-Path $Data "venv\Scripts\pythonw.exe") -ArgumentList "-I `"$(Join-Path $Root 'roomfill_ai.py')`"" -WindowStyle Hidden }
         }
     }
-    Say "Roomfill: $cur -> $new" Green
-    Start-Sleep -Milliseconds 1500; Show-Status; return
+    "mode $cur -> $new"
 }
-if ($Command -in "surround", "stereo") {
-    $l = if ($Command -eq "stereo") { "stereo" } else { "auto" }
+function Get-ConfValue([string]$key, [string]$default) {
+    if (Test-Path $Conf) {
+        $l = Get-Content $Conf | Where-Object { $_ -match "^\s*$key\s*=" } | Select-Object -First 1
+        if ($l) { return ($l -split '=', 2)[1].Trim() }
+    }
+    $default
+}
+function Set-Layout([string]$l) {
     if (-not (Test-Path $Conf)) { throw "not installed" }
     $txt = (Get-Content $Conf) -replace '^\s*layout\s*=.*$', "layout=$l"
     [IO.File]::WriteAllLines($Conf, $txt)
-    Say "layout -> $l (the keeper applies it within a few seconds)" Green
-    Start-Sleep 4; Show-Status; return
+    "layout -> $l (the keeper applies it within a few seconds)"
 }
+
+# ------------------------------------------------------------------------------------------ dashboard
+function Read-Shm {
+    try {
+        $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v2", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+    } catch { return $null }
+    try {
+        $v = $mmf.CreateViewAccessor(0, 256, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+        $now = [Rf.K32]::GetTickCount64()
+        $o = [ordered]@{
+            Now = $now
+            PluginFresh = ($now - $v.ReadUInt64(40)) -lt 2000
+            SideFresh = ($now - $v.ReadUInt64(56)) -lt 3000
+            TeleFresh = ($now - $v.ReadUInt64(232)) -lt 3000
+            Mode = [int]$v.ReadUInt32(28); Channels = [int]$v.ReadUInt32(96)
+            NnWeight = $v.ReadSingle(68); InferMs = $v.ReadSingle(72); LimiterDb = $v.ReadSingle(76)
+            SidePid = [int]$v.ReadUInt32(80); MaskAge = $v.ReadSingle(84); Hops = $v.ReadUInt64(88)
+            SideState = [int]$v.ReadUInt32(64); SceneId = [int]$v.ReadUInt32(164)
+            Params = @(0..11 | ForEach-Object { $v.ReadSingle(104 + 4 * $_) })
+            Score = @(0..3 | ForEach-Object { $v.ReadSingle(168 + 4 * $_) })
+            Applied = @(0..2 | ForEach-Object { $v.ReadSingle(184 + 4 * $_) })
+            CpuOther = $v.ReadSingle(196); Gpu = $v.ReadSingle(200); OwnCpu = $v.ReadSingle(204); OwnMb = $v.ReadSingle(208)
+            Flags = [int]$v.ReadUInt32(212); Vram = $v.ReadSingle(216); VramTot = $v.ReadSingle(220); Temp = $v.ReadSingle(224); Duty = $v.ReadSingle(228)
+            Reason = ""
+        }
+        $b = New-Object byte[] 16; [void]$v.ReadArray(240, $b, 0, 16)
+        $o.Reason = [Text.Encoding]::ASCII.GetString($b).TrimEnd([char]0)
+        $v.Dispose()
+        [pscustomobject]$o
+    } finally { $mmf.Dispose() }
+}
+
+$script:Frame = New-Object Collections.Generic.List[object]
+$script:Line = New-Object Collections.Generic.List[object]
+function W([string]$t, [string]$c = "Gray") { $script:Line.Add(@($t, $c)) }
+function NL { $script:Frame.Add($script:Line); $script:Line = New-Object Collections.Generic.List[object] }
+function Row([string]$label, [string]$t = "", [string]$c = "Gray") { W ("  {0,-10}" -f $label) DarkGray; if ($t) { W $t $c } }
+function Bar([double]$v, [int]$w = 12) {
+    $n = [int][Math]::Round([Math]::Max(0, [Math]::Min(1, $v)) * $w)
+    ([string][char]0x2588 * $n) + ([string][char]0x2591 * ($w - $n))
+}
+function Pct([double]$v) { if ($v -lt 0) { "-" } else { "{0:N0}%" -f $v } }
+function Dur([double]$s) { $t = [TimeSpan]::FromSeconds($s); if ($t.TotalHours -ge 1) { "{0}h {1:D2}m" -f [int][Math]::Floor($t.TotalHours), $t.Minutes } else { "{0}m {1:D2}s" -f $t.Minutes, $t.Seconds } }
+
+function Get-Slow {
+    # things that cost tens of milliseconds: refreshed every few seconds
+    $r = [ordered]@{ Output = "keeper not installed"; OutputOk = $false; Hooked = $false; Keeper = "not installed"; Ai = "not installed"; Installed = "" }
+    $keeper = Join-Path $Root "RoomfillKeeper.exe"
+    if (Test-Path $keeper) {
+        $lines = @(& $keeper --status 2>$null)
+        $act = $lines | Where-Object { $_ -match '^\[(\w+)\].* active \| ' } | Select-Object -First 1
+        if ($act) { $r.Output = ($act -split ' \| ', 2)[1]; $r.OutputOk = $true; $r.Hooked = $act -match '^\[hooked\]' }
+        else { $r.Output = "the TV / soundbar is off or unplugged: the keeper waits for it" }
+    }
+    foreach ($t in @(@("Roomfill Keeper", "Keeper"), @("Roomfill AI", "Ai"))) {
+        $task = Get-ScheduledTask -TaskName $t[0] -ErrorAction SilentlyContinue
+        if ($task) { $r[$t[1]] = [string]$task.State }
+    }
+    $vf = Join-Path $Data "version.txt"
+    if (Test-Path $vf) { $r.Installed = (Get-Content $vf -TotalCount 1).Trim() }
+    [pscustomobject]$r
+}
+
+function Get-ProcCpu([string]$name, [hashtable]$prev) {
+    # % of the whole machine since the previous call; "-" if the process is not running or not readable
+    $p = @(Get-Process $name -ErrorAction SilentlyContinue)
+    if (-not $p) { return "not running" }
+    try {
+        $cpu = ($p | ForEach-Object { $_.TotalProcessorTime.TotalSeconds } | Measure-Object -Sum).Sum
+        $t = [Rf.K32]::GetTickCount64() / 1000.0
+        $out = "-"
+        if ($prev.ContainsKey($name)) {
+            $dt = $t - $prev[$name][1]
+            if ($dt -gt 0.2) { $out = "{0:N1}%" -f (100.0 * ($cpu - $prev[$name][0]) / $dt / [Environment]::ProcessorCount) }
+        }
+        $prev[$name] = @($cpu, $t)
+        $out
+    } catch { "running" }
+}
+
+function Build-Frame($slow, $shm, [string]$msg, [hashtable]$prev) {
+    $script:Frame.Clear()
+    $mode = Get-RoomfillMode
+    $layout = Get-ConfValue "layout" "auto"
+    $aiInstalled = Test-Path (Join-Path $Data "venv\Scripts\pythonw.exe")
+    $upmix = $mode -ne "off"
+
+    W "  ROOMFILL" Cyan; W " $Version" DarkCyan
+    if ($slow.Installed -and $slow.Installed -ne $Version) { W "   installed $($slow.Installed): press R to update" Yellow }
+    W ("   " + (Get-Date -Format "HH:mm:ss")) DarkGray; NL
+    W ("  " + ([string][char]0x2500 * 72)) DarkGray; NL
+
+    Row "MODE"
+    $sel = [string][char]0x25CF; $uns = [string][char]0x25CB
+    W $(if ($upmix) { "$sel Surround upmix" } else { "$uns Surround upmix" }) $(if ($upmix) { "Green" } else { "DarkGray" })
+    W $(if ($upmix) { $(if ($mode -eq "ai") { " (AI)   " } elseif ($mode -eq "dsp") { " (no AI)" } else { " ($mode)" }) } else { "        " }) DarkGreen
+    W "     "
+    W $(if (-not $upmix) { "$sel Original stereo" } else { "$uns Original stereo" }) $(if (-not $upmix) { "Green" } else { "DarkGray" }); NL
+    Row "" "real 5.1/7.1 always passes through untouched; layout: $layout" DarkGray; NL
+    NL
+
+    Row "OUTPUT"
+    W $slow.Output $(if ($slow.OutputOk) { "White" } else { "Yellow" }); NL
+    Row "" ("keeper " + $slow.Keeper + $(if ($slow.OutputOk -and -not $slow.Hooked) { ", output NOT hooked (press R)" } else { "" })) $(if ($slow.Keeper -eq "Running" -and ($slow.Hooked -or -not $slow.OutputOk)) { "DarkGray" } else { "Yellow" }); NL
+
+    Row "UPMIXER"
+    $modes = @{ 0 = @("disabled (original stereo)", "DarkGray"); 1 = @("UPMIXING stereo", "Green"); 2 = @("passing real surround through", "Cyan"); 3 = @("idle, nothing playing", "DarkGray"); 4 = @("output is stereo: nothing to upmix into", "Yellow") }
+    if ($shm -and $shm.PluginFresh) {
+        $m = $modes[$shm.Mode]; if (-not $m) { $m = @("mode $($shm.Mode)", "Gray") }
+        W $m[0] $m[1]; W (" -> {0} ch" -f $shm.Channels) White
+        W ("   limiter {0:N1} dB" -f $shm.LimiterDb) $(if ($shm.LimiterDb -lt -3) { "Yellow" } else { "DarkGray" })
+        W ("   upmixed {0}" -f (Dur ($shm.Hops / 100.0))) DarkGray; NL
+        if ($shm.Mode -eq 1) {
+            $c = $shm.Params[2] + $shm.Applied[0]; $rr = $shm.Params[3] + $shm.Applied[1]; $d = $shm.Params[4] + $shm.Applied[2]
+            Row "" ("centre {0} {1:N2}   rears {2} {3:N2}   dialogue lock {4} {5:N2}" -f (Bar $c 6), $c, (Bar $rr 6), $rr, (Bar $d 6), $d) Gray; NL
+        }
+    } elseif ($shm) { W "loaded, not processing (nothing has played for a while)" DarkGray; NL }
+    else { W $(if ($upmix) { "not loaded yet: it starts with the next sound" } else { "off" }) DarkGray; NL }
+    Row "" ("audio engine (audiodg) CPU " + (Get-ProcCpu "audiodg" $prev)) DarkGray; NL
+    NL
+
+    Row "AI"
+    if (-not $aiInstalled) { W "not installed (plain upmix; reinstall without -NoAI to add it)" DarkGray; NL }
+    elseif ($mode -ne "ai") { W "off in this mode" DarkGray; W ("   task " + $slow.Ai) DarkGray; NL }
+    elseif (-not $shm) { W ("waiting for sound (task " + $slow.Ai + ")") DarkGray; NL }
+    elseif (-not $shm.SideFresh) { W ("sidecar not attached (task " + $slow.Ai + "): press R if this stays") Yellow; NL }
+    else {
+        $sides = @{ 0 = @("starting", "DarkGray"); 1 = @("ACTIVE", "Green"); 2 = @("YIELDING", "Yellow"); 3 = @("idle", "DarkGray") }
+        $st = $sides[$shm.SideState]; W $st[0] $st[1]
+        if ($shm.SideState -eq 2 -and $shm.Reason) { W " ($($shm.Reason), VLC idle)" Yellow }
+        $dev = if ($shm.Flags -band 8) { "GPU (DirectML)" } else { "CPU" }
+        if ($shm.SideState -eq 1) { W ("   dialogue model on $dev, {0:N1} ms, weight {1:N2}" -f $shm.InferMs, $shm.NnWeight) Gray }
+        else { W "   dialogue model on $dev" DarkGray }
+        NL
+        $names = "speech", "music", "crowd", "nature"
+        for ($i = 0; $i -lt 4; $i++) {
+            $on = ($shm.SceneId -eq $i + 1)
+            Row $(if ($i -eq 0) { "SCENE" } else { "" }) ("{0,-7} {1} {2:N2}" -f $names[$i], (Bar $shm.Score[$i] 16), $shm.Score[$i]) $(if ($on) { "White" } else { "DarkGray" })
+            if ($on) { W ("  <- C {0:+0.00;-0.00} R {1:+0.00;-0.00} D {2:+0.00;-0.00}" -f $shm.Applied[0], $shm.Applied[1], $shm.Applied[2]) Cyan }
+            NL
+        }
+    }
+    NL
+
+    Row "RESOURCES"
+    if ($shm -and $shm.TeleFresh) {
+        W ("sidecar CPU {0:N1}%  RAM {1:N0} MB  GPU duty {2:N1}%" -f $shm.OwnCpu, $shm.OwnMb, $shm.Duty) Gray; NL
+        $g = "PC: other CPU " + (Pct $shm.CpuOther) + "   GPU " + (Pct $shm.Gpu)
+        if ($shm.VramTot -gt 0) { $g += ("   VRAM {0:N0}/{1:N0} MB" -f $shm.Vram, $shm.VramTot) }
+        if ($shm.Temp -gt 0) { $g += ("   {0:N0} C" -f $shm.Temp) }
+        Row "" $g Gray; NL
+        $f = @(); if ($shm.Flags -band 1) { $f += "VLC playing (AI never yields)" }; if ($shm.Flags -band 2) { $f += "Steam game" }; if ($shm.Flags -band 4) { $f += "fullscreen app" }
+        if ($f) { Row "" ($f -join ", ") DarkCyan; NL }
+    } else { W $(if ($mode -eq "ai") { "no telemetry from the sidecar yet" } else { "AI off: nothing running" }) DarkGray; NL }
+    NL
+
+    W ("  " + ([string][char]0x2500 * 72)) DarkGray; NL
+    W "  [1]" Cyan; W " surround upmix  "; W "[2]" Cyan; W " original stereo  "; W "[Space]" Cyan; W " switch   "; W "[A]" Cyan; W " AI on/off"; NL
+    W "  [L]" Cyan; W (" layout " + $(if ($layout -eq "stereo") { "-> surround  " } else { "-> stereo    " })); W "[E]" Cyan; W " tuning  "; W "[G]" Cyan; W " logs  "; W "[R]" Cyan; W " repair  "; W "[Q]" Cyan; W " quit"; NL
+    if ($msg) { W "  $msg" Green; NL }
+}
+
+function Write-Frame([switch]$Plain) {
+    $w = 80
+    try { $w = [Math]::Max(40, [Console]::WindowWidth - 1) } catch { }
+    if (-not $Plain) { [Console]::SetCursorPosition(0, 0) }
+    foreach ($ln in $script:Frame) {
+        $len = 0
+        foreach ($seg in $ln) {
+            $t = $seg[0]; if ($len + $t.Length -gt $w) { $t = $t.Substring(0, [Math]::Max(0, $w - $len)) }
+            if ($t) { Write-Host $t -NoNewline -ForegroundColor $seg[1] }
+            $len += $t.Length
+        }
+        if ($Plain) { Write-Host "" } else { Write-Host (" " * [Math]::Max(0, $w - $len)) }
+    }
+    if (-not $Plain) {
+        # wipe whatever a taller previous frame left below
+        try { $blank = " " * $w; for ($i = $script:Frame.Count; $i -lt [Math]::Min($script:LastRows, [Console]::WindowHeight - 1); $i++) { Write-Host $blank } } catch { }
+        $script:LastRows = $script:Frame.Count
+    }
+}
+
+function Show-Dashboard {
+    $prev = @{}
+    $slow = Get-Slow
+    $interactive = -not $Once
+    if ($interactive) { try { [void][Console]::KeyAvailable; if ([Console]::IsOutputRedirected) { $interactive = $false } } catch { $interactive = $false } }
+    if (-not $interactive) {
+        [void](Get-ProcCpu "audiodg" $prev); Start-Sleep -Milliseconds 700
+        Build-Frame $slow (Read-Shm) "" $prev; Write-Frame -Plain; return
+    }
+    try { $Host.UI.RawUI.WindowTitle = "Roomfill" } catch { }
+    $script:LastRows = 0
+    Clear-Host; [Console]::CursorVisible = $false
+    $msg = ""; $msgUntil = 0; $nextSlow = [DateTime]::Now.AddSeconds(3)
+    try {
+        while ($true) {
+            if ([DateTime]::Now -gt $nextSlow) { $slow = Get-Slow; $nextSlow = [DateTime]::Now.AddSeconds(3) }
+            if ([DateTime]::Now.Ticks -gt $msgUntil) { $msg = "" }
+            Build-Frame $slow (Read-Shm) $msg $prev
+            Write-Frame
+            $deadline = [DateTime]::Now.AddMilliseconds(1000)
+            $key = $null
+            while ([DateTime]::Now -lt $deadline) {
+                if ([Console]::KeyAvailable) { $key = [Console]::ReadKey($true); break }
+                Start-Sleep -Milliseconds 50
+            }
+            if (-not $key) { continue }
+            $k = [string]$key.KeyChar
+            try {
+                $out = switch -regex ($k) {
+                    '^[qQ]$' { return }
+                    '^1$' { if ((Get-RoomfillMode) -eq "off") { Switch-Mode "ai" } else { "already upmixing" } }
+                    '^2$' { Switch-Mode "off" }
+                    '^ $' { Switch-Mode "toggle" }
+                    '^[aA]$' { $cur = Get-RoomfillMode; if ($cur -eq "ai") { Switch-Mode "dsp" } else { Switch-Mode "ai" } }
+                    '^[lL]$' { if ((Get-ConfValue "layout" "auto") -eq "stereo") { Set-Layout "auto" } else { Set-Layout "stereo" } }
+                    '^[eE]$' { Start-Process notepad.exe (Join-Path $Data "tuning.txt"); "tuning.txt opened: changes apply on the next mode switch" }
+                    '^[gG]$' { Start-Process explorer.exe (Join-Path $Data "logs"); "log folder opened" }
+                    '^[rR]$' {
+                        $src = if ($PSCommandPath) { $PSCommandPath } else { Join-Path $Root "Roomfill.ps1" }
+                        Start-Process powershell.exe -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$src`"", "repair")
+                        "repair started in an admin window"
+                    }
+                    default { "" }
+                }
+                if ($key.Key -eq [ConsoleKey]::Escape) { return }
+                if ($out) { $msg = [string]$out; $msgUntil = [DateTime]::Now.AddSeconds(6).Ticks; $nextSlow = [DateTime]::Now.AddSeconds(2) }
+            } catch { $msg = "failed: $_"; $msgUntil = [DateTime]::Now.AddSeconds(8).Ticks }
+        }
+    } finally { [Console]::CursorVisible = $true; Write-Host "" }
+}
+
+# ------------------------------------------------------------------------------------------ commands that do not need admin
+if (-not $Command) { $Command = if (Test-Path (Join-Path $Root "RoomfillKeeper.exe")) { "dashboard" } else { "install" } }
+if ($Command -eq "dashboard") { Show-Dashboard; return }
+if ($Command -eq "status") { Show-Status; return }
+if ($Command -in "ai", "dsp", "off", "toggle") { Say ("Roomfill: " + (Switch-Mode $Command)) Green; Start-Sleep -Milliseconds 1500; Show-Status; return }
+if ($Command -in "surround", "stereo") { Say (Set-Layout $(if ($Command -eq "stereo") { "stereo" } else { "auto" })) Green; Start-Sleep 4; Show-Status; return }
 
 # ------------------------------------------------------------------------------------------ elevate
 if (-not (Test-Admin)) {
@@ -1513,6 +1783,7 @@ New-Item -ItemType Directory -Force $Root, $Data, (Join-Path $Data "logs"), (Joi
 if (-not (Test-Path $Conf)) { Write-Conf @{} }
 & icacls $Conf /grant "*S-1-5-32-545:(M)" | Out-Null
 Copy-Item $PSCommandPath (Join-Path $Root "Roomfill.ps1") -Force -ErrorAction SilentlyContinue
+[IO.File]::WriteAllText((Join-Path $Data "version.txt"), $Version, [Text.Encoding]::ASCII)
 
 Step "1/7 Output device"
 $name = Select-Device
@@ -1654,8 +1925,9 @@ Step "7/7 Extras"
 if (-not $NoDesktop) {
     $ps = Join-Path $Root "Roomfill.ps1"
     [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill toggle.cmd"), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$ps`" toggle & timeout /t 5 >nul`r`n", [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill status.cmd"), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$ps`" status & pause`r`n", [Text.Encoding]::ASCII)
-    Ok "desktop: Roomfill toggle.cmd, Roomfill status.cmd"
+    [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill.cmd"), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$ps`" dashboard`r`n", [Text.Encoding]::ASCII)
+    Remove-Item (Join-Path $Desktop "Roomfill status.cmd") -Force -ErrorAction SilentlyContinue      # 0.1.0; the dashboard replaces it
+    Ok "desktop: Roomfill.cmd (dashboard), Roomfill toggle.cmd"
     $vlc = @("${env:ProgramFiles}\VideoLAN\VLC\vlc.exe", "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($vlc) {
         $cmd = "@echo off`r`nrem VLC with HDMI bitstream passthrough (Dolby Digital+, TrueHD/Atmos, DTS-HD): the receiver decodes it.`r`nrem Holds the output exclusively while open; normal VLC keeps shared 5.1/7.1.`r`nstart `"`" `"$vlc`" --no-one-instance --aout=mmdevice --mmdevice-passthrough=2 %*`r`n"
@@ -1672,4 +1944,4 @@ if ($Atmos) {
     } else { Warn "winget not found: install Dolby Access from the Microsoft Store for Atmos" }
 }
 Show-Status
-Say "`nDone. Run this script again any time to repair. Toggle: 'Roomfill toggle' on the desktop." Green
+Say "`nDone. 'Roomfill' on the desktop opens the dashboard; 'Roomfill toggle' flips the upmix. Run 'Roomfill.ps1 repair' any time." Green

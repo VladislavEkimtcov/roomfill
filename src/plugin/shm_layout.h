@@ -62,6 +62,16 @@ struct RfHeader {
 };
 #pragma pack(pop)
 
+// Bytes 196..255 belong to the sidecar (the plugin never touches them): load telemetry
+// for the dashboard (Roomfill.ps1), written about twice a second.
+//   196 f32 other-process CPU %      200 f32 GPU busy % (-1 unknown)   204 f32 sidecar CPU % (of the machine)
+//   208 f32 sidecar RAM MB           212 u32 flags (1 VLC playing, 2 Steam game, 4 D3D fullscreen,
+//                                                   8 dialogue model on GPU, 16 scene model on GPU)
+//   216 f32 VRAM used MB             220 f32 VRAM total MB             224 f32 GPU temperature C
+//   228 f32 inference duty %         232 u64 telemetry beat (GetTickCount64)
+//   240 char[16] yield reason (ASCII, NUL-padded)
+#define RF_OFF_TELEMETRY 196
+
 #define RF_OFF_INIDX    256
 #define RF_OFF_MASKIDX  (RF_OFF_INIDX + 8 * RF_RING)                  
 #define RF_OFF_INDATA   (RF_OFF_MASKIDX + 8 * RF_RING)                

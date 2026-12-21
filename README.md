@@ -20,6 +20,8 @@ irm https://github.com/VladislavEkimtcov/roomfill/releases/latest/download/Roomf
 powershell -ExecutionPolicy Bypass -File .\Roomfill.ps1
 ```
 
+The first run installs. To update later, download the new script and run `.\Roomfill.ps1 repair` (or press **R** in its dashboard).
+
 It picks your HDMI/S-PDIF output by itself; with several connected, pass `-Device "<name as in Sound settings>"`. Options:
 
 | | |
@@ -30,10 +32,38 @@ It picks your HDMI/S-PDIF output by itself; with several connected, pass `-Devic
 | `-Mode ai\|dsp\|off` | start in this mode (default `ai` if the AI installed, else `dsp`) |
 | `-NoDesktop` | no desktop shortcuts |
 
-Afterwards, without admin:
+Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, no admin needed (an example frame, refreshed every second):
+
+```
+  ROOMFILL 0.2.0   08:28:51
+  ────────────────────────────────────────────────────────────────────────
+  MODE      ● Surround upmix (AI)        ○ Original stereo
+            real 5.1/7.1 always passes through untouched; layout: auto
+
+  OUTPUT    5.1 (0x60F) 48000 Hz; sink accepts: 5.1, Dolby/DTS bitstream
+            keeper Running
+  UPMIXER   UPMIXING stereo -> 6 ch   limiter -0.4 dB   upmixed 0m 20s
+            centre ████░░ 0.89   rears ████░░ 0.81   dialogue lock ████░░ 0.90
+            audio engine (audiodg) CPU 0.4%
+
+  AI        ACTIVE   dialogue model on GPU (DirectML), 13.7 ms, weight 0.95
+  SCENE     speech  ███████████░░░░░ 0.71  <- C +0.07 R -0.18 D +0.07
+            music   ██░░░░░░░░░░░░░░ 0.12
+            crowd   ░░░░░░░░░░░░░░░░ 0.00
+            nature  █░░░░░░░░░░░░░░░ 0.05
+
+  RESOURCES sidecar CPU 7.6%  RAM 310 MB  GPU duty 35.6%
+            PC: other CPU 28%   GPU 29%   VRAM 1,116/2,048 MB   36 C
+  ────────────────────────────────────────────────────────────────────────
+  [1] surround upmix  [2] original stereo  [Space] switch   [A] AI on/off
+  [L] layout -> stereo    [E] tuning  [G] logs  [R] repair  [Q] quit
+```
+
+`1` / `2` / `Space` switch between the two modes: **surround upmix** (stereo spread over 5.1/7.1, with the AI if installed) and **original stereo** (front left/right only). `A` keeps the upmix but turns the AI off or on; `L` flips the output layout to stereo (e.g. headphones gaming) and back. Same things as commands:
 
 ```powershell
-Roomfill.ps1 status          # what is running, what the sink accepts, current scene
+Roomfill.ps1 dashboard -Once # one frame, for logs or ssh
+Roomfill.ps1 status          # plain text: what is running, what the sink accepts, current scene
 Roomfill.ps1 ai | dsp | off  # AI upmix / plain upmix / no upmix (real surround always passes)
 Roomfill.ps1 toggle          # off <-> ai   (desktop: "Roomfill toggle")
 Roomfill.ps1 stereo          # e.g. for headphones gaming; "surround" goes back
