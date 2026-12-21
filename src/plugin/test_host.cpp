@@ -178,6 +178,28 @@ int main(int argc, char** argv) {
         CHECK(s4.c / s4.total < 0.05, "anti-phase content does not go to centre (C share %.1f%%)", 100 * s4.c / s4.total);
     }
 
+    printf("== meters\n");
+    {
+        // mono-ish centred dialogue + uncorrelated ambience, AI off
+        Buf in = make(2, LEN), amb = make(2, LEN), c = make(1, LEN);
+        pinkish(c[0], g, 0.15f); noise(amb[0], g, 0.05f); noise(amb[1], g, 0.05f);
+        for (int i = 0; i < LEN; i++) { in[0][i] = c[0][i] + amb[0][i]; in[1][i] = c[0][i] + amb[1][i]; }
+        Roomfill r; r.fs = (float)SR; r.resetState();
+        Buf out = run(r, in);
+        double inR = sqrt(energy(in[0], LEN - SR / 4) / (SR / 4));
+        CHECK(fabs(r.mInRms[0] / inR - 1) < 0.15, "input RMS meter %.3f vs measured %.3f", r.mInRms[0], inR);
+        double cR = sqrt(energy(out[2], LEN - SR / 4) / (SR / 4));
+        CHECK(fabs(r.mOutRms[2] / cR - 1) < 0.2, "centre RMS meter %.3f vs measured %.3f", r.mOutRms[2], cR);
+        CHECK(r.mInPk[0] >= r.mInRms[0] && r.mInPk[0] <= 1.f, "input peak %.3f >= RMS", r.mInPk[0]);
+        double den = sqrt(r.mLL * r.mRR), corr = den > 0 ? r.mLR / den : 0;
+        CHECK(corr > 0.6 && corr < 0.98, "L/R correlation %.2f for centred + ambience", corr);
+        CHECK(r.mCentre > 0.3 && r.mCentre < 0.9, "centre share %.2f", r.mCentre);
+        CHECK(r.mRear > 0.02 && r.mRear < 0.4, "surround share %.2f", r.mRear);
+        CHECK(r.mDlg == 0.f, "dialogue meter 0 with AI off (%.2f)", r.mDlg);
+        Buf q = make(2, 2 * SR); run(r, q);
+        CHECK(r.mOutRms[2] < 0.01 * cR && r.mInRms[0] < 1e-3, "meters fall in silence (C %.4f)", r.mOutRms[2]);
+    }
+
     printf("== 7.1 layout\n");
     {
         Buf amb = make(2, LEN); pinkish(amb[0], g, 0.15f); pinkish(amb[1], g, 0.15f);

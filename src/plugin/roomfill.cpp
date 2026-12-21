@@ -130,6 +130,10 @@ struct Roomfill {
     LONG myToken = 0;          // (pid << 4) | instance: audiodg may host several instances
     int64_t nextShmTry = 0;
     uint64_t hopsUpmixed = 0;
+    // meters (published to RfMeters)
+    float mInRms[2] = { 0, 0 }, mInPk[2] = { 0, 0 }, mOutRms[NCH] = {}, mOutPk[NCH] = {};
+    double mLL = 0, mRR = 0, mLR = 0;
+    float mCentre = 0, mRear = 0, mDlg = 0;
     // scratch
     std::vector<cpx> zin, zout, tmp;
 
@@ -242,7 +246,7 @@ struct Roomfill {
         else { mode = silentHops > 50 ? RF_MODE_SILENT : RF_MODE_UPMIX; target = 1; }
 
         // --- shared memory bookkeeping (never blocks)
-        if (frame >= nextShmTry && !shm && params[P_AI] >= 0.5f) { openShm(); nextShmTry = frame + 200; }
+        if (frame >= nextShmTry && !shm) { openShm(); nextShmTry = frame + 200; }   // meters in every mode; rings only with AI
         if (shm) claim();
 
         // --- analysis: shift history, add new hop
@@ -302,6 +306,7 @@ struct Roomfill {
         const float sharp = 1.f + 2.f * params[P_SHARP];
         const float binHz = fs / N;
         static thread_local cpx FL[BINS], FR[BINS], CC[BINS], SL[BINS], SR[BINS];
+        double dNum = 0, dDen = 0;
         for (int k = 0; k < BINS; k++) {
             cpx Z = zout[k], Zc = std::conj(zout[(N - k) % N]);
             cpx XL = 0.5f * (Z + Zc);
@@ -322,6 +327,7 @@ struct Roomfill {
 
             float f = k * binHz;
             float s = nnHold[k] * nnW;                            // dialogue probability
+            if (f >= 150.f && f <= 4000.f) { dNum += (double)s * (l2 + r2); dDen += (double)(l2 + r2); }
             float gc = powf(sim, sharp);
             gc = std::max(gc, s * sqrtf(sim));                    // AI: reverberant dialogue still goes centre
             gc = std::min(1.f, gc * cAmt);
@@ -406,6 +412,36 @@ struct Roomfill {
             }
             for (int c = 0; c < NCH; c++) ready[c][i] = o[c];
         }
+        // --- meters
+        {
+            const float ar = 0.967f, pf = 0.99f;                   // ~300 ms RMS, ~9 dB/s peak fall
+            double e[NCH] = {}, eTot = 0, sLL = 0, sRR = 0, sLR = 0;
+            float pk[NCH] = {};
+            for (int i = 0; i < HOP; i++) {
+                for (int c = 0; c < NCH; c++) { float v = ready[c][i]; e[c] += (double)v * v; pk[c] = std::max(pk[c], fabsf(v)); }
+                float l = pending[0][i], r = pending[1][i];
+                sLL += (double)l * l; sRR += (double)r * r; sLR += (double)l * r;
+                mInPk[0] = std::max(mInPk[0] * (i ? 1.f : pf), fabsf(l)); mInPk[1] = std::max(mInPk[1] * (i ? 1.f : pf), fabsf(r));
+            }
+            mInRms[0] = ar * mInRms[0] + (1 - ar) * (float)sqrt(sLL / HOP);
+            mInRms[1] = ar * mInRms[1] + (1 - ar) * (float)sqrt(sRR / HOP);
+            mLL = ar * mLL + (1 - ar) * sLL; mRR = ar * mRR + (1 - ar) * sRR; mLR = ar * mLR + (1 - ar) * sLR;
+            for (int c = 0; c < NCH; c++) {
+                mOutRms[c] = ar * mOutRms[c] + (1 - ar) * (float)sqrt(e[c] / HOP);
+                mOutPk[c] = std::max(mOutPk[c] * pf, pk[c]);
+                if (c != 3) eTot += e[c];
+            }
+            if (eTot > 1e-9 * HOP) {
+                double rear = e[4] + e[5] + (nOut == 8 ? e[6] + e[7] : 0);
+                mCentre = ar * mCentre + (1 - ar) * (float)(e[2] / eTot);
+                mRear = ar * mRear + (1 - ar) * (float)(rear / eTot);
+            }
+            float dNow = dDen > 1e-12 ? (float)(dNum / dDen) : 0.f;
+            mDlg = 0.9f * mDlg + 0.1f * dNow;
+            for (float* v : { &mInRms[0], &mInRms[1], &mInPk[0], &mInPk[1], &mCentre, &mRear, &mDlg }) if (!std::isfinite(*v)) *v = 0;
+            for (int c = 0; c < NCH; c++) { if (!std::isfinite(mOutRms[c])) mOutRms[c] = 0; if (!std::isfinite(mOutPk[c])) mOutPk[c] = 0; }
+            if (!std::isfinite(mLL) || !std::isfinite(mRR) || !std::isfinite(mLR)) mLL = mRR = mLR = 0;
+        }
         memcpy(prevHop, pending, sizeof prevHop);
         if (bad) {   // should never happen; never let garbage reach the speakers
             resetState();
@@ -420,7 +456,17 @@ struct Roomfill {
             for (int p = 0; p < P_COUNT; p++) h->params[p] = params[p];
             h->hopsUpmixed = hopsUpmixed; h->channels = nOut;
             for (int j = 0; j < 3; j++) h->sceneApplied[j] = sceneD[j];
-            h->pluginBeatMs = GetTickCount64();
+            h->sampleRate = (uint32_t)fs;
+            RfMeters* m = (RfMeters*)(shm + RF_OFF_METERS);
+            for (int c = 0; c < 2; c++) { m->inRms[c] = mInRms[c]; m->inPeak[c] = mInPk[c]; }
+            for (int c = 0; c < NCH; c++) { m->outRms[c] = mOutRms[c]; m->outPeak[c] = mOutPk[c]; }
+            double den = sqrt(mLL * mRR);
+            m->corr = den > 1e-12 ? (float)(mLR / den) : 0.f;
+            m->centreShare = mCentre; m->rearShare = mRear; m->dialogue = mDlg;
+            m->inChannels = (uint32_t)nch; m->mixW = mixW;
+            uint64_t now = GetTickCount64();
+            m->beatMs = now;
+            h->pluginBeatMs = now;
         }
         frame++;
     }

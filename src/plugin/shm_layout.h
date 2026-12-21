@@ -9,9 +9,9 @@
 #include <cstdint>
 #include <cstddef>
 
-#define RF_SHM_NAME L"Global\\RoomfillUpmix-v2"
+#define RF_SHM_NAME L"Global\\RoomfillUpmix-v3"
 #define RF_MAGIC   0x31464D52u   /* "RMF1" */
-#define RF_VERSION 2u
+#define RF_VERSION 3u
 #define RF_HOP     480
 #define RF_FFT     960
 #define RF_BINS    481
@@ -72,12 +72,30 @@ struct RfHeader {
 //   240 char[16] yield reason (ASCII, NUL-padded)
 #define RF_OFF_TELEMETRY 196
 
-#define RF_OFF_INIDX    256
+// Bytes 256..511: live meters from the plugin (owner instance, every hop, any mode), for the dashboard.
+// Levels are linear amplitudes; RMS smoothed ~300 ms, peaks fall ~9 dB/s.
+struct RfMeters {
+    float inRms[2];        // 256  L R as the mixer delivers them
+    float inPeak[2];       // 264
+    float outRms[8];       // 272  FL FR C LFE BL BR SL SR (5.1: SL SR are slots 4,5)
+    float outPeak[8];      // 304
+    float corr;            // 336  L/R correlation of the input (1 mono .. 0 unrelated .. -1 anti-phase)
+    float centreShare;     // 340  share of output energy in C
+    float rearShare;       // 344  share of output energy in the surrounds
+    float dialogue;        // 348  energy-weighted AI dialogue probability, 150 Hz..4 kHz
+    uint32_t inChannels;   // 352  channels of the mix the plugin is handed
+    float mixW;            // 356  0 dry .. 1 upmixed (50 ms crossfade)
+    uint64_t beatMs;       // 360
+};
+#define RF_OFF_METERS 256
+
+#define RF_OFF_INIDX    512
 #define RF_OFF_MASKIDX  (RF_OFF_INIDX + 8 * RF_RING)                  
 #define RF_OFF_INDATA   (RF_OFF_MASKIDX + 8 * RF_RING)                
 #define RF_OFF_MASKDATA (RF_OFF_INDATA + 4 * RF_RING * 2 * RF_HOP)    
 #define RF_SHM_SIZE     (RF_OFF_MASKDATA + 4 * RF_RING * RF_BINS)     
 
-static_assert(sizeof(RfHeader) <= RF_OFF_INIDX, "header too big");
+static_assert(sizeof(RfHeader) <= RF_OFF_TELEMETRY, "header too big");
+static_assert(RF_OFF_METERS + sizeof(RfMeters) <= RF_OFF_INIDX, "meters too big");
 static_assert(offsetof(RfHeader, params) == 104, "params offset");
 static_assert(offsetof(RfHeader, sceneDelta) == 152 && offsetof(RfHeader, sceneApplied) == 184, "scene offsets");

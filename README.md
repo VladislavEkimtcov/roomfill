@@ -32,37 +32,66 @@ It picks your HDMI/S-PDIF output by itself; with several connected, pass `-Devic
 | `-Mode ai\|dsp\|off` | start in this mode (default `ai` if the AI installed, else `dsp`) |
 | `-NoDesktop` | no desktop shortcuts |
 
-Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, no admin needed (an example frame, refreshed every second):
+Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, `RoomfillDash.exe`. No admin is needed. It redraws 4 times a second and costs about 3% of one CPU core. This frame was captured on the developer's PC with a test signal:
 
 ```
-  ROOMFILL 0.2.0   08:28:51
-  ────────────────────────────────────────────────────────────────────────
-  MODE      ● Surround upmix (AI)        ○ Original stereo
-            real 5.1/7.1 always passes through untouched; layout: auto
+╭ ROOMFILL 0.3.0 ─────────────────────────────────────────────────────────────────────── ● LIVE  09:46:50 ╮
+│  MODE  ▶ SURROUND UPMIX  + AI     ○ original stereo                         layout auto -> 5.1 (0x60F) │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ APPS ──────────▶ WINDOWS MIX ───▶ EQUALIZER APO ─▶ ROOMFILL ──────▶ AI ASSIST ─────▶ TV / BAR
+ ● silent         ● 5.1 48 kHz     ● hooked         ● UPMIX          ● ACTIVE         ● on
+ UPMIXING  stereo -> 6 ch, AI steering dialogue to the centre.
 
-  OUTPUT    5.1 (0x60F) 48000 Hz; sink accepts: 5.1, Dolby/DTS bitstream
-            keeper Running
-  UPMIXER   UPMIXING stereo -> 6 ch   limiter -0.4 dB   upmixed 0m 20s
-            centre ████░░ 0.89   rears ████░░ 0.81   dialogue lock ████░░ 0.90
-            audio engine (audiodg) CPU 0.4%
+── LEVELS ──────────────── dBFS, from the plugin    ── UPMIX ───────────────────────────── limiter -0.4 dB
+  in  L   ██████████░░░░┃░░░░░░░░░░░  -36.9           width       ██░░░░░░░░ corr  0.78 ▆▆▆▆▆▆▇▇▇▇█████
+      R   ██████████░░░░┃░░░░░░░░░░░  -37.7           to centre   ████░░░░░░        37% ▅▅▅▅▄▄▄▄▄▄▄▄▄▃▃
+  out FL  ███████░░░░┃░░░░░░░░░░░░░░  -44.5           to rears    ██░░░░░░░░        15% ▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂
+      FR  ███████░░░░┃░░░░░░░░░░░░░░  -44.5           dials       centre 0.89  rears 0.81  lock 0.90
+      C   █████████░░░░░┃░░░░░░░░░░░  -38.5           by scene           -0.01        +0.01        0.00
+      LFE ░░░░░░░░░░░░░░░░░░░░░░░░░░   -inf           upmixed     0m 33s so far, 100% wet
+      SL  █████░░░░┃░░░░░░░░░░░░░░░░  -49.0
+      SR  █████░░░░┃░░░░░░░░░░░░░░░░  -49.6         ── AI ──────────────────────── DeepFilterNet3 + YAMNet
+                                                      state       ● ACTIVE  on GPU (DirectML)
+── SOURCES ──────────────────────────────────────     dialogue    █░░░░░░░░░        10% ▃▃▃▂▂▂▂▂▂▁▁▁▁▁▁
+  no app has audio open                               inference    13.8 ms w 0.95 age  0 ▃▃▄▃▄▄▃▃▃▃▄▃▄▄▃
+                                                      scene       speech ░░░░░░ 0.03 music  ░░░░░░ 0.01
+                                                                  crowd  ░░░░░░ 0.00 nature ░░░░░░ 0.07
 
-  AI        ACTIVE   dialogue model on GPU (DirectML), 13.7 ms, weight 0.95
-  SCENE     speech  ███████████░░░░░ 0.71  <- C +0.07 R -0.18 D +0.07
-            music   ██░░░░░░░░░░░░░░ 0.12
-            crowd   ░░░░░░░░░░░░░░░░ 0.00
-            nature  █░░░░░░░░░░░░░░░ 0.05
+── RESOURCES ──────────────────────────────────────────────────────────────────────────────────────────────
+  AI process  CPU  8.6%   RAM   95 MB   GPU time 37.3%      audio engine CPU asleep
+  this PC     CPU   22% ▂▃▃▃▃▂▂▂▂▂▂▂▂▂▂▂   GPU  28% ▃▃▃▃▃▄▄▄▄▃▃▃▃▃▃▃   VRAM 1.1/2.0 GB   39 C
+  yield guard armed: backs off above 85% CPU / 75% GPU, or for games, unless VLC plays
 
-  RESOURCES sidecar CPU 7.6%  RAM 310 MB  GPU duty 35.6%
-            PC: other CPU 28%   GPU 29%   VRAM 1,116/2,048 MB   36 C
-  ────────────────────────────────────────────────────────────────────────
-  [1] surround upmix  [2] original stereo  [Space] switch   [A] AI on/off
-  [L] layout -> stereo    [E] tuning  [G] logs  [R] repair  [Q] quit
+── EVENTS ─────────────────────────────────────────────────────────────────────────────────────────────────
+  09:46:23  TV format -> 5.1 (0x60F) 48000 Hz
+───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ MODES  [1] surround upmix   [2] original stereo   [Space] switch   [A] AI on/off
+ TOOLS  [L] output stereo   [O] send Windows to TV   [E] tuning   [G] logs   [R] repair   [Q] quit
+
+
+
+
+
+
 ```
 
-`1` / `2` / `Space` switch between the two modes: **surround upmix** (stereo spread over 5.1/7.1, with the AI if installed) and **original stereo** (front left/right only). `A` keeps the upmix but turns the AI off or on; `L` flips the output layout to stereo (e.g. headphones gaming) and back. Same things as commands:
+- **Signal path:** apps → Windows mix → Equalizer APO → Roomfill → AI → TV, with each stage's state. The line under it explains what is happening, or why something is **halted** or **stopped**:
+  - Windows is playing to Bluetooth headphones instead of the TV (`O` sends it back);
+  - the TV is off;
+  - the output is stereo, by your layout or because eARC is renegotiating;
+  - an app holds the device exclusively (bitstream);
+  - the AI is paused because a game is running.
+- **Levels:** input L/R and every output channel in dBFS, with peak ticks. They come from the plugin; Windows' own peak meters are used when the plugin isn't running.
+- **Sources:** which apps are playing, and on which output.
+- **Upmix:** stereo width (L/R correlation), how much goes to the centre and to the rears, the dials after the scene shifts, and the limiter.
+- **AI:** state, GPU or CPU, inference time, how much dialogue it hears, and the scene scores.
+- **Resources:** the AI process's CPU, RAM and GPU time; the PC's CPU, GPU, VRAM and temperature; and the yield guard.
+- **Events:** the last few changes, such as mode switches, the AI yielding, scene changes, apps starting, or the output changing.
+
+`1` / `2` / `Space` switch between the two modes. **Surround upmix** spreads stereo over 5.1/7.1, with the AI if it's installed; **original stereo** plays on front left/right only. `A` keeps the upmix and turns the AI on or off. `L` flips the output to stereo (for example, headphones gaming) and back. `O` makes the TV the Windows output. `E` opens the tuning, `G` the logs, `R` runs a repair. The same things work as commands:
 
 ```powershell
-Roomfill.ps1 dashboard -Once # one frame, for logs or ssh
+Roomfill.ps1 dashboard -Once # one frame as plain text, for logs or ssh
 Roomfill.ps1 status          # plain text: what is running, what the sink accepts, current scene
 Roomfill.ps1 ai | dsp | off  # AI upmix / plain upmix / no upmix (real surround always passes)
 Roomfill.ps1 toggle          # off <-> ai   (desktop: "Roomfill toggle")
@@ -94,6 +123,7 @@ app audio ─► Windows mixer (6 or 8 ch) ─► Equalizer APO ─► Roomfill.
 |---|---|---|
 | [Equalizer APO](https://sourceforge.net/projects/equalizerapo/) 1.4.2 | `C:\Program Files\EqualizerAPO` | The audio-engine host (GPL-2.0, downloaded from SourceForge, pinned). Existing Equalizer APO configs are kept: Roomfill adds one marked block to `config.txt`, scoped to your output. |
 | `Roomfill.dll` | `EqualizerAPO\VSTPlugins\Roomfill` | VST2, 8 in / 8 out. STFT upmix (960-point vorbis window, 480 hop), 20 ms fixed latency. All state is initialised, non-finite audio is guarded, output limited to −0.3 dBFS. |
+| `RoomfillDash.exe` | `C:\Program Files\Roomfill` | The dashboard, compiled on your machine from `src/dash/Dash.cs` like the keeper. It reads the shared memory, Core Audio and the keeper's status. The only thing it changes itself is the Windows default output (`O`); mode and layout changes go through `Roomfill.ps1`. |
 | `RoomfillKeeper.exe` | `C:\Program Files\Roomfill` | Compiled on your machine from `src/keeper/Keeper.cs` with the .NET Framework compiler Windows ships. Runs as SYSTEM. Hooks Equalizer APO into every endpoint with your output's name (TVs move between HDMI pins) exactly as DeviceSelector would, so either can undo the other. Sets the layout on device events and every 30 s. |
 | AI sidecar | `C:\ProgramData\Roomfill` | Python 3.12 via [uv](https://github.com/astral-sh/uv), pinned packages, [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) ONNX (pinned commit) and YAMNet ONNX (release asset, converted from Google's MediaPipe float32 TFLite). Runs at sign-in in your session. |
 
@@ -141,6 +171,7 @@ Measured on an i5-2400 with a GT 1030:
 src/plugin/      roomfill.cpp (+ minimal VST2 ABI, shared-memory layout), test_host.cpp, build.cmd (VS 2022 Build Tools)
 src/sidecar/     roomfill_ai.py   (--offline, --scene, --bench, --selftest)
 src/keeper/      Keeper.cs        (--status, --once, --unhook)
+src/dash/        Dash.cs          the dashboard (--once, --selftest: diagnosis checks for mocked situations)
 src/Roomfill.template.ps1         installer/toggle; tools/bundle.py splices the sources in -> Roomfill.ps1
 tests/           test material and checks (speech mix with ground truth, masks, provider parity, yield, scenes)
 ```

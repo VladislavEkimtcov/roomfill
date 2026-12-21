@@ -11,7 +11,7 @@ Roomfill: one script that gives a Windows PC proper surround on an HDMI soundbar
 
 Run it again at any time: it repairs whatever is missing. Every download is pinned by SHA-256.
 
-  .\Roomfill.ps1                      dashboard once installed (live status + mode keys); otherwise install
+  .\Roomfill.ps1                      live dashboard once installed (signal path, meters, AI, mode keys); otherwise install
   .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos      install or repair (asks for admin)
   .\Roomfill.ps1 dashboard [-Once] | status | ai | dsp | off | toggle | surround | stereo
   .\Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
@@ -31,6 +31,7 @@ param(
     [switch]$NoDesktop,
     [switch]$RemoveEqualizerAPO,
     [switch]$Once,                # dashboard: print one frame and exit
+    [switch]$Quiet,               # mode/layout commands: print only the result line (used by the dashboard)
     [string]$Source = ""          # local folder with release assets (offline install / testing)
 )
 
@@ -39,11 +40,11 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ------------------------------------------------------------------------------------------ pins
-$Version = "0.2.0"
+$Version = "0.3.0"
 $Rel = "https://github.com/VladislavEkimtcov/roomfill/releases/download/v$Version"
 $Pins = @{
     EqualizerAPO = @{ Url = "https://sourceforge.net/projects/equalizerapo/files/1.4.2/EqualizerAPO-x64-1.4.2.exe/download"; Sha = "7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA501F0AE055AFA"; File = "EqualizerAPO-x64-1.4.2.exe" }
-    Plugin       = @{ Url = "$Rel/Roomfill.dll"; Sha = "1D0FD0A23F057D5192FA871D25E3313A88E8DF338FDE0E766BE6280D68815A9F"; File = "Roomfill.dll" }
+    Plugin       = @{ Url = "$Rel/Roomfill.dll"; Sha = "EC0E0AB3A11CD065F93F37CD5958581B83B686A89BEA667C11E926BE6879CDEE"; File = "Roomfill.dll" }
     Uv           = @{ Url = "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip"; Sha = "4599E5FCAB7F4EB1C1524C2EAD0A95F825971B5D32015CDC22477193B4B7E27F"; File = "uv-0.14.0.zip" }
     Dfn3         = @{ Url = "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/84d57ec2c08fe08e68a13fb32a58cd7092060a0f/models/DeepFilterNet3_onnx.tar.gz"; Sha = "C94D91F70911001C946E0FABB4AA9ADC37045F45A03B56008CB0C8244CB63616"; File = "DeepFilterNet3_onnx.tar.gz" }
     Yamnet       = @{ Url = "$Rel/yamnet.onnx"; Sha = "854ACC1A4975BAC83443DE60F6CF0716532E57AED1044C10D732DC89639DBF96"; File = "yamnet.onnx" }
@@ -145,10 +146,10 @@ SCENE_DIR = os.path.join(ROOT, "models", "yamnet")
 LOG_PATH = os.path.join(ROOT, "logs", "roomfill-ai.log")
 
 # ---- shared memory layout (mirror of plugin/shm_layout.h) -------------------
-SHM_NAME = "Global\\RoomfillUpmix-v2"
-MAGIC, VERSION = 0x31464D52, 2
+SHM_NAME = "Global\\RoomfillUpmix-v3"
+MAGIC, VERSION = 0x31464D52, 3
 HOP, FFT, BINS, RING = 480, 960, 481, 64
-OFF_INIDX = 256
+OFF_INIDX = 512
 OFF_MASKIDX = OFF_INIDX + 8 * RING
 OFF_INDATA = OFF_MASKIDX + 8 * RING
 OFF_MASKDATA = OFF_INDATA + 4 * RING * 2 * HOP
@@ -469,7 +470,7 @@ class LoadMonitor(threading.Thread):
         self.vlc_active = False
         self.infer_duty = 0.0          # fraction of wall time we spend in inference (set by main loop)
         self.tele = dict(cpu=0.0, gpu=-1.0, own_cpu=0.0, own_mb=0.0, flags=0, vram=-1.0, vram_tot=-1.0, temp=-1.0)
-        self.gpu_flags = 0             # 8 dialogue model on GPU, 16 scene model on GPU (set by serve)
+        self.gpu_flags = 0             # 8 dialogue model on GPU, 16 scene model on GPU, 32 scene model loaded (set by serve)
         self.hist = collections.deque(maxlen=4)
         self.calm_since = time.monotonic()
 
@@ -579,7 +580,7 @@ def serve(args):
         except Exception as e:  # noqa: BLE001
             log.warning("scene classifier unavailable (%s): fixed tuning only", e)
     mon = LoadMonitor()
-    mon.gpu_flags = (8 if "Dml" in model.provider else 0) | (16 if scene and "Dml" in scene.sess.get_providers()[0] else 0)
+    mon.gpu_flags = (8 if "Dml" in model.provider else 0) | (16 if scene and "Dml" in scene.sess.get_providers()[0] else 0) | (32 if scene else 0)
     mon.start()
     next_tele = 0.0
     shm = None
@@ -1455,7 +1456,7 @@ function Show-Status {
         Say ("{0,-14}: {1}" -f $t.Replace("Roomfill ", "task "), $(if ($task) { $task.State } else { "not installed" }))
     }
     try {
-        $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v2", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+        $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v3", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
         $v = $mmf.CreateViewAccessor(0, 256, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
         $now = [Rf.K32]::GetTickCount64()
         $modes = @{ 0 = "disabled"; 1 = "UPMIXING stereo"; 2 = "passing real surround through"; 3 = "silent"; 4 = "not enough channels" }
@@ -1499,244 +1500,1066 @@ function Set-Layout([string]$l) {
     "layout -> $l (the keeper applies it within a few seconds)"
 }
 
-# ------------------------------------------------------------------------------------------ dashboard
-function Read-Shm {
-    try {
-        $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v2", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
-    } catch { return $null }
-    try {
-        $v = $mmf.CreateViewAccessor(0, 256, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
-        $now = [Rf.K32]::GetTickCount64()
-        $o = [ordered]@{
-            Now = $now
-            PluginFresh = ($now - $v.ReadUInt64(40)) -lt 2000
-            SideFresh = ($now - $v.ReadUInt64(56)) -lt 3000
-            TeleFresh = ($now - $v.ReadUInt64(232)) -lt 3000
-            Mode = [int]$v.ReadUInt32(28); Channels = [int]$v.ReadUInt32(96)
-            NnWeight = $v.ReadSingle(68); InferMs = $v.ReadSingle(72); LimiterDb = $v.ReadSingle(76)
-            SidePid = [int]$v.ReadUInt32(80); MaskAge = $v.ReadSingle(84); Hops = $v.ReadUInt64(88)
-            SideState = [int]$v.ReadUInt32(64); SceneId = [int]$v.ReadUInt32(164)
-            Params = @(0..11 | ForEach-Object { $v.ReadSingle(104 + 4 * $_) })
-            Score = @(0..3 | ForEach-Object { $v.ReadSingle(168 + 4 * $_) })
-            Applied = @(0..2 | ForEach-Object { $v.ReadSingle(184 + 4 * $_) })
-            CpuOther = $v.ReadSingle(196); Gpu = $v.ReadSingle(200); OwnCpu = $v.ReadSingle(204); OwnMb = $v.ReadSingle(208)
-            Flags = [int]$v.ReadUInt32(212); Vram = $v.ReadSingle(216); VramTot = $v.ReadSingle(220); Temp = $v.ReadSingle(224); Duty = $v.ReadSingle(228)
-            Reason = ""
-        }
-        $b = New-Object byte[] 16; [void]$v.ReadArray(240, $b, 0, 16)
-        $o.Reason = [Text.Encoding]::ASCII.GetString($b).TrimEnd([char]0)
-        $v.Dispose()
-        [pscustomobject]$o
-    } finally { $mmf.Dispose() }
-}
+# ------------------------------------------------------------------------------------------ dashboard (RoomfillDash.exe, built at install)
+$DashCs = @'
+// RoomfillDash: the live dashboard of Roomfill. Built at install by Roomfill.ps1 with the stock .NET Framework
+// compiler (C# 5), next to RoomfillKeeper.exe. Reads the plugin/sidecar shared memory, Core Audio (default output,
+// apps playing, endpoint peaks) and the keeper's status; mode and layout changes go through Roomfill.ps1.
+//
+//   RoomfillDash.exe [--version x] [--script Roomfill.ps1]   live, 4 frames a second
+//   RoomfillDash.exe --once                                  one frame, plain text
+//   RoomfillDash.exe --selftest                              diagnosis checks for mocked situations
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.MemoryMappedFiles;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using Microsoft.Win32;
 
-$script:Frame = New-Object Collections.Generic.List[object]
-$script:Line = New-Object Collections.Generic.List[object]
-function W([string]$t, [string]$c = "Gray") { $script:Line.Add(@($t, $c)) }
-function NL { $script:Frame.Add($script:Line); $script:Line = New-Object Collections.Generic.List[object] }
-function Row([string]$label, [string]$t = "", [string]$c = "Gray") { W ("  {0,-10}" -f $label) DarkGray; if ($t) { W $t $c } }
-function Bar([double]$v, [int]$w = 12) {
-    $n = [int][Math]::Round([Math]::Max(0, [Math]::Min(1, $v)) * $w)
-    ([string][char]0x2588 * $n) + ([string][char]0x2591 * ($w - $n))
-}
-function Pct([double]$v) { if ($v -lt 0) { "-" } else { "{0:N0}%" -f $v } }
-function Dur([double]$s) { $t = [TimeSpan]::FromSeconds($s); if ($t.TotalHours -ge 1) { "{0}h {1:D2}m" -f [int][Math]::Floor($t.TotalHours), $t.Minutes } else { "{0}m {1:D2}s" -f $t.Minutes, $t.Seconds } }
-
-function Get-Slow {
-    # things that cost tens of milliseconds: refreshed every few seconds
-    $r = [ordered]@{ Output = "keeper not installed"; OutputOk = $false; Hooked = $false; Keeper = "not installed"; Ai = "not installed"; Installed = "" }
-    $keeper = Join-Path $Root "RoomfillKeeper.exe"
-    if (Test-Path $keeper) {
-        $lines = @(& $keeper --status 2>$null)
-        $act = $lines | Where-Object { $_ -match '^\[(\w+)\].* active \| ' } | Select-Object -First 1
-        if ($act) { $r.Output = ($act -split ' \| ', 2)[1]; $r.OutputOk = $true; $r.Hooked = $act -match '^\[hooked\]' }
-        else { $r.Output = "the TV / soundbar is off or unplugged: the keeper waits for it" }
+namespace RoomfillDash
+{
+    public class Endpoint { public string Id, Name, Desc; public int FormFactor; public bool Active; }
+    public class Session { public string Process; public int Pid; public bool Active; public float Peak; public string Device; public bool OnTarget; }
+    public class Snap
+    {
+        public Endpoint Default;
+        public Endpoint Target;              // the active endpoint named like the Roomfill device, else the first one found
+        public int TargetCount;
+        public float[] TargetPeaks = new float[0];
+        public List<Session> Sessions = new List<Session>();
+        public string Error = "";
     }
-    foreach ($t in @(@("Roomfill Keeper", "Keeper"), @("Roomfill AI", "Ai"))) {
-        $task = Get-ScheduledTask -TaskName $t[0] -ErrorAction SilentlyContinue
-        if ($task) { $r[$t[1]] = [string]$task.State }
-    }
-    $vf = Join-Path $Data "version.txt"
-    if (Test-Path $vf) { $r.Installed = (Get-Content $vf -TotalCount 1).Trim() }
-    [pscustomobject]$r
-}
 
-function Get-ProcCpu([string]$name, [hashtable]$prev) {
-    # % of the whole machine since the previous call; "-" if the process is not running or not readable
-    $p = @(Get-Process $name -ErrorAction SilentlyContinue)
-    if (-not $p) { return "not running" }
-    try {
-        $cpu = ($p | ForEach-Object { $_.TotalProcessorTime.TotalSeconds } | Measure-Object -Sum).Sum
-        $t = [Rf.K32]::GetTickCount64() / 1000.0
-        $out = "-"
-        if ($prev.ContainsKey($name)) {
-            $dt = $t - $prev[$name][1]
-            if ($dt -gt 0.2) { $out = "{0:N1}%" -f (100.0 * ($cpu - $prev[$name][0]) / $dt / [Environment]::ProcessorCount) }
-        }
-        $prev[$name] = @($cpu, $t)
-        $out
-    } catch { "running" }
-}
+    public static class Audio
+    {
+        static IMMDeviceEnumerator en;
+        static readonly Dictionary<int, string> names = new Dictionary<int, string>();
+        static Guid IID_Meter = new Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064");
+        static Guid IID_SM2 = new Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F");
 
-function Build-Frame($slow, $shm, [string]$msg, [hashtable]$prev) {
-    $script:Frame.Clear()
-    $mode = Get-RoomfillMode
-    $layout = Get-ConfValue "layout" "auto"
-    $aiInstalled = Test-Path (Join-Path $Data "venv\Scripts\pythonw.exe")
-    $upmix = $mode -ne "off"
-
-    W "  ROOMFILL" Cyan; W " $Version" DarkCyan
-    if ($slow.Installed -and $slow.Installed -ne $Version) { W "   installed $($slow.Installed): press R to update" Yellow }
-    W ("   " + (Get-Date -Format "HH:mm:ss")) DarkGray; NL
-    W ("  " + ([string][char]0x2500 * 72)) DarkGray; NL
-
-    Row "MODE"
-    $sel = [string][char]0x25CF; $uns = [string][char]0x25CB
-    W $(if ($upmix) { "$sel Surround upmix" } else { "$uns Surround upmix" }) $(if ($upmix) { "Green" } else { "DarkGray" })
-    W $(if ($upmix) { $(if ($mode -eq "ai") { " (AI)   " } elseif ($mode -eq "dsp") { " (no AI)" } else { " ($mode)" }) } else { "        " }) DarkGreen
-    W "     "
-    W $(if (-not $upmix) { "$sel Original stereo" } else { "$uns Original stereo" }) $(if (-not $upmix) { "Green" } else { "DarkGray" }); NL
-    Row "" "real 5.1/7.1 always passes through untouched; layout: $layout" DarkGray; NL
-    NL
-
-    Row "OUTPUT"
-    W $slow.Output $(if ($slow.OutputOk) { "White" } else { "Yellow" }); NL
-    Row "" ("keeper " + $slow.Keeper + $(if ($slow.OutputOk -and -not $slow.Hooked) { ", output NOT hooked (press R)" } else { "" })) $(if ($slow.Keeper -eq "Running" -and ($slow.Hooked -or -not $slow.OutputOk)) { "DarkGray" } else { "Yellow" }); NL
-
-    Row "UPMIXER"
-    $modes = @{ 0 = @("disabled (original stereo)", "DarkGray"); 1 = @("UPMIXING stereo", "Green"); 2 = @("passing real surround through", "Cyan"); 3 = @("idle, nothing playing", "DarkGray"); 4 = @("output is stereo: nothing to upmix into", "Yellow") }
-    if ($shm -and $shm.PluginFresh) {
-        $m = $modes[$shm.Mode]; if (-not $m) { $m = @("mode $($shm.Mode)", "Gray") }
-        W $m[0] $m[1]; W (" -> {0} ch" -f $shm.Channels) White
-        W ("   limiter {0:N1} dB" -f $shm.LimiterDb) $(if ($shm.LimiterDb -lt -3) { "Yellow" } else { "DarkGray" })
-        W ("   upmixed {0}" -f (Dur ($shm.Hops / 100.0))) DarkGray; NL
-        if ($shm.Mode -eq 1) {
-            $c = $shm.Params[2] + $shm.Applied[0]; $rr = $shm.Params[3] + $shm.Applied[1]; $d = $shm.Params[4] + $shm.Applied[2]
-            Row "" ("centre {0} {1:N2}   rears {2} {3:N2}   dialogue lock {4} {5:N2}" -f (Bar $c 6), $c, (Bar $rr 6), $rr, (Bar $d 6), $d) Gray; NL
-        }
-    } elseif ($shm) { W "loaded, not processing (nothing has played for a while)" DarkGray; NL }
-    else { W $(if ($upmix) { "not loaded yet: it starts with the next sound" } else { "off" }) DarkGray; NL }
-    Row "" ("audio engine (audiodg) CPU " + (Get-ProcCpu "audiodg" $prev)) DarkGray; NL
-    NL
-
-    Row "AI"
-    if (-not $aiInstalled) { W "not installed (plain upmix; reinstall without -NoAI to add it)" DarkGray; NL }
-    elseif ($mode -ne "ai") { W "off in this mode" DarkGray; W ("   task " + $slow.Ai) DarkGray; NL }
-    elseif (-not $shm) { W ("waiting for sound (task " + $slow.Ai + ")") DarkGray; NL }
-    elseif (-not $shm.SideFresh) { W ("sidecar not attached (task " + $slow.Ai + "): press R if this stays") Yellow; NL }
-    else {
-        $sides = @{ 0 = @("starting", "DarkGray"); 1 = @("ACTIVE", "Green"); 2 = @("YIELDING", "Yellow"); 3 = @("idle", "DarkGray") }
-        $st = $sides[$shm.SideState]; W $st[0] $st[1]
-        if ($shm.SideState -eq 2 -and $shm.Reason) { W " ($($shm.Reason), VLC idle)" Yellow }
-        $dev = if ($shm.Flags -band 8) { "GPU (DirectML)" } else { "CPU" }
-        if ($shm.SideState -eq 1) { W ("   dialogue model on $dev, {0:N1} ms, weight {1:N2}" -f $shm.InferMs, $shm.NnWeight) Gray }
-        else { W "   dialogue model on $dev" DarkGray }
-        NL
-        $names = "speech", "music", "crowd", "nature"
-        for ($i = 0; $i -lt 4; $i++) {
-            $on = ($shm.SceneId -eq $i + 1)
-            Row $(if ($i -eq 0) { "SCENE" } else { "" }) ("{0,-7} {1} {2:N2}" -f $names[$i], (Bar $shm.Score[$i] 16), $shm.Score[$i]) $(if ($on) { "White" } else { "DarkGray" })
-            if ($on) { W ("  <- C {0:+0.00;-0.00} R {1:+0.00;-0.00} D {2:+0.00;-0.00}" -f $shm.Applied[0], $shm.Applied[1], $shm.Applied[2]) Cyan }
-            NL
-        }
-    }
-    NL
-
-    Row "RESOURCES"
-    if ($shm -and $shm.TeleFresh) {
-        W ("sidecar CPU {0:N1}%  RAM {1:N0} MB  GPU duty {2:N1}%" -f $shm.OwnCpu, $shm.OwnMb, $shm.Duty) Gray; NL
-        $g = "PC: other CPU " + (Pct $shm.CpuOther) + "   GPU " + (Pct $shm.Gpu)
-        if ($shm.VramTot -gt 0) { $g += ("   VRAM {0:N0}/{1:N0} MB" -f $shm.Vram, $shm.VramTot) }
-        if ($shm.Temp -gt 0) { $g += ("   {0:N0} C" -f $shm.Temp) }
-        Row "" $g Gray; NL
-        $f = @(); if ($shm.Flags -band 1) { $f += "VLC playing (AI never yields)" }; if ($shm.Flags -band 2) { $f += "Steam game" }; if ($shm.Flags -band 4) { $f += "fullscreen app" }
-        if ($f) { Row "" ($f -join ", ") DarkCyan; NL }
-    } else { W $(if ($mode -eq "ai") { "no telemetry from the sidecar yet" } else { "AI off: nothing running" }) DarkGray; NL }
-    NL
-
-    W ("  " + ([string][char]0x2500 * 72)) DarkGray; NL
-    W "  [1]" Cyan; W " surround upmix  "; W "[2]" Cyan; W " original stereo  "; W "[Space]" Cyan; W " switch   "; W "[A]" Cyan; W " AI on/off"; NL
-    W "  [L]" Cyan; W (" layout " + $(if ($layout -eq "stereo") { "-> surround  " } else { "-> stereo    " })); W "[E]" Cyan; W " tuning  "; W "[G]" Cyan; W " logs  "; W "[R]" Cyan; W " repair  "; W "[Q]" Cyan; W " quit"; NL
-    if ($msg) { W "  $msg" Green; NL }
-}
-
-function Write-Frame([switch]$Plain) {
-    $w = 80
-    try { $w = [Math]::Max(40, [Console]::WindowWidth - 1) } catch { }
-    if (-not $Plain) { [Console]::SetCursorPosition(0, 0) }
-    foreach ($ln in $script:Frame) {
-        $len = 0
-        foreach ($seg in $ln) {
-            $t = $seg[0]; if ($len + $t.Length -gt $w) { $t = $t.Substring(0, [Math]::Max(0, $w - $len)) }
-            if ($t) { Write-Host $t -NoNewline -ForegroundColor $seg[1] }
-            $len += $t.Length
-        }
-        if ($Plain) { Write-Host "" } else { Write-Host (" " * [Math]::Max(0, $w - $len)) }
-    }
-    if (-not $Plain) {
-        # wipe whatever a taller previous frame left below
-        try { $blank = " " * $w; for ($i = $script:Frame.Count; $i -lt [Math]::Min($script:LastRows, [Console]::WindowHeight - 1); $i++) { Write-Host $blank } } catch { }
-        $script:LastRows = $script:Frame.Count
-    }
-}
-
-function Show-Dashboard {
-    $prev = @{}
-    $slow = Get-Slow
-    $interactive = -not $Once
-    if ($interactive) { try { [void][Console]::KeyAvailable; if ([Console]::IsOutputRedirected) { $interactive = $false } } catch { $interactive = $false } }
-    if (-not $interactive) {
-        [void](Get-ProcCpu "audiodg" $prev); Start-Sleep -Milliseconds 700
-        Build-Frame $slow (Read-Shm) "" $prev; Write-Frame -Plain; return
-    }
-    try { $Host.UI.RawUI.WindowTitle = "Roomfill" } catch { }
-    $script:LastRows = 0
-    Clear-Host; [Console]::CursorVisible = $false
-    $msg = ""; $msgUntil = 0; $nextSlow = [DateTime]::Now.AddSeconds(3)
-    try {
-        while ($true) {
-            if ([DateTime]::Now -gt $nextSlow) { $slow = Get-Slow; $nextSlow = [DateTime]::Now.AddSeconds(3) }
-            if ([DateTime]::Now.Ticks -gt $msgUntil) { $msg = "" }
-            Build-Frame $slow (Read-Shm) $msg $prev
-            Write-Frame
-            $deadline = [DateTime]::Now.AddMilliseconds(1000)
-            $key = $null
-            while ([DateTime]::Now -lt $deadline) {
-                if ([Console]::KeyAvailable) { $key = [Console]::ReadKey($true); break }
-                Start-Sleep -Milliseconds 50
-            }
-            if (-not $key) { continue }
-            $k = [string]$key.KeyChar
-            try {
-                $out = switch -regex ($k) {
-                    '^[qQ]$' { return }
-                    '^1$' { if ((Get-RoomfillMode) -eq "off") { Switch-Mode "ai" } else { "already upmixing" } }
-                    '^2$' { Switch-Mode "off" }
-                    '^ $' { Switch-Mode "toggle" }
-                    '^[aA]$' { $cur = Get-RoomfillMode; if ($cur -eq "ai") { Switch-Mode "dsp" } else { Switch-Mode "ai" } }
-                    '^[lL]$' { if ((Get-ConfValue "layout" "auto") -eq "stereo") { Set-Layout "auto" } else { Set-Layout "stereo" } }
-                    '^[eE]$' { Start-Process notepad.exe (Join-Path $Data "tuning.txt"); "tuning.txt opened: changes apply on the next mode switch" }
-                    '^[gG]$' { Start-Process explorer.exe (Join-Path $Data "logs"); "log folder opened" }
-                    '^[rR]$' {
-                        $src = if ($PSCommandPath) { $PSCommandPath } else { Join-Path $Root "Roomfill.ps1" }
-                        Start-Process powershell.exe -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$src`"", "repair")
-                        "repair started in an admin window"
+        public static Snap Take(string target)
+        {
+            var s = new Snap();
+            try
+            {
+                if (en == null) en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                IMMDevice d;
+                string defId = null;
+                if (en.GetDefaultAudioEndpoint(0, 1, out d) == 0 && d != null) { s.Default = Describe(d); defId = s.Default.Id; Release(d); }
+                IMMDeviceCollection col;
+                if (en.EnumAudioEndpoints(0, 0xF, out col) != 0) return s;
+                int n; col.GetCount(out n);
+                for (int i = 0; i < n; i++)
+                {
+                    IMMDevice dev; if (col.Item(i, out dev) != 0) continue;
+                    try
+                    {
+                        Endpoint e = Describe(dev);
+                        bool isTarget = target.Length > 0 && ((e.Desc ?? "").IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0 || (e.Name ?? "").IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0);
+                        if (isTarget)
+                        {
+                            s.TargetCount++;
+                            if (s.Target == null || (e.Active && !s.Target.Active)) s.Target = e;
+                        }
+                        if (!e.Active || !(isTarget || e.Id == defId)) continue;
+                        if (isTarget) s.TargetPeaks = Peaks(dev);
+                        Sessions(dev, e, isTarget, s.Sessions);
                     }
-                    default { "" }
+                    finally { Release(dev); }
                 }
-                if ($key.Key -eq [ConsoleKey]::Escape) { return }
-                if ($out) { $msg = [string]$out; $msgUntil = [DateTime]::Now.AddSeconds(6).Ticks; $nextSlow = [DateTime]::Now.AddSeconds(2) }
-            } catch { $msg = "failed: $_"; $msgUntil = [DateTime]::Now.AddSeconds(8).Ticks }
+                Release(col);
+            }
+            catch (Exception ex) { s.Error = ex.Message; }
+            return s;
         }
-    } finally { [Console]::CursorVisible = $true; Write-Host "" }
+
+        static Endpoint Describe(IMMDevice d)
+        {
+            var e = new Endpoint();
+            string id; d.GetId(out id); e.Id = id;
+            int st; d.GetState(out st); e.Active = st == 1;
+            IPropertyStore ps;
+            if (d.OpenPropertyStore(0, out ps) == 0)
+            {
+                e.Name = Str(ps, "a45c254e-df1c-4efd-8020-67d146a850e0", 14);
+                e.Desc = Str(ps, "a45c254e-df1c-4efd-8020-67d146a850e0", 2);
+                e.FormFactor = Int(ps, "1da5d803-d492-4edd-8c23-e0c0ffee7f0e", 0);
+                Release(ps);
+            }
+            return e;
+        }
+
+        static float[] Peaks(IMMDevice d)
+        {
+            object o;
+            Guid iid = IID_Meter;
+            if (d.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) return new float[0];
+            try
+            {
+                var m = (IAudioMeterInformation)o;
+                int n; m.GetMeteringChannelCount(out n);
+                var v = new float[Math.Max(0, Math.Min(n, 8))];
+                if (v.Length > 0) m.GetChannelsPeakValues(v.Length, v);
+                return v;
+            }
+            finally { Release(o); }
+        }
+
+        static void Sessions(IMMDevice d, Endpoint e, bool onTarget, List<Session> list)
+        {
+            object o;
+            Guid iid = IID_SM2;
+            if (d.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) return;
+            IAudioSessionEnumerator se = null;
+            try
+            {
+                if (((IAudioSessionManager2)o).GetSessionEnumerator(out se) != 0) return;
+                int n; se.GetCount(out n);
+                for (int i = 0; i < n; i++)
+                {
+                    IAudioSessionControl2 c;
+                    if (se.GetSession(i, out c) != 0) continue;
+                    try
+                    {
+                        int state; c.GetState(out state);
+                        if (state == 2) continue;                    // expired
+                        var s = new Session { Device = e.Name, OnTarget = onTarget, Active = state == 1 };
+                        int pid; c.GetProcessId(out pid); s.Pid = pid;
+                        s.Process = c.IsSystemSoundsSession() == 0 ? "system sounds" : Name(pid);
+                        float pk = 0; try { ((IAudioMeterInformation)c).GetPeakValue(out pk); } catch { }
+                        s.Peak = pk;
+                        list.Add(s);
+                    }
+                    finally { Release(c); }
+                }
+            }
+            finally { Release(se); Release(o); }
+        }
+
+        static string Name(int pid)
+        {
+            string n;
+            if (names.TryGetValue(pid, out n)) return n;
+            try { n = Process.GetProcessById(pid).ProcessName; } catch { n = "pid " + pid; }
+            if (names.Count > 256) names.Clear();
+            names[pid] = n;
+            return n;
+        }
+
+        static string Str(IPropertyStore ps, string fmt, int pid)
+        {
+            var k = new PKEY { fmt = new Guid(fmt), pid = pid };
+            PV v;
+            if (ps.GetValue(ref k, out v) != 0) return null;
+            try { return v.vt == 31 ? Marshal.PtrToStringUni(v.p) : null; } finally { PropVariantClear(ref v); }
+        }
+        static int Int(IPropertyStore ps, string fmt, int pid)
+        {
+            var k = new PKEY { fmt = new Guid(fmt), pid = pid };
+            PV v;
+            if (ps.GetValue(ref k, out v) != 0) return -1;
+            try { return (v.vt == 19 || v.vt == 3) ? v.i : -1; } finally { PropVariantClear(ref v); }
+        }
+        static void Release(object o) { try { if (o != null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o); } catch { } }
+
+        /// <summary>Makes the endpoint the default for all three roles (console, multimedia, communications).</summary>
+        public static int SetDefault(string id)
+        {
+            var pc = (IPolicyConfig)new PolicyConfigClient();
+            int hr = 0;
+            for (int role = 0; role < 3; role++) { int r = pc.SetDefaultEndpoint(id, role); if (r != 0) hr = r; }
+            Release(pc);
+            return hr;
+        }
+
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PV v);
+        [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
+        [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out int m);
+        [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, int m);
+        [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
+
+        /// <summary>Turns on VT escape processing for stdout (Windows 10+). False: plain console only.</summary>
+        public static bool EnableVt()
+        {
+            IntPtr h = GetStdHandle(-11);
+            int m;
+            if (!GetConsoleMode(h, out m)) return false;
+            if ((m & 4) != 0) return true;
+            return SetConsoleMode(h, m | 4);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct PKEY { public Guid fmt; public int pid; }
+    [StructLayout(LayoutKind.Explicit, Size = 24)] struct PV { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; [FieldOffset(8)] public int i; }
+
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCo { }
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClient { }
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IMMDeviceCollection col);
+        [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice dev);
+    }
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection { [PreserveSig] int GetCount(out int n); [PreserveSig] int Item(int i, out IMMDevice d); }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore ps);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetState(out int st);
+    }
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out int n);
+        [PreserveSig] int GetAt(int i, out PKEY k);
+        [PreserveSig] int GetValue(ref PKEY k, out PV v);
+    }
+    [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioMeterInformation
+    {
+        [PreserveSig] int GetPeakValue(out float p);
+        [PreserveSig] int GetMeteringChannelCount(out int n);
+        [PreserveSig] int GetChannelsPeakValues(int n, [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] float[] v);
+    }
+    [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionManager2
+    {
+        [PreserveSig] int GetAudioSessionControl(IntPtr guid, int flags, out IntPtr ctl);
+        [PreserveSig] int GetSimpleAudioVolume(IntPtr guid, int flags, out IntPtr vol);
+        [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator e);
+    }
+    [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionEnumerator { [PreserveSig] int GetCount(out int n); [PreserveSig] int GetSession(int i, out IAudioSessionControl2 s); }
+    [ComImport, Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionControl2
+    {
+        [PreserveSig] int GetState(out int s);
+        [PreserveSig] int GetDisplayName(out IntPtr p);
+        [PreserveSig] int SetDisplayName(IntPtr a, IntPtr b);
+        [PreserveSig] int GetIconPath(out IntPtr p);
+        [PreserveSig] int SetIconPath(IntPtr a, IntPtr b);
+        [PreserveSig] int GetGroupingParam(out Guid g);
+        [PreserveSig] int SetGroupingParam(IntPtr a, IntPtr b);
+        [PreserveSig] int RegisterAudioSessionNotification(IntPtr n);
+        [PreserveSig] int UnregisterAudioSessionNotification(IntPtr n);
+        [PreserveSig] int GetSessionIdentifier(out IntPtr p);
+        [PreserveSig] int GetSessionInstanceIdentifier(out IntPtr p);
+        [PreserveSig] int GetProcessId(out int pid);
+        [PreserveSig] int IsSystemSoundsSession();
+    }
+    [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        [PreserveSig] int GetMixFormat([MarshalAs(UnmanagedType.LPWStr)] string id, out IntPtr f);
+        [PreserveSig] int GetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id, int def, out IntPtr f);
+        [PreserveSig] int ResetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id);
+        [PreserveSig] int SetDeviceFormat([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr a, IntPtr b);
+        [PreserveSig] int GetProcessingPeriod([MarshalAs(UnmanagedType.LPWStr)] string id, int def, IntPtr a, IntPtr b);
+        [PreserveSig] int SetProcessingPeriod([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr a);
+        [PreserveSig] int GetShareMode([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr m);
+        [PreserveSig] int SetShareMode([MarshalAs(UnmanagedType.LPWStr)] string id, IntPtr m);
+        [PreserveSig] int GetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string id, int fx, IntPtr key, IntPtr pv);
+        [PreserveSig] int SetPropertyValue([MarshalAs(UnmanagedType.LPWStr)] string id, int fx, IntPtr key, IntPtr pv);
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+    }
+
+    // ======================================================================== shared memory (Roomfill.dll + sidecar)
+    public class ShmView
+    {
+        public bool PluginFresh, SideFresh, TeleFresh;
+        public int Rate, Mode, Channels, SidePid, SideState, SceneId, Flags;
+        public float NnWeight, InferMs, LimiterDb, MaskAge, CpuOther, Gpu, OwnCpu, OwnMb, Vram, VramTot, Temp, Duty, Corr, CentreShare, RearShare, Dialogue, MixW;
+        public ulong Hops;
+        public float[] Params = new float[12], Score = new float[4], Applied = new float[3], InRms = new float[2], InPeak = new float[2], OutRms = new float[8], OutPeak = new float[8];
+        public string Reason = "";
+
+        public static ShmView Read()
+        {
+            try
+            {
+                using (var mmf = MemoryMappedFile.OpenExisting(@"Global\RoomfillUpmix-v3", MemoryMappedFileRights.Read))
+                using (var v = mmf.CreateViewAccessor(0, 512, MemoryMappedFileAccess.Read))
+                {
+                    if (v.ReadUInt32(0) != 0x31464D52u || v.ReadUInt32(4) != 3) return null;
+                    long now = (long)Audio.GetTickCount64();
+                    var s = new ShmView();
+                    s.PluginFresh = now - (long)v.ReadUInt64(40) < 1500;
+                    s.SideFresh = now - (long)v.ReadUInt64(56) < 3000;
+                    s.TeleFresh = now - (long)v.ReadUInt64(232) < 3000;
+                    s.Rate = (int)v.ReadUInt32(8); s.Mode = (int)v.ReadUInt32(28); s.Channels = (int)v.ReadUInt32(96);
+                    s.NnWeight = v.ReadSingle(68); s.InferMs = v.ReadSingle(72); s.LimiterDb = v.ReadSingle(76);
+                    s.SidePid = (int)v.ReadUInt32(80); s.MaskAge = v.ReadSingle(84); s.Hops = v.ReadUInt64(88);
+                    s.SideState = (int)v.ReadUInt32(64); s.SceneId = (int)v.ReadUInt32(164);
+                    Floats(v, 104, s.Params); Floats(v, 168, s.Score); Floats(v, 184, s.Applied);
+                    s.CpuOther = v.ReadSingle(196); s.Gpu = v.ReadSingle(200); s.OwnCpu = v.ReadSingle(204); s.OwnMb = v.ReadSingle(208);
+                    s.Flags = (int)v.ReadUInt32(212); s.Vram = v.ReadSingle(216); s.VramTot = v.ReadSingle(220); s.Temp = v.ReadSingle(224); s.Duty = v.ReadSingle(228);
+                    var b = new byte[16]; v.ReadArray(240, b, 0, 16); s.Reason = Encoding.ASCII.GetString(b).TrimEnd('\0');
+                    Floats(v, 256, s.InRms); Floats(v, 264, s.InPeak); Floats(v, 272, s.OutRms); Floats(v, 304, s.OutPeak);
+                    s.Corr = v.ReadSingle(336); s.CentreShare = v.ReadSingle(340); s.RearShare = v.ReadSingle(344); s.Dialogue = v.ReadSingle(348); s.MixW = v.ReadSingle(356);
+                    return s;
+                }
+            }
+            catch { return null; }
+        }
+        static void Floats(MemoryMappedViewAccessor v, int off, float[] a) { for (int i = 0; i < a.Length; i++) { float x = v.ReadSingle(off + 4 * i); a[i] = float.IsNaN(x) || float.IsInfinity(x) ? 0f : x; } }
+    }
+
+    // ======================================================================== keeper status (async, every 3 s)
+    public class KeeperInfo
+    {
+        public string Format = "", Accepts = "";
+        public bool Hooked, HookKnown, Present, ApoOk = true;
+        Process proc; DateTime next = DateTime.MinValue;
+        public string Exe;
+
+        public void Poll()
+        {
+            if (Exe == null || !File.Exists(Exe)) return;
+            if (proc != null)
+            {
+                if (!proc.HasExited) return;
+                string[] lines = proc.StandardOutput.ReadToEnd().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+                proc.Dispose(); proc = null;
+                Parse(lines);
+                next = DateTime.Now.AddSeconds(3);
+                return;
+            }
+            if (DateTime.Now < next) return;
+            var psi = new ProcessStartInfo(Exe, "--status") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+            try { proc = Process.Start(psi); } catch { next = DateTime.Now.AddSeconds(10); }
+        }
+        public void Soon() { if (proc == null) next = DateTime.Now.AddSeconds(1.5); }
+
+        public void Parse(string[] lines)
+        {
+            HookKnown = true;
+            ApoOk = !lines.Any(l => l.Contains("Equalizer APO registered: False"));
+            var act = lines.FirstOrDefault(l => Regex.IsMatch(l, @"^\[\w+\].* active \| "));
+            Hooked = act != null ? act.StartsWith("[hooked]") : lines.Any(l => l.StartsWith("[hooked]"));
+            Present = act != null;
+            Format = ""; Accepts = "";
+            if (act != null)
+            {
+                string tail = act.Substring(act.IndexOf(" | ") + 3);
+                Format = tail.Split(';')[0].Trim();
+                var m = Regex.Match(tail, "sink accepts: (.*)$");
+                if (m.Success) Accepts = m.Groups[1].Value;
+            }
+        }
+    }
+
+    // ======================================================================== frame building
+    public enum Col { DarkGray, Gray, White, Red, Green, DarkGreen, Yellow, DarkYellow, Cyan, DarkCyan, Blue, DarkBlue, Magenta, DarkMagenta, UpOn }
+    public struct Seg { public string T; public Col C; public Seg(string t, Col c) { T = t; C = c; } }
+
+    public class Fb
+    {
+        public List<List<Seg>> Lines = new List<List<Seg>>();
+        List<Seg> cur = new List<Seg>();
+        public void W(string t, Col c = Col.Gray) { if (!string.IsNullOrEmpty(t)) cur.Add(new Seg(t, c)); }
+        public void NL() { Lines.Add(cur); cur = new List<Seg>(); }
+        public int CurLen { get { return Len(cur); } }
+        public void Pad(int n) { if (n > 0) W(new string(' ', n)); }
+        public static int Len(List<Seg> l) { int n = 0; foreach (var s in l) n += s.T.Length; return n; }
+        public void Add(Fb other) { if (cur.Count > 0) NL(); Lines.AddRange(other.Lines); }
+    }
+
+    public static class Glyph
+    {
+        public const string Full = "\u2588", Light = "\u2591", H = "\u2500", V = "\u2502", TL = "\u256D", TR = "\u256E", BL = "\u2570", BR = "\u256F",
+            Arrow = "\u25B6", On = "\u25CF", Off = "\u25CB", Warn = "\u25B2", Peak = "\u2503";
+        public static readonly char[] Spark = { '\u2581', '\u2582', '\u2583', '\u2584', '\u2585', '\u2586', '\u2587', '\u2588' };
+        public static string Rep(string s, int n) { if (n <= 0) return ""; var b = new StringBuilder(s.Length * n); for (int i = 0; i < n; i++) b.Append(s); return b.ToString(); }
+    }
+
+    public class Stage { public string Label, Text; public Col C; public Stage(string l, string t, Col c) { Label = l; Text = t; C = c; } }
+    public class Diag { public string Sev = "ok", Head = ""; public List<Seg> Notes = new List<Seg>(); public List<Stage> Stages = new List<Stage>(); }
+
+    /// <summary>Everything one frame needs; filled from the machine (Gather) or by the self-test.</summary>
+    public class Ctx
+    {
+        public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo();
+        public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
+        public bool AiInstalled;
+    }
+
+    public class Dashboard
+    {
+        readonly Dictionary<string, List<float>> hist = new Dictionary<string, List<float>>();
+        readonly Dictionary<string, string> seen = new Dictionary<string, string>();
+        public readonly List<Tuple<string, string, Col>> Events = new List<Tuple<string, string, Col>>();
+
+        float[] Push(string k, float v, int n)
+        {
+            List<float> h;
+            if (!hist.TryGetValue(k, out h)) hist[k] = h = new List<float>();
+            h.Add(v); while (h.Count > n) h.RemoveAt(0);
+            return h.ToArray();
+        }
+        void Note(string key, string value, string text, Col c)
+        {
+            string old;
+            if (!seen.TryGetValue(key, out old)) { seen[key] = value; return; }
+            if (old == value) return;
+            seen[key] = value;
+            if (string.IsNullOrEmpty(text)) return;
+            Events.Insert(0, Tuple.Create(DateTime.Now.ToString("HH:mm:ss"), text, c));
+            while (Events.Count > 5) Events.RemoveAt(5);
+        }
+
+        static string Who(List<Session> s) { return string.Join(", ", s.Take(2).Select(x => x.Process).ToArray()); }
+
+        public static Diag Diagnose(Ctx c)
+        {
+            var d = new Diag();
+            var k = c.K; var shm = c.Shm; var au = c.Au;
+            Endpoint tgt = au != null ? au.Target : null, def = au != null ? au.Default : null;
+            bool tgtOn = (tgt != null && tgt.Active) || k.Present;
+            bool defElsewhere = def != null && tgt != null && def.Id != tgt.Id;
+            var onTgt = au == null ? new List<Session>() : au.Sessions.Where(s => s.OnTarget && s.Active && s.Process != "system sounds").ToList();
+            var elsewhere = au == null ? new List<Session>() : au.Sessions.Where(s => !s.OnTarget && s.Active).ToList();
+            bool live = shm != null && shm.PluginFresh;
+            int pm = live ? shm.Mode : -1;
+            bool aiOn = c.Mode == "ai", sideOk = shm != null && shm.SideFresh;
+            string who = Who(onTgt);
+            string fmt = live && shm.Channels > 0 ? (shm.Channels == 8 ? "7.1 " : "5.1 ") + (shm.Rate / 1000) + " kHz"
+                       : k.Format.Length > 0 ? Regex.Replace(k.Format, @" \(0x[0-9A-Fa-f]+\)", "").Replace(" 48000 Hz", " 48k") : "-";
+            bool stereoOut = (live && pm == 4) || Regex.IsMatch(k.Format, @"^(2ch|stereo)");
+
+            Stage apps = onTgt.Count > 0 ? new Stage("APPS", onTgt.Count + " playing", Col.Green) : elsewhere.Count > 0 ? new Stage("APPS", "elsewhere", Col.Yellow) : new Stage("APPS", "silent", Col.DarkGray);
+            Stage mix = !tgtOn ? new Stage("WINDOWS MIX", "-", Col.DarkGray) : stereoOut ? new Stage("WINDOWS MIX", "stereo", Col.Yellow) : new Stage("WINDOWS MIX", fmt, Col.Green);
+            Stage apo = !k.HookKnown ? new Stage("EQUALIZER APO", "...", Col.DarkGray) : !k.ApoOk ? new Stage("EQUALIZER APO", "missing", Col.Red) : k.Hooked ? new Stage("EQUALIZER APO", "hooked", Col.Green) : new Stage("EQUALIZER APO", "NOT hooked", Col.Red);
+            Stage rf;
+            switch (pm)
+            {
+                case 1: rf = new Stage("ROOMFILL", "UPMIX", Col.Green); break;
+                case 2: rf = new Stage("ROOMFILL", "pass-thru", Col.Cyan); break;
+                case 3: rf = new Stage("ROOMFILL", "idle", Col.DarkGray); break;
+                case 4: rf = new Stage("ROOMFILL", "no room", Col.Yellow); break;
+                case 0: rf = new Stage("ROOMFILL", "bypass", Col.DarkGray); break;
+                default: rf = new Stage("ROOMFILL", c.Mode == "off" ? "bypass" : "asleep", Col.DarkGray); break;
+            }
+            Stage ai;
+            if (c.Mode == "off") ai = new Stage("AI ASSIST", "-", Col.DarkGray);
+            else if (!aiOn) ai = new Stage("AI ASSIST", "off", Col.DarkGray);
+            else if (!sideOk) ai = new Stage("AI ASSIST", "down", live && pm == 1 ? Col.Red : Col.DarkGray);
+            else if (shm.SideState == 1) ai = new Stage("AI ASSIST", "ACTIVE", Col.Green);
+            else if (shm.SideState == 2) ai = new Stage("AI ASSIST", "YIELDING", Col.Yellow);
+            else if (shm.SideState == 3) ai = new Stage("AI ASSIST", "idle", Col.DarkGray);
+            else ai = new Stage("AI ASSIST", "starting", Col.DarkGray);
+            Stage tv = tgtOn ? (defElsewhere ? new Stage("TV / BAR", "not default", Col.Yellow) : new Stage("TV / BAR", "on", Col.Green)) : new Stage("TV / BAR", "off", Col.Red);
+            d.Stages.AddRange(new[] { apps, mix, apo, rf, ai, tv });
+
+            if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. The keeper waits and restores surround when it is back."; }
+            else if (defElsewhere) { d.Sev = "halt"; d.Head = "HALTED   Windows is playing to \"" + def.Name + "\", not the TV. Roomfill only works on the TV.  [O] switch back"; }
+            else if (k.HookKnown && !k.Hooked) { d.Sev = "halt"; d.Head = "HALTED   the TV output is not hooked into the audio engine.  [R] repair"; }
+            else if (stereoOut) { d.Sev = "halt"; d.Head = c.Layout == "stereo" ? "HALTED   layout is set to stereo: nothing to upmix into.  [L] back to surround" : "HALTED   the TV offers stereo only right now (eARC renegotiating?). The keeper switches to surround as soon as it can."; }
+            else if (c.Mode == "off") { d.Sev = "info"; d.Head = "ORIGINAL stereo plays on the front speakers only; real 5.1/7.1 still passes through.  [1] upmix"; }
+            else if (onTgt.Count > 0 && !live) { d.Sev = "warn"; d.Head = "BYPASSED " + who + " plays but the audio engine is not running Roomfill (exclusive mode / bitstream passthrough? The bar decodes it)."; }
+            else if (pm == 2) { d.Head = "REAL SURROUND  " + (who.Length > 0 ? who + " sends " : "") + "real multichannel audio: passed through untouched to " + shm.Channels + " ch."; }
+            else if (pm == 1)
+            {
+                string how = aiOn && sideOk && shm.SideState == 1 ? "AI steering dialogue to the centre"
+                           : aiOn && sideOk && shm.SideState == 2 ? "plain DSP while the AI is paused"
+                           : aiOn ? "plain DSP (AI not running)" : "plain DSP";
+                d.Head = "UPMIXING  stereo" + (who.Length > 0 ? " from " + who : "") + " -> " + shm.Channels + " ch, " + how + ".";
+                if (aiOn && !sideOk) { d.Sev = "warn"; d.Notes.Add(new Seg("the AI sidecar is not running: [R] repair, or [A] to stop asking for it", Col.Yellow)); }
+                if (aiOn && sideOk && shm.SideState == 2) { d.Sev = "warn"; d.Notes.Add(new Seg("AI paused: PC busy (" + shm.Reason + ") and VLC idle. The DSP upmix carries on.", Col.Yellow)); }
+            }
+            else { d.Sev = "idle"; d.Head = "READY    nothing playing. " + (aiOn ? "Roomfill and the AI start" : "Roomfill starts") + " with the next sound."; }
+            if (elsewhere.Count > 0 && !defElsewhere) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
+            if (live && shm.LimiterDb < -3) d.Notes.Add(new Seg(string.Format(CultureInfo.InvariantCulture, "limiter working hard ({0:0.0} dB): turn the source down a little", shm.LimiterDb), Col.Yellow));
+            return d;
+        }
+
+        // ---- primitives
+        static double Db(double a) { return a <= 1e-6 ? -120.0 : 20 * Math.Log10(a); }
+        static string DbText(double a) { double d = Db(a); return d <= -90 ? "  -inf" : string.Format(CultureInfo.InvariantCulture, "{0,6:0.0}", d); }
+        static void Meter(Fb f, double rms, double peak, int w)
+        {
+            int fill = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, (Db(rms) + 60) / 60)) * w);
+            double pdb = Db(peak);
+            int pk = pdb > -60 ? (int)Math.Floor(Math.Max(0.0, Math.Min(0.999, (pdb + 60) / 60)) * w) : -1;
+            int zg = (int)Math.Round(w * 42 / 60.0), zy = (int)Math.Round(w * 54 / 60.0);
+            int g = Math.Min(fill, zg), y = Math.Max(0, Math.Min(fill, zy) - zg), r = Math.Max(0, fill - zy);
+            f.W(Glyph.Rep(Glyph.Full, g), Col.Green); f.W(Glyph.Rep(Glyph.Full, y), Col.Yellow); f.W(Glyph.Rep(Glyph.Full, r), Col.Red);
+            if (pk >= fill) { f.W(Glyph.Rep(Glyph.Light, pk - fill), Col.DarkGray); f.W(Glyph.Peak, pk >= zy ? Col.Red : pk >= zg ? Col.Yellow : Col.Green); f.W(Glyph.Rep(Glyph.Light, w - pk - 1), Col.DarkGray); }
+            else f.W(Glyph.Rep(Glyph.Light, w - fill), Col.DarkGray);
+        }
+        static void Frac(Fb f, double v, int w, Col c)
+        {
+            int n = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, v)) * w);
+            f.W(Glyph.Rep(Glyph.Full, n), c); f.W(Glyph.Rep(Glyph.Light, w - n), Col.DarkGray);
+        }
+        static void Spark(Fb f, float[] h, double lo, double hi, Col c)
+        {
+            var b = new StringBuilder();
+            foreach (float x in h) { int i = (int)Math.Floor((Math.Max(lo, Math.Min(hi, x)) - lo) / (hi - lo + 1e-9) * 7.999); b.Append(Glyph.Spark[Math.Max(0, Math.Min(7, i))]); }
+            f.W(b.ToString(), c);
+        }
+        static void Title(Fb f, string t, int w, string right = "")
+        {
+            f.W(Glyph.Rep(Glyph.H, 2), Col.DarkGray); f.W(" " + t + " ", Col.Cyan);
+            int rest = w - 4 - t.Length - (right.Length > 0 ? right.Length + 2 : 0);
+            f.W(Glyph.Rep(Glyph.H, Math.Max(1, rest)), Col.DarkGray);
+            if (right.Length > 0) f.W(" " + right + " ", Col.DarkGray);
+            f.NL();
+        }
+        static List<string> Wrap(string t, int w, int indent)
+        {
+            var o = new List<string>(); string line = "";
+            foreach (string word in t.Split(' '))
+            {
+                if (line.Length > 0 && line.Length + 1 + word.Length > w) { o.Add(line); line = new string(' ', indent) + word; }
+                else line = line.Length > 0 ? line + " " + word : word;
+            }
+            if (line.Trim().Length > 0) o.Add(line);
+            return o;
+        }
+        static string F(string fmt, params object[] a) { return string.Format(CultureInfo.InvariantCulture, fmt, a); }
+        static string Pct(double v) { return F("{0:0}%", 100 * v); }
+        static string Dur(double s) { var t = TimeSpan.FromSeconds(s); return t.TotalHours >= 1 ? F("{0}h {1:00}m", (int)t.TotalHours, t.Minutes) : F("{0}m {1:00}s", t.Minutes, t.Seconds); }
+        static readonly string[] SceneNames = { "speech", "music", "crowd", "nature" };
+
+        public List<List<Seg>> Build(Ctx c, string msg, int W, int maxEvents)
+        {
+            var d = Diagnose(c);
+            var shm = c.Shm; var au = c.Au; var k = c.K;
+            bool live = shm != null && shm.PluginFresh;
+
+            // events
+            Note("mode", c.Mode, "mode -> " + c.Mode, Col.Cyan);
+            string defName = au != null && au.Default != null ? au.Default.Name : "none";
+            Note("default", defName, au != null && au.Default != null ? "Windows output -> " + defName : "no Windows output", Col.Yellow);
+            Note("format", k.Format, k.Format.Length > 0 ? "TV format -> " + k.Format : "TV gone", Col.Cyan);
+            int pmv = live ? shm.Mode : -1;
+            Note("pm", pmv.ToString(), pmv == 1 ? "upmixing" : pmv == 2 ? "real surround: passing through" : pmv == 3 ? "plugin idle" : pmv == 4 ? "output is stereo" : pmv == 0 ? "plugin disabled" : "plugin asleep", Col.Gray);
+            if (shm != null && shm.SideFresh)
+            {
+                Note("side", shm.SideState.ToString(), shm.SideState == 1 ? "AI active" : shm.SideState == 2 ? "AI yielding: " + shm.Reason : shm.SideState == 3 ? "AI idle" : "", shm.SideState == 2 ? Col.Yellow : Col.Gray);
+                string sc = shm.SceneId >= 1 && shm.SceneId <= 4 ? SceneNames[shm.SceneId - 1] : "none";
+                Note("scene", sc, "scene -> " + sc, Col.Magenta);
+            }
+            if (au != null) foreach (var s in au.Sessions) if (s.Process != "system sounds") Note("sess" + s.Pid, s.Active.ToString(), s.Active ? s.Process + " started playing" : s.Process + " stopped", Col.DarkCyan);
+
+            var f = new Fb();
+            // header
+            var sev = new Dictionary<string, Tuple<string, Col>> {
+                { "ok", Tuple.Create("LIVE", Col.Green) }, { "info", Tuple.Create("LIVE", Col.Cyan) }, { "warn", Tuple.Create("CHECK", Col.Yellow) },
+                { "halt", Tuple.Create("HALTED", Col.Red) }, { "stop", Tuple.Create("STOPPED", Col.Red) }, { "idle", Tuple.Create("READY", Col.DarkGray) } }[d.Sev];
+            string title = " ROOMFILL " + c.Version + " ", now = DateTime.Now.ToString("HH:mm:ss");
+            string upd = c.Installed.Length > 0 && c.Version.Length > 0 && c.Installed != c.Version ? " script " + c.Version + ", installed " + c.Installed + ": [R] updates " : "";
+            int rightLen = 3 + sev.Item1.Length + 2 + now.Length + 1;
+            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan); if (upd.Length > 0) f.W(upd, Col.Yellow);
+            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length - upd.Length - rightLen)), Col.DarkGray);
+            f.W(" " + Glyph.On + " ", sev.Item2); f.W(sev.Item1 + "  " + now + " ", Col.White); f.W(Glyph.TR, Col.DarkGray); f.NL();
+            bool up = c.Mode != "off";
+            f.W(Glyph.V + " ", Col.DarkGray); f.W(" MODE ", Col.DarkGray);
+            if (up) f.W(" " + Glyph.Arrow + " SURROUND UPMIX ", Col.UpOn); else f.W(" " + Glyph.Off + " surround upmix ", Col.DarkGray);
+            f.W(up ? (c.Mode == "ai" ? " + AI " : c.Mode == "dsp" ? " no AI " : " " + c.Mode + " ") : "", Col.DarkGreen);
+            f.W("   ");
+            if (!up) f.W(" " + Glyph.Arrow + " ORIGINAL STEREO ", Col.UpOn); else f.W(" " + Glyph.Off + " original stereo ", Col.DarkGray);
+            string lay = "layout " + c.Layout + (k.Format.Length > 0 ? " -> " + k.Format.Replace(" 48000 Hz", "") : "");
+            f.Pad(W - 1 - f.CurLen - lay.Length - 2); f.W(lay, Col.DarkCyan); f.W(" " + Glyph.V, Col.DarkGray); f.NL();
+            f.W(Glyph.BL + Glyph.Rep(Glyph.H, W - 2) + Glyph.BR, Col.DarkGray); f.NL();
+
+            // signal path + diagnosis
+            int cell = Math.Max(12, (W - 2) / 6);
+            f.W(" ");
+            for (int i = 0; i < d.Stages.Count; i++)
+            {
+                f.W(d.Stages[i].Label, Col.White);
+                if (i < d.Stages.Count - 1) f.W(" " + Glyph.Rep(Glyph.H, Math.Max(1, cell - d.Stages[i].Label.Length - 3)) + Glyph.Arrow + " ", Col.DarkGray);
+            }
+            f.NL(); f.W(" ");
+            foreach (var s in d.Stages) { string t = Glyph.On + " " + s.Text; if (t.Length > cell - 1) t = t.Substring(0, cell - 1); f.W(t, s.C); f.Pad(cell - t.Length); }
+            f.NL();
+            Col hc = d.Sev == "ok" ? Col.Green : d.Sev == "info" ? Col.Cyan : d.Sev == "warn" ? Col.Yellow : d.Sev == "idle" ? Col.DarkGray : Col.Red;
+            foreach (string l in Wrap(d.Head, W - 2, 10)) { f.W(" "); f.W(l, hc); f.NL(); }
+            foreach (var n in d.Notes) { string pre = "   " + Glyph.Warn + " "; foreach (string l in Wrap(n.T, W - 6, 0)) { f.W(pre, n.C); f.W(l, n.C); f.NL(); pre = "     "; } }
+            f.NL();
+
+            // two columns
+            int lw = Math.Min(54, (int)(W * 0.46)), rw = W - lw - 3, mw = Math.Max(10, lw - 23), fw = 10, sn = Math.Max(6, rw - 40);
+            var L = new Fb();
+            Title(L, "LEVELS", lw, live ? "dBFS, from the plugin" : au != null && au.TargetPeaks.Length > 0 ? "peaks, from Windows" : "");
+            if (live)
+            {
+                for (int i = 0; i < 2; i++) { L.W(i == 0 ? "  in  " : "      ", Col.DarkGray); L.W(i == 0 ? "L   " : "R   "); Meter(L, shm.InRms[i], shm.InPeak[i], mw); L.W(" " + DbText(shm.InRms[i])); L.NL(); }
+                string[] names = shm.Channels == 8 ? new[] { "FL", "FR", "C", "LFE", "BL", "BR", "SL", "SR" } : new[] { "FL", "FR", "C", "LFE", "SL", "SR" };
+                for (int i = 0; i < names.Length; i++)
+                {
+                    L.W(i == 0 ? "  out " : "      ", Col.DarkGray); L.W(names[i].PadRight(4), i == 2 ? Col.White : i >= 4 ? Col.Cyan : Col.Gray);
+                    Meter(L, shm.OutRms[i], shm.OutPeak[i], mw); L.W(" " + DbText(shm.OutRms[i])); L.NL();
+                }
+            }
+            else if (au != null && au.TargetPeaks.Length > 0)
+            {
+                string[] names = { "FL", "FR", "C", "LFE", "SL", "SR", "BL", "BR" };
+                for (int i = 0; i < au.TargetPeaks.Length; i++) { L.W(i == 0 ? "  out " : "      ", Col.DarkGray); L.W(names[i].PadRight(4)); Meter(L, au.TargetPeaks[i], au.TargetPeaks[i], mw); L.W(" " + DbText(au.TargetPeaks[i])); L.NL(); }
+            }
+            else { L.W("  no signal: nothing reaches the TV", Col.DarkGray); L.NL(); }
+            L.NL();
+            Title(L, "SOURCES", lw);
+            var srcs = au == null ? new List<Session>() : au.Sessions.Where(s => s.Process != "system sounds" || s.Active).OrderBy(s => s.Active ? 0 : 1).ThenBy(s => -s.Peak).Take(5).ToList();
+            if (srcs.Count == 0) { L.W("  no app has audio open", Col.DarkGray); L.NL(); }
+            foreach (var s in srcs)
+            {
+                string nm = s.Process.Length > 14 ? s.Process.Substring(0, 14) : s.Process;
+                L.W(s.Active ? "  " + Glyph.Arrow + " " : "    ", s.Active ? Col.Green : Col.DarkGray);
+                L.W(nm.PadRight(15), s.Active ? Col.White : Col.DarkGray);
+                int sw = Math.Max(6, lw - 34 - (s.OnTarget ? 0 : 13));
+                if (s.Active) { Meter(L, s.Peak, s.Peak, sw); L.W(" " + DbText(s.Peak)); } else L.W("paused", Col.DarkGray);
+                if (!s.OnTarget) L.W(" other output", Col.Yellow);
+                L.NL();
+            }
+
+            var R = new Fb();
+            Title(R, "UPMIX", rw, live ? F("limiter {0:0.0} dB", shm.LimiterDb) : "");
+            if (live)
+            {
+                var hw = Push("corr", shm.Corr, sn); var hcn = Push("centre", shm.CentreShare, sn); var hr = Push("rear", shm.RearShare, sn);
+                R.W("  width       ", Col.DarkGray); Frac(R, Math.Max(0.0, Math.Min(1.0, 1 - shm.Corr)), fw, Col.Blue); R.W(F(" corr {0,5:0.00} ", shm.Corr)); Spark(R, hw, -1, 1, Col.DarkBlue); R.NL();
+                R.W("  to centre   ", Col.DarkGray); Frac(R, shm.CentreShare, fw, Col.White); R.W(" " + Pct(shm.CentreShare).PadLeft(10) + " "); Spark(R, hcn, 0, 1, Col.Gray); R.NL();
+                R.W("  to rears    ", Col.DarkGray); Frac(R, shm.RearShare, fw, Col.Cyan); R.W(" " + Pct(shm.RearShare).PadLeft(10) + " "); Spark(R, hr, 0, 0.6, Col.DarkCyan); R.NL();
+                float[] p = shm.Params, a = shm.Applied;
+                R.W("  dials       ", Col.DarkGray); R.W(F("centre {0:0.00}  rears {1:0.00}  lock {2:0.00}", p[2] + a[0], p[3] + a[1], p[4] + a[2]), Col.White); R.NL();
+                if (c.Mode == "ai") { R.W("  by scene    ", Col.DarkGray); R.W(F("       {0,5:+0.00;-0.00; 0.00}        {1,5:+0.00;-0.00; 0.00}       {2,5:+0.00;-0.00; 0.00}", a[0], a[1], a[2]), Col.Magenta); R.NL(); }
+                R.W("  upmixed     ", Col.DarkGray); R.W(Dur(shm.Hops / 100.0) + " so far, " + Pct(shm.MixW) + " wet", Col.DarkGray); R.NL();
+            }
+            else { R.W(c.Mode == "off" ? "  off: stereo stays stereo" : "  waiting for sound", Col.DarkGray); R.NL(); }
+            R.NL();
+            Title(R, "AI", rw, "DeepFilterNet3 + YAMNet");
+            if (!c.AiInstalled) { R.W("  not installed (reinstall without -NoAI)", Col.DarkGray); R.NL(); }
+            else if (c.Mode != "ai") { R.W("  off in this mode  [A] turns it on", Col.DarkGray); R.NL(); }
+            else if (shm == null || !shm.SideFresh) { R.W(live ? "  sidecar NOT running" : "  waiting for sound", live ? Col.Red : Col.DarkGray); R.NL(); }
+            else
+            {
+                string[] st = { "starting", "ACTIVE", "YIELDING", "idle" };
+                Col[] sc = { Col.DarkGray, Col.Green, Col.Yellow, Col.DarkGray };
+                int ss = Math.Max(0, Math.Min(3, shm.SideState));
+                R.W("  state       ", Col.DarkGray); R.W(Glyph.On + " " + st[ss], sc[ss]); R.W("  on " + ((shm.Flags & 8) != 0 ? "GPU (DirectML)" : "CPU")); R.NL();
+                if (ss == 2) { R.W("  paused for  ", Col.DarkGray); R.W(shm.Reason, Col.Yellow); R.NL(); }
+                if (ss == 1)
+                {
+                    float dv = live ? shm.Dialogue : 0f;
+                    var hd = Push("dlg", dv, sn); var hi = Push("infer", shm.InferMs, sn);
+                    R.W("  dialogue    ", Col.DarkGray); Frac(R, dv, fw, Col.Green); R.W(" " + Pct(dv).PadLeft(10) + " "); Spark(R, hd, 0, 1, Col.DarkGreen); R.NL();
+                    R.W("  inference   ", Col.DarkGray); R.W(F("{0,5:0.0} ms", shm.InferMs), Col.White); R.W(F(" w {0:0.00} age {1,2:0} ", shm.NnWeight, shm.MaskAge), Col.DarkGray); Spark(R, hi, 0, 40, Col.DarkCyan); R.NL();
+                }
+                if ((shm.Flags & 32) != 0)
+                {
+                    for (int i = 0; i < 4; i += 2)
+                    {
+                        R.W(i == 0 ? "  scene       " : "              ", Col.DarkGray);
+                        for (int j = i; j < i + 2; j++)
+                        {
+                            bool on = shm.SceneId == j + 1;
+                            R.W(SceneNames[j].PadRight(7), on ? Col.Magenta : Col.DarkGray); Frac(R, shm.Score[j], 6, on ? Col.Magenta : Col.DarkMagenta); R.W(F(" {0:0.00} ", shm.Score[j]), on ? Col.White : Col.DarkGray);
+                        }
+                        R.NL();
+                    }
+                }
+                else { R.W("  scene       classifier not loaded", Col.DarkGray); R.NL(); }
+            }
+
+            int rows = Math.Max(L.Lines.Count, R.Lines.Count);
+            for (int i = 0; i < rows; i++)
+            {
+                var ln = new List<Seg>();
+                if (i < L.Lines.Count) ln.AddRange(L.Lines[i]);
+                int pad = lw - Fb.Len(ln); if (pad > 0) ln.Add(new Seg(new string(' ', pad), Col.Gray));
+                ln.Add(new Seg("   ", Col.Gray));
+                if (i < R.Lines.Count) ln.AddRange(R.Lines[i]);
+                f.Lines.Add(ln);
+            }
+            f.NL();
+
+            // resources
+            Title(f, "RESOURCES", W);
+            if (shm != null && shm.TeleFresh)
+            {
+                var hcpu = Push("cpu", shm.CpuOther, 16); var hg = Push("gpu", shm.Gpu, 16);
+                f.W("  AI process  ", Col.DarkGray); f.W(F("CPU {0,4:0.0}%   RAM {1,4:0} MB   GPU time {2,4:0.0}%", shm.OwnCpu, shm.OwnMb, shm.Duty), Col.White);
+                f.W("      audio engine CPU " + c.Audiodg, Col.DarkGray); f.NL();
+                f.W("  this PC     ", Col.DarkGray); f.W(F("CPU {0,4:0}% ", shm.CpuOther)); Spark(f, hcpu, 0, 100, Col.DarkGray);
+                f.W(F("   GPU {0} ", shm.Gpu < 0 ? "  -" : F("{0,3:0}%", shm.Gpu))); Spark(f, hg, 0, 100, Col.DarkGray);
+                if (shm.VramTot > 0) f.W(F("   VRAM {0:0.0}/{1:0.0} GB", shm.Vram / 1024, shm.VramTot / 1024));
+                if (shm.Temp > 0) f.W(F("   {0:0} C", shm.Temp), shm.Temp > 80 ? Col.Yellow : Col.Gray);
+                f.NL();
+                var fl = new List<string>();
+                if ((shm.Flags & 1) != 0) fl.Add("VLC playing: the AI never yields");
+                if ((shm.Flags & 2) != 0) fl.Add("Steam game running");
+                if ((shm.Flags & 4) != 0) fl.Add("fullscreen app");
+                f.W("  yield guard ", Col.DarkGray);
+                if (shm.SideState == 2) f.W("YIELDING to " + shm.Reason, Col.Yellow); else f.W("armed: backs off above 85% CPU / 75% GPU, or for games, unless VLC plays", Col.DarkGray);
+                if (fl.Count > 0) f.W("   " + string.Join(", ", fl.ToArray()), Col.DarkCyan);
+                f.NL();
+            }
+            else
+            {
+                f.W("  AI process  ", Col.DarkGray); f.W(c.Mode == "ai" ? "not reporting (it reports once the plugin has run)" : "not used in this mode", Col.DarkGray);
+                f.W("      audio engine CPU " + c.Audiodg, Col.DarkGray); f.NL();
+            }
+            if (maxEvents > 0)
+            {
+                f.NL();
+                Title(f, "EVENTS", W);
+                if (Events.Count == 0) { f.W("  (changes appear here as they happen)", Col.DarkGray); f.NL(); }
+                for (int i = 0; i < Math.Min(maxEvents, Events.Count); i++) { f.W("  " + Events[i].Item1 + "  ", Col.DarkGray); f.W(Events[i].Item2, Events[i].Item3); f.NL(); }
+            }
+
+            // keys
+            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
+            f.W(" MODES  ", Col.DarkGray);
+            foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "   "); }
+            f.NL();
+            f.W(" TOOLS  ", Col.DarkGray);
+            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "output surround" : "output stereo" }, new[] { "O", "send Windows to TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "   "); }
+            f.NL();
+            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
+            return f.Lines;
+        }
+    }
+
+    // ======================================================================== output
+    public static class Screen
+    {
+        static readonly Dictionary<Col, string> sgr = new Dictionary<Col, string> {
+            { Col.DarkGray, "90" }, { Col.Gray, "37" }, { Col.White, "97" }, { Col.Red, "91" }, { Col.Green, "92" }, { Col.DarkGreen, "32" }, { Col.Yellow, "93" },
+            { Col.DarkYellow, "33" }, { Col.Cyan, "96" }, { Col.DarkCyan, "36" }, { Col.Blue, "94" }, { Col.DarkBlue, "34" }, { Col.Magenta, "95" }, { Col.DarkMagenta, "35" }, { Col.UpOn, "30;102" } };
+
+        public static void Vt(List<List<Seg>> frame, int W)
+        {
+            var b = new StringBuilder(16384);
+            b.Append("\x1b[H");
+            foreach (var ln in frame)
+            {
+                int len = 0; Col last = (Col)(-1);
+                foreach (var s in ln)
+                {
+                    string t = s.T; if (len + t.Length > W) t = t.Substring(0, Math.Max(0, W - len)); if (t.Length == 0) continue;
+                    if (s.C != last) { b.Append("\x1b[0;").Append(sgr[s.C]).Append('m'); last = s.C; }
+                    b.Append(t); len += t.Length;
+                }
+                b.Append("\x1b[0m\x1b[K\n");
+            }
+            b.Append("\x1b[J");
+            Console.Out.Write(b.ToString()); Console.Out.Flush();
+        }
+
+        public static void Plain(List<List<Seg>> frame, int W, bool color, bool home)
+        {
+            if (home) try { Console.SetCursorPosition(0, 0); } catch { }
+            var fg = Console.ForegroundColor; var bg = Console.BackgroundColor;
+            foreach (var ln in frame)
+            {
+                int len = 0;
+                foreach (var s in ln)
+                {
+                    string t = s.T; if (len + t.Length > W) t = t.Substring(0, Math.Max(0, W - len)); if (t.Length == 0) continue;
+                    if (color)
+                    {
+                        if (s.C == Col.UpOn) { Console.ForegroundColor = ConsoleColor.Black; Console.BackgroundColor = ConsoleColor.Green; }
+                        else { Console.ForegroundColor = (ConsoleColor)Enum.Parse(typeof(ConsoleColor), s.C.ToString()); Console.BackgroundColor = bg; }
+                    }
+                    Console.Write(t); len += t.Length;
+                }
+                if (color) { Console.ForegroundColor = fg; Console.BackgroundColor = bg; }
+                Console.WriteLine(home ? new string(' ', Math.Max(0, W - len)) : "");
+            }
+        }
+    }
+
+    // ======================================================================== the program
+    public static class Program
+    {
+        static string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Roomfill");
+        static string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Roomfill");
+        static string Script, Version = "";
+        static bool stats;
+
+        public static int Main(string[] args)
+        {
+            Script = Path.Combine(Root, "Roomfill.ps1");
+            bool once = false, self = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--once") once = true;
+                else if (args[i] == "--selftest") self = true;
+                else if (args[i] == "--stats") stats = true;
+                else if (args[i] == "--script" && i + 1 < args.Length) Script = args[++i];
+                else if (args[i] == "--version" && i + 1 < args.Length) Version = args[++i];
+            }
+            if (self) return SelfTest.Run();
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+            return once || Console.IsOutputRedirected ? Once() : Live();
+        }
+
+        static string EqDir()
+        {
+            try
+            {
+                using (var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(@"SOFTWARE\EqualizerAPO"))
+                {
+                    string p = k == null ? null : k.GetValue("InstallPath") as string;
+                    return p != null && File.Exists(Path.Combine(p, "EqualizerAPO.dll")) ? p : null;
+                }
+            }
+            catch { return null; }
+        }
+        static string ModeNow(string eq)
+        {
+            try
+            {
+                if (eq == null) return "off";
+                string inc = Path.Combine(eq, @"config\roomfill.txt");
+                if (!File.Exists(inc)) return "off";
+                var m = Regex.Match(File.ReadAllText(inc), @"^# mode=(\w+)", RegexOptions.Multiline);
+                return m.Success ? m.Groups[1].Value : "off";
+            }
+            catch { return "off"; }
+        }
+        static string Conf(string key, string def)
+        {
+            try
+            {
+                foreach (string l in File.ReadAllLines(Path.Combine(Data, "keeper.conf")))
+                {
+                    var m = Regex.Match(l, @"^\s*" + key + @"\s*=\s*(.*)$");
+                    if (m.Success) return m.Groups[1].Value.Trim();
+                }
+            }
+            catch { }
+            return def;
+        }
+
+        static double dgCpu = -1, dgAt; static string dgText = "-"; static DateTime dgNext = DateTime.MinValue;
+        static string Audiodg()
+        {
+            if (DateTime.Now < dgNext) return dgText;
+            dgNext = DateTime.Now.AddSeconds(1);
+            var ps = Process.GetProcessesByName("audiodg");
+            if (ps.Length == 0) { dgCpu = -1; return dgText = "asleep"; }
+            try
+            {
+                double cpu = ps.Sum(p => p.TotalProcessorTime.TotalSeconds), t = Audio.GetTickCount64() / 1000.0;
+                dgText = dgCpu >= 0 ? string.Format(CultureInfo.InvariantCulture, "{0:0.0}%", 100.0 * (cpu - dgCpu) / Math.Max(0.2, t - dgAt) / Environment.ProcessorCount) : "...";
+                dgCpu = cpu; dgAt = t;
+            }
+            catch { dgText = "running"; }
+            foreach (var p in ps) p.Dispose();
+            return dgText;
+        }
+
+        static readonly KeeperInfo keeper = new KeeperInfo();
+        static string device, eq;
+        static Ctx Gather()
+        {
+            var c = new Ctx { K = keeper, Version = Version, Audiodg = Audiodg() };
+            keeper.Poll();
+            c.Shm = ShmView.Read();
+            try { c.Au = Audio.Take(device); } catch { c.Au = null; }
+            c.Mode = ModeNow(eq); c.Layout = Conf("layout", "auto");
+            c.AiInstalled = File.Exists(Path.Combine(Data, @"venv\Scripts\pythonw.exe"));
+            try { c.Installed = File.ReadAllText(Path.Combine(Data, "version.txt")).Trim(); } catch { }
+            if (c.Version.Length == 0) c.Version = c.Installed;      // started from the desktop shortcut
+            return c;
+        }
+
+        static int Once()
+        {
+            keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
+            var t0 = DateTime.Now;
+            while ((DateTime.Now - t0).TotalSeconds < 4 && !keeper.HookKnown) { keeper.Poll(); Audiodg(); Thread.Sleep(100); }
+            Thread.Sleep(300);
+            var dash = new Dashboard();
+            Screen.Plain(dash.Build(Gather(), "", 104, 5), 104, !Console.IsOutputRedirected, false);
+            return 0;
+        }
+
+        // ---- actions: mode and layout go through Roomfill.ps1 (one source of truth), the rest is done here
+        static Process job; static string jobWhat;
+        static void RunScript(string cmd, ref string msg)
+        {
+            if (job != null) { msg = "busy: " + jobWhat; return; }
+            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" " + cmd + " -Quiet")
+            { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+            try { job = Process.Start(psi); jobWhat = cmd; msg = "working: " + cmd + " ..."; }
+            catch (Exception e) { msg = "failed: " + e.Message; }
+        }
+        static string JobDone()
+        {
+            if (job == null || !job.HasExited) return null;
+            string o = job.StandardOutput.ReadToEnd(), e = job.StandardError.ReadToEnd();
+            int code = job.ExitCode; job.Dispose(); job = null;
+            string last = (o + "\n" + e).Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).LastOrDefault() ?? "";
+            keeper.Soon();
+            return code == 0 ? (last.Length > 0 ? last : jobWhat + ": done") : "failed: " + last;
+        }
+
+        static int Live()
+        {
+            keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
+            bool vt = Audio.EnableVt();
+            try { Console.Title = "Roomfill"; } catch { }
+            try
+            {
+                int ww = Math.Min(108, Console.LargestWindowWidth), wh = Math.Min(46, Console.LargestWindowHeight);
+                if (Console.WindowWidth < ww || Console.WindowHeight < wh)
+                {
+                    Console.SetBufferSize(Math.Max(Console.BufferWidth, ww), Math.Max(Console.BufferHeight, wh));
+                    Console.SetWindowSize(Math.Max(Console.WindowWidth, ww), Math.Max(Console.WindowHeight, wh));
+                }
+            }
+            catch { }
+            Console.CursorVisible = false; Console.Clear();
+            var dash = new Dashboard();
+            string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
+            var clock = Stopwatch.StartNew(); int frames = 0;
+            try
+            {
+                while (true)
+                {
+                    int W = 100; try { W = Math.Max(80, Math.Min(118, Console.WindowWidth - 1)); } catch { }
+                    if (W != lastW) { Console.Clear(); lastW = W; }
+                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - 42)); } catch { }
+                    string done = JobDone(); if (done != null) { msg = done; msgUntil = DateTime.Now.AddSeconds(6); }
+                    if (job == null && DateTime.Now > msgUntil) msg = "";
+                    var c = Gather();
+                    var frame = dash.Build(c, msg, W, maxEv); frames++;
+                    if (vt) Screen.Vt(frame, W); else Screen.Plain(frame, W, true, true);
+                    var until = DateTime.Now.AddMilliseconds(250);
+                    ConsoleKeyInfo? key = null;
+                    while (DateTime.Now < until) { if (Console.KeyAvailable) { key = Console.ReadKey(true); break; } Thread.Sleep(20); }
+                    if (key == null) continue;
+                    char ch = char.ToLowerInvariant(key.Value.KeyChar);
+                    if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
+                    msgUntil = DateTime.Now.AddSeconds(6);
+                    switch (ch)
+                    {
+                        case '1': if (c.Mode == "off") RunScript(c.AiInstalled ? "ai" : "dsp", ref msg); else msg = "already upmixing"; break;
+                        case '2': if (c.Mode != "off") RunScript("off", ref msg); else msg = "already original stereo"; break;
+                        case ' ': RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
+                        case 'a': if (!c.AiInstalled) msg = "the AI is not installed"; else RunScript(c.Mode == "ai" ? "dsp" : "ai", ref msg); break;
+                        case 'l': RunScript(c.Layout == "stereo" ? "surround" : "stereo", ref msg); break;
+                        case 'o':
+                            if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "the TV is off: nothing to switch to";
+                            else { int hr = Audio.SetDefault(c.Au.Target.Id); msg = hr == 0 ? "Windows output -> " + c.Au.Target.Name : "could not switch (0x" + hr.ToString("X8") + ")"; }
+                            break;
+                        case 'e': try { Process.Start("notepad.exe", "\"" + Path.Combine(Data, "tuning.txt") + "\""); msg = "tuning.txt opened: changes apply on the next mode switch"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
+                        case 'g': try { Process.Start("explorer.exe", "\"" + Path.Combine(Data, "logs") + "\""); msg = "log folder opened"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
+                        case 'r':
+                            try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" repair") { UseShellExecute = true, Verb = "runas" }); msg = "repair started in an admin window"; }
+                            catch (Exception e) { msg = "repair not started: " + e.Message; }
+                            break;
+                    }
+                }
+            }
+            finally
+            {
+                Console.CursorVisible = true;
+                if (vt) Console.Out.Write("\x1b[0m");
+                Console.WriteLine();
+                if (stats) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "dashboard: {0} frames in {1:0.0} s, CPU {2:0.00} s ({3:0.0}% of one core)",
+                    frames, clock.Elapsed.TotalSeconds, Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds, 100 * Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds / clock.Elapsed.TotalSeconds));
+            }
+        }
+    }
+
+    // ======================================================================== self-test: the diagnosis for situations that can't be staged on demand
+    public static class SelfTest
+    {
+        static ShmView Shm(int mode = 1, int side = 1, string reason = "", int flags = 8 + 16 + 32)
+        {
+            var s = new ShmView { PluginFresh = true, SideFresh = true, TeleFresh = true, Rate = 48000, Mode = mode, Channels = 6, NnWeight = .97f, InferMs = 13.9f, LimiterDb = -0.2f,
+                SidePid = 1, MaskAge = 3, Hops = 360000, SideState = side, SceneId = 1, CpuOther = 22, Gpu = 30, OwnCpu = 7.5f, OwnMb = 310, Flags = flags, Vram = 1100, VramTot = 2048,
+                Temp = 41, Duty = 36, Reason = reason, Corr = .7f, CentreShare = .41f, RearShare = .16f, Dialogue = .62f, MixW = 1 };
+            s.Params = new float[] { 1, 1, .9f, .8f, .9f, 0, .5f, .5f, 0, 1, 0, 0 }; s.Score = new float[] { .71f, .12f, 0, .05f }; s.Applied = new float[] { .07f, -.18f, .07f };
+            s.InRms = new float[] { .1f, .09f }; s.InPeak = new float[] { .4f, .35f }; s.OutRms = new float[] { .05f, .05f, .1f, .01f, .03f, .03f, 0, 0 }; s.OutPeak = new float[] { .2f, .2f, .4f, .03f, .1f, .1f, 0, 0 };
+            return s;
+        }
+        static Endpoint Ep(string id, string name, bool active = true) { return new Endpoint { Id = id, Name = name, Desc = name, FormFactor = 9, Active = active }; }
+        static readonly Endpoint Tv = Ep("tv", "INSIGNIA-TV (NVIDIA High Definition Audio)");
+        static Snap Au(Endpoint def, Endpoint tgt, params Session[] s) { var a = new Snap { Default = def, Target = tgt, TargetCount = 2, TargetPeaks = new float[] { .2f, .2f, .3f, 0, .1f, .1f } }; a.Sessions.AddRange(s); return a; }
+        static Session S(string p, bool active = true, bool onTarget = true, string dev = "INSIGNIA-TV") { return new Session { Process = p, Pid = p.Length, Active = active, Peak = .3f, Device = dev, OnTarget = onTarget }; }
+        static KeeperInfo K(string format = "5.1 (0x60F) 48000 Hz", bool present = true, bool hooked = true) { return new KeeperInfo { Format = format, Accepts = "5.1", Present = present, Hooked = hooked, HookKnown = true }; }
+
+        class Case { public string N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
+
+        public static int Run()
+        {
+            var dead = Shm(); dead.SideFresh = false; dead.TeleFresh = false;
+            var hot = Shm(); hot.LimiterDb = -6.5f;
+            var cases = new List<Case> {
+                new Case { N = "TV off", K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^STOPPED", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^HALTED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not default" },
+                new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV offers stereo only", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*stereo only", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "output not hooked", K = K("5.1 (0x60F) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
+                new Case { N = "original stereo mode", Mode = "off", K = K(), Au = Au(Tv, Tv, S("vlc")), Head = "^ORIGINAL", StageLabel = "ROOMFILL", StageText = "bypass" },
+                new Case { N = "exclusive / bitstream", K = K(), Au = Au(Tv, Tv, S("vlc")), Head = "^BYPASSED vlc", StageLabel = "ROOMFILL", StageText = "asleep" },
+                new Case { N = "real 5.1 playing", K = K(), Shm = Shm(2, 3), Au = Au(Tv, Tv, S("vlc")), Head = "^REAL SURROUND +vlc sends", StageLabel = "ROOMFILL", StageText = "pass-thru" },
+                new Case { N = "upmixing with AI", K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc"), S("chrome", false)), Head = "^UPMIXING +stereo from vlc -> 6 ch, AI steering", StageLabel = "AI ASSIST", StageText = "ACTIVE" },
+                new Case { N = "AI yielding to a game", K = K(), Shm = Shm(1, 2, "steam app 440", 8 + 16 + 32 + 2), Au = Au(Tv, Tv, S("hl2")), Head = "^UPMIXING .*AI is paused", Note = @"AI paused: PC busy \(steam app 440\)", StageLabel = "AI ASSIST", StageText = "YIELDING" },
+                new Case { N = "AI sidecar dead", K = K(), Shm = dead, Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING .*AI not running", Note = "sidecar is not running", StageLabel = "AI ASSIST", StageText = "down" },
+                new Case { N = "DSP mode", Mode = "dsp", K = K(), Shm = Shm(1, 3), Au = Au(Tv, Tv, S("vlc")), Head = @"plain DSP\.$", StageLabel = "AI ASSIST", StageText = "off" },
+                new Case { N = "idle", K = K(), Shm = Shm(3, 3), Au = Au(Tv, Tv), Head = "^READY", StageLabel = "ROOMFILL", StageText = "idle" },
+                new Case { N = "other output playing too", K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc"), S("discord", true, false, "Headset")), Head = "^UPMIXING", Note = "also playing on other outputs: discord -> Headset", StageLabel = "APPS", StageText = "1 playing" },
+                new Case { N = "limiter working hard", K = K(), Shm = hot, Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", Note = @"limiter working hard \(-6.5 dB\)", StageLabel = "ROOMFILL", StageText = "UPMIX" },
+                new Case { N = "no Core Audio data", K = K(), Shm = Shm(1, 1), Au = null, Head = "^UPMIXING +stereo -> 6 ch", StageLabel = "ROOMFILL", StageText = "UPMIX" },
+                new Case { N = "7.1 output", K = K("7.1 (0x63F) 48000 Hz"), Shm = ((Func<ShmView>)(() => { var s = Shm(1, 1); s.Channels = 8; return s; }))(), Au = Au(Tv, Tv, S("vlc")), Head = "-> 8 ch", StageLabel = "WINDOWS MIX", StageText = "7.1 48 kHz" },
+            };
+            int fail = 0;
+            foreach (var t in cases)
+            {
+                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Audiodg = "1.0%" };
+                var d = Dashboard.Diagnose(c);
+                bool ok = Regex.IsMatch(d.Head, t.Head);
+                var st = d.Stages.FirstOrDefault(s => s.Label == t.StageLabel);
+                ok &= st != null && st.Text == t.StageText;
+                if (t.Note != null) ok &= Regex.IsMatch(string.Join("\n", d.Notes.Select(n => n.T).ToArray()), t.Note);
+                int wide = -1;
+                try { wide = new Dashboard().Build(c, "", 104, 5).Count(l => Fb.Len(l) > 104); } catch (Exception e) { Console.WriteLine("      render error: " + e); }
+                ok &= wide == 0;
+                Console.WriteLine((ok ? "PASS  " : "FAIL  ") + t.N.PadRight(38) + d.Head);
+                if (!ok) { fail++; Console.WriteLine("      stage " + t.StageLabel + " = " + (st == null ? "?" : st.Text) + " (want " + t.StageText + "); notes: " + string.Join(" | ", d.Notes.Select(n => n.T).ToArray()) + "; lines over 104: " + wide); }
+            }
+            var cc = new Ctx { Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), K = K(), Mode = "ai", Version = "test", AiInstalled = true };
+            var dash = new Dashboard(); var sw = Stopwatch.StartNew();
+            for (int i = 0; i < 200; i++) dash.Build(cc, "", 104, 5);
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "frame build: {0:0.00} ms", sw.Elapsed.TotalMilliseconds / 200));
+            Console.WriteLine();
+            Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s) of " + cases.Count);
+            return fail;
+        }
+    }
+}
+'@
+function Show-Dashboard {
+    $exe = Join-Path $Root "RoomfillDash.exe"
+    if (-not (Test-Path $exe)) { Warn "the dashboard is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
+    $a = @("--version", $Version, "--script", $(if ($PSCommandPath) { $PSCommandPath } else { Join-Path $Root "Roomfill.ps1" }))
+    if ($Once) { $a += "--once" }
+    & $exe @a
 }
 
 # ------------------------------------------------------------------------------------------ commands that do not need admin
 if (-not $Command) { $Command = if (Test-Path (Join-Path $Root "RoomfillKeeper.exe")) { "dashboard" } else { "install" } }
 if ($Command -eq "dashboard") { Show-Dashboard; return }
 if ($Command -eq "status") { Show-Status; return }
-if ($Command -in "ai", "dsp", "off", "toggle") { Say ("Roomfill: " + (Switch-Mode $Command)) Green; Start-Sleep -Milliseconds 1500; Show-Status; return }
-if ($Command -in "surround", "stereo") { Say (Set-Layout $(if ($Command -eq "stereo") { "stereo" } else { "auto" })) Green; Start-Sleep 4; Show-Status; return }
+if ($Command -in "ai", "dsp", "off", "toggle") { $m = Switch-Mode $Command; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; Start-Sleep -Milliseconds 1500; Show-Status; return }
+if ($Command -in "surround", "stereo") { $m = Set-Layout $(if ($Command -eq "stereo") { "stereo" } else { "auto" }); if ($Quiet) { return $m }; Say $m Green; Start-Sleep 4; Show-Status; return }
 
 # ------------------------------------------------------------------------------------------ elevate
 if (-not (Test-Admin)) {
@@ -1832,7 +2655,7 @@ try {
     if (-not $pluginOk) { Warn "no plugin ($_): falling back to Equalizer APO's own matrix upmix" }
 }
 
-Step "4/7 Keeper (hooks the output, restores 7.1/5.1 when the bar powers on)"
+Step "4/7 Keeper (hooks the output, restores 7.1/5.1 when the bar powers on) and dashboard"
 $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw ".NET Framework 4 compiler not found: $csc" }
 $ks = Join-Path $Root "Keeper.cs"; $kexe = Join-Path $Root "RoomfillKeeper.exe"
@@ -1847,9 +2670,22 @@ $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Rest
 $pri = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 Register-ScheduledTask -TaskName "Roomfill Keeper" -Action $act -Trigger $trg -Settings $set -Principal $pri -Force | Out-Null
 (Invoke-Native $kexe @("--once")).Out | ForEach-Object { Say "  $_" }
-if (Test-Path "$pdll.new") { Move-Item "$pdll.new" $pdll -Force -ErrorAction SilentlyContinue }
+if (Test-Path "$pdll.new") {
+    Move-Item "$pdll.new" $pdll -Force -ErrorAction SilentlyContinue
+    if (Test-Path "$pdll.new") {   # the audio engine still holds the old plugin: restart it (a second of silence)
+        Say "  restarting Windows Audio to load the new plugin"
+        Restart-Service Audiosrv -Force -ErrorAction SilentlyContinue; Start-Sleep 2
+        Move-Item "$pdll.new" $pdll -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path "$pdll.new") { Warn "plugin update pending: it loads after the next reboot" } else { Ok "plugin updated" }
+}
 Start-ScheduledTask -TaskName "Roomfill Keeper"
 Ok "keeper running as SYSTEM"
+$ds = Join-Path $Root "Dash.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
+[IO.File]::WriteAllText($ds, $DashCs, [Text.Encoding]::UTF8)
+Get-Process RoomfillDash -ErrorAction SilentlyContinue | Stop-Process -Force
+$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds)
+if ($r.Code -eq 0) { Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
 
 Step "5/7 AI (DeepFilterNet3 dialogue + YAMNet scenes, DirectML)"
 $aiOk = $false
@@ -1925,7 +2761,7 @@ Step "7/7 Extras"
 if (-not $NoDesktop) {
     $ps = Join-Path $Root "Roomfill.ps1"
     [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill toggle.cmd"), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$ps`" toggle & timeout /t 5 >nul`r`n", [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill.cmd"), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$ps`" dashboard`r`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill.cmd"), "@`"$(Join-Path $Root 'RoomfillDash.exe')`"`r`n", [Text.Encoding]::ASCII)
     Remove-Item (Join-Path $Desktop "Roomfill status.cmd") -Force -ErrorAction SilentlyContinue      # 0.1.0; the dashboard replaces it
     Ok "desktop: Roomfill.cmd (dashboard), Roomfill toggle.cmd"
     $vlc = @("${env:ProgramFiles}\VideoLAN\VLC\vlc.exe", "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1

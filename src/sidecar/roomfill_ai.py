@@ -32,10 +32,10 @@ SCENE_DIR = os.path.join(ROOT, "models", "yamnet")
 LOG_PATH = os.path.join(ROOT, "logs", "roomfill-ai.log")
 
 # ---- shared memory layout (mirror of plugin/shm_layout.h) -------------------
-SHM_NAME = "Global\\RoomfillUpmix-v2"
-MAGIC, VERSION = 0x31464D52, 2
+SHM_NAME = "Global\\RoomfillUpmix-v3"
+MAGIC, VERSION = 0x31464D52, 3
 HOP, FFT, BINS, RING = 480, 960, 481, 64
-OFF_INIDX = 256
+OFF_INIDX = 512
 OFF_MASKIDX = OFF_INIDX + 8 * RING
 OFF_INDATA = OFF_MASKIDX + 8 * RING
 OFF_MASKDATA = OFF_INDATA + 4 * RING * 2 * HOP
@@ -356,7 +356,7 @@ class LoadMonitor(threading.Thread):
         self.vlc_active = False
         self.infer_duty = 0.0          # fraction of wall time we spend in inference (set by main loop)
         self.tele = dict(cpu=0.0, gpu=-1.0, own_cpu=0.0, own_mb=0.0, flags=0, vram=-1.0, vram_tot=-1.0, temp=-1.0)
-        self.gpu_flags = 0             # 8 dialogue model on GPU, 16 scene model on GPU (set by serve)
+        self.gpu_flags = 0             # 8 dialogue model on GPU, 16 scene model on GPU, 32 scene model loaded (set by serve)
         self.hist = collections.deque(maxlen=4)
         self.calm_since = time.monotonic()
 
@@ -466,7 +466,7 @@ def serve(args):
         except Exception as e:  # noqa: BLE001
             log.warning("scene classifier unavailable (%s): fixed tuning only", e)
     mon = LoadMonitor()
-    mon.gpu_flags = (8 if "Dml" in model.provider else 0) | (16 if scene and "Dml" in scene.sess.get_providers()[0] else 0)
+    mon.gpu_flags = (8 if "Dml" in model.provider else 0) | (16 if scene and "Dml" in scene.sess.get_providers()[0] else 0) | (32 if scene else 0)
     mon.start()
     next_tele = 0.0
     shm = None
