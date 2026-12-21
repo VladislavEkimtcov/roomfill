@@ -248,6 +248,16 @@ namespace RoomfillDash
             lock (gate) roomProbe = ctrl;
         }
 
+        /// <summary>Why mode, layout and output may not change now ("" = free).</summary>
+        public string TestLock()
+        {
+            SpeakerTestController st; RoomProbeController rp;
+            lock (gate) { st = speakerTest; rp = roomProbe; }
+            if (rp != null && rp.Locked) return "room check is running: stop it first";
+            if (st != null && st.Locked) return "speaker test is running: stop it first";
+            return "";
+        }
+
         public void UpdateState(string json, string currentMode, bool hasAi, bool hasTarget)
         {
             lock (gate)
@@ -584,6 +594,9 @@ namespace RoomfillDash
                 string cmd = ParseCmd(body);
                 if (cmd == null || !AllowedCmds.Contains(cmd))
                     return new WebResponse { Status = 400, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"unknown command\"}", SetCookie = setCookie };
+                string held = TestLock();
+                if (held.Length > 0)
+                    return new WebResponse { Status = 409, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":" + Json.Esc(held) + "}", SetCookie = setCookie };
 
                 lock (gate)
                 {
@@ -1437,7 +1450,7 @@ namespace RoomfillDash
             "h+=\"<div class='stepbox'><div class='h'><span>4. REVIEW &amp; APPLY</span><span>\"+(a.safetyOk?'SAFE CUT-ONLY':'CHECK')+\"</span></div>\";" +
             "h+=\"<div class='tsub'>\"+esc(a.summary)+\"</div>\";" +
             "h+=\"<table class='rtbl'><tr><th>Ch</th><th>Arr ms</th><th>Del ms</th><th>Lvl dB</th><th>Trim dB</th></tr>\";" +
-            "for(var i=0;i<a.channels.length;i++){var c=a.channels[i];h+=\"<tr><td>\"+esc(c.name)+\"</td><td>\"+c.arrivalMs.toFixed(2)+\"</td><td>\"+(c.isLfe?'-':c.delayMs.toFixed(2))+\"</td><td>\"+c.levelDb.toFixed(1)+\"</td><td>\"+(c.isLfe?'-':c.trimDb.toFixed(2))+\"</td></tr>\";}" +
+            "for(var i=0;i<a.channels.length;i++){var c=a.channels[i];h+=\"<tr><td>\"+esc(c.name)+\"</td><td>\"+c.arrivalMs.toFixed(2)+\"</td><td>\"+c.delayMs.toFixed(2)+\"</td><td>\"+c.levelDb.toFixed(1)+\"</td><td>\"+(c.isLfe?'-':c.trimDb.toFixed(2))+\"</td></tr>\";}" +
             "h+=\"</table>\";" +
             "for(var i=0;i<(a.notes||[]).length;i++)h+=\"<div class='fix'>\"+esc(a.notes[i])+\"</div>\";" +
             "h+=\"<pre class='code'>\"+esc(a.proposedRoomTxt)+\"</pre>\";" +
@@ -1546,6 +1559,8 @@ namespace RoomfillDash
             Check("web: /api/test/state returns idle json", res.Status == 200 && res.Body.Contains("\"phase\":\"idle\"") && res.Body.Contains("\"preflightOk\":true"), ref fail);
             res = r.Handle("POST", "/api/test/start", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(3.0));
             Check("web: /api/test/start starts test", res.Status == 200 && res.Body.Contains("\"active\":true"), ref fail);
+            res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, "{\"cmd\":\"dsp\"}", "10.0.0.20", t0.AddSeconds(3.1));
+            Check("web: mode change during a test -> 409", res.Status == 409 && r.DequeueCommand() == null, ref fail);
             Thread.Sleep(50);
             res = r.Handle("POST", "/api/test/answer", "", "rf_token=" + r.Token, null, "{\"answer\":\"ok\",\"step\":0}", "10.0.0.20", t0.AddSeconds(3.2));
             Check("web: /api/test/answer advances to C", res.Status == 200 && res.Body.Contains("\"current\":\"C\""), ref fail);

@@ -1077,7 +1077,7 @@ namespace RoomfillDash
                 f.W("  CH     ARRIVAL ms   SPREAD ms   LEVEL dB   DELAY ms   TRIM dB   SNR dB", Col.DarkGray); f.NL();
                 foreach (var c in a.Channels)
                 {
-                    string del = c.IsLfe ? "     -" : F("{0,6:0.00}", c.DelayMs);
+                    string del = F("{0,6:0.00}", c.DelayMs);
                     string trm = c.IsLfe ? "     -" : F("{0,6:0.00}", c.TrimDb);
                     Col rc = c.SeatsValid == 0 ? Col.Red : (c.DelayMs > 15.0 ? Col.Yellow : Col.White);
                     f.W(F("  {0,-5}  {1,10:0.00}   {2,9:0.00}   {3,8:0.0}     {4}    {5}   {6,6:0.0}", c.Name, c.ArrivalMs, c.ArrivalSpreadMs, c.LevelDb, del, trm, c.SnrDb), rc);
@@ -1352,6 +1352,12 @@ namespace RoomfillDash
         {
             if (web != null) { web.Stop(); web = null; }
         }
+        static string TestLock()
+        {
+            if (roomProbe != null && roomProbe.Locked) return "room check is running: [M] then Esc stops it";
+            if (speakerTest != null && speakerTest.Locked) return "speaker test is running: [T] then Esc stops it";
+            return "";
+        }
         static bool SetModeSync(string mode)
         {
             try
@@ -1459,6 +1465,8 @@ namespace RoomfillDash
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data);
             roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data, delegate { return RoomTxtStore.PathFor(eq); });
+            speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : ""; };
+            roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : ""; };
             var clock = Stopwatch.StartNew(); int frames = 0;
             if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
             if (forceWeb || string.Equals(Setting("companion", "off"), "on", StringComparison.OrdinalIgnoreCase))
@@ -1494,6 +1502,8 @@ namespace RoomfillDash
                         while ((cmd = web.Router.DequeueCommand()) != null)
                         {
                             msgUntil = DateTime.Now.AddSeconds(6);
+                            string heldCmd = TestLock();
+                            if (heldCmd.Length > 0) { msg = heldCmd; continue; }
                             switch (cmd.Item1)
                             {
                                 case "ai": if (c.AiInstalled) RunScript("ai", ref msg); else msg = "phone: AI not installed"; break;
@@ -1550,7 +1560,7 @@ namespace RoomfillDash
                             continue;
                         }
                         if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
-                        if (ch == 'c') { msg = ToggleRoomCorrection(); continue; }
+                        if (ch == 'c') { string held = TestLock(); msg = held.Length > 0 ? held : ToggleRoomCorrection(); continue; }
                         if (ch == 'y' && roomSnap.Phase == "review")
                         {
                             string err; int code;
@@ -1664,6 +1674,11 @@ namespace RoomfillDash
                     }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
+                    if ("12 alorc".IndexOf(ch) >= 0)
+                    {
+                        string held = TestLock();
+                        if (held.Length > 0) { msg = held; continue; }
+                    }
                     switch (ch)
                     {
                         case '1': if (c.Mode == "off") RunScript(c.AiInstalled ? "ai" : "dsp", ref msg); else msg = "already upmixing"; break;

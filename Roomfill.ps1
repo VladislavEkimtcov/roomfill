@@ -2586,7 +2586,7 @@ namespace RoomfillDash
                 f.W("  CH     ARRIVAL ms   SPREAD ms   LEVEL dB   DELAY ms   TRIM dB   SNR dB", Col.DarkGray); f.NL();
                 foreach (var c in a.Channels)
                 {
-                    string del = c.IsLfe ? "     -" : F("{0,6:0.00}", c.DelayMs);
+                    string del = F("{0,6:0.00}", c.DelayMs);
                     string trm = c.IsLfe ? "     -" : F("{0,6:0.00}", c.TrimDb);
                     Col rc = c.SeatsValid == 0 ? Col.Red : (c.DelayMs > 15.0 ? Col.Yellow : Col.White);
                     f.W(F("  {0,-5}  {1,10:0.00}   {2,9:0.00}   {3,8:0.0}     {4}    {5}   {6,6:0.0}", c.Name, c.ArrivalMs, c.ArrivalSpreadMs, c.LevelDb, del, trm, c.SnrDb), rc);
@@ -2861,6 +2861,12 @@ namespace RoomfillDash
         {
             if (web != null) { web.Stop(); web = null; }
         }
+        static string TestLock()
+        {
+            if (roomProbe != null && roomProbe.Locked) return "room check is running: [M] then Esc stops it";
+            if (speakerTest != null && speakerTest.Locked) return "speaker test is running: [T] then Esc stops it";
+            return "";
+        }
         static bool SetModeSync(string mode)
         {
             try
@@ -2968,6 +2974,8 @@ namespace RoomfillDash
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data);
             roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data, delegate { return RoomTxtStore.PathFor(eq); });
+            speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : ""; };
+            roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : ""; };
             var clock = Stopwatch.StartNew(); int frames = 0;
             if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
             if (forceWeb || string.Equals(Setting("companion", "off"), "on", StringComparison.OrdinalIgnoreCase))
@@ -3003,6 +3011,8 @@ namespace RoomfillDash
                         while ((cmd = web.Router.DequeueCommand()) != null)
                         {
                             msgUntil = DateTime.Now.AddSeconds(6);
+                            string heldCmd = TestLock();
+                            if (heldCmd.Length > 0) { msg = heldCmd; continue; }
                             switch (cmd.Item1)
                             {
                                 case "ai": if (c.AiInstalled) RunScript("ai", ref msg); else msg = "phone: AI not installed"; break;
@@ -3059,7 +3069,7 @@ namespace RoomfillDash
                             continue;
                         }
                         if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
-                        if (ch == 'c') { msg = ToggleRoomCorrection(); continue; }
+                        if (ch == 'c') { string held = TestLock(); msg = held.Length > 0 ? held : ToggleRoomCorrection(); continue; }
                         if (ch == 'y' && roomSnap.Phase == "review")
                         {
                             string err; int code;
@@ -3173,6 +3183,11 @@ namespace RoomfillDash
                     }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
+                    if ("12 alorc".IndexOf(ch) >= 0)
+                    {
+                        string held = TestLock();
+                        if (held.Length > 0) { msg = held; continue; }
+                    }
                     switch (ch)
                     {
                         case '1': if (c.Mode == "off") RunScript(c.AiInstalled ? "ai" : "dsp", ref msg); else msg = "already upmixing"; break;
@@ -4108,6 +4123,16 @@ namespace RoomfillDash
             lock (gate) roomProbe = ctrl;
         }
 
+        /// <summary>Why mode, layout and output may not change now ("" = free).</summary>
+        public string TestLock()
+        {
+            SpeakerTestController st; RoomProbeController rp;
+            lock (gate) { st = speakerTest; rp = roomProbe; }
+            if (rp != null && rp.Locked) return "room check is running: stop it first";
+            if (st != null && st.Locked) return "speaker test is running: stop it first";
+            return "";
+        }
+
         public void UpdateState(string json, string currentMode, bool hasAi, bool hasTarget)
         {
             lock (gate)
@@ -4444,6 +4469,9 @@ namespace RoomfillDash
                 string cmd = ParseCmd(body);
                 if (cmd == null || !AllowedCmds.Contains(cmd))
                     return new WebResponse { Status = 400, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"unknown command\"}", SetCookie = setCookie };
+                string held = TestLock();
+                if (held.Length > 0)
+                    return new WebResponse { Status = 409, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":" + Json.Esc(held) + "}", SetCookie = setCookie };
 
                 lock (gate)
                 {
@@ -5297,7 +5325,7 @@ namespace RoomfillDash
             "h+=\"<div class='stepbox'><div class='h'><span>4. REVIEW &amp; APPLY</span><span>\"+(a.safetyOk?'SAFE CUT-ONLY':'CHECK')+\"</span></div>\";" +
             "h+=\"<div class='tsub'>\"+esc(a.summary)+\"</div>\";" +
             "h+=\"<table class='rtbl'><tr><th>Ch</th><th>Arr ms</th><th>Del ms</th><th>Lvl dB</th><th>Trim dB</th></tr>\";" +
-            "for(var i=0;i<a.channels.length;i++){var c=a.channels[i];h+=\"<tr><td>\"+esc(c.name)+\"</td><td>\"+c.arrivalMs.toFixed(2)+\"</td><td>\"+(c.isLfe?'-':c.delayMs.toFixed(2))+\"</td><td>\"+c.levelDb.toFixed(1)+\"</td><td>\"+(c.isLfe?'-':c.trimDb.toFixed(2))+\"</td></tr>\";}" +
+            "for(var i=0;i<a.channels.length;i++){var c=a.channels[i];h+=\"<tr><td>\"+esc(c.name)+\"</td><td>\"+c.arrivalMs.toFixed(2)+\"</td><td>\"+c.delayMs.toFixed(2)+\"</td><td>\"+c.levelDb.toFixed(1)+\"</td><td>\"+(c.isLfe?'-':c.trimDb.toFixed(2))+\"</td></tr>\";}" +
             "h+=\"</table>\";" +
             "for(var i=0;i<(a.notes||[]).length;i++)h+=\"<div class='fix'>\"+esc(a.notes[i])+\"</div>\";" +
             "h+=\"<pre class='code'>\"+esc(a.proposedRoomTxt)+\"</pre>\";" +
@@ -5406,6 +5434,8 @@ namespace RoomfillDash
             Check("web: /api/test/state returns idle json", res.Status == 200 && res.Body.Contains("\"phase\":\"idle\"") && res.Body.Contains("\"preflightOk\":true"), ref fail);
             res = r.Handle("POST", "/api/test/start", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(3.0));
             Check("web: /api/test/start starts test", res.Status == 200 && res.Body.Contains("\"active\":true"), ref fail);
+            res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, "{\"cmd\":\"dsp\"}", "10.0.0.20", t0.AddSeconds(3.1));
+            Check("web: mode change during a test -> 409", res.Status == 409 && r.DequeueCommand() == null, ref fail);
             Thread.Sleep(50);
             res = r.Handle("POST", "/api/test/answer", "", "rf_token=" + r.Token, null, "{\"answer\":\"ok\",\"step\":0}", "10.0.0.20", t0.AddSeconds(3.2));
             Check("web: /api/test/answer advances to C", res.Status == 200 && res.Body.Contains("\"current\":\"C\""), ref fail);
@@ -6062,6 +6092,10 @@ namespace RoomfillDash
         Thread worker;
         volatile bool cancelPlay;
         volatile bool cancelRun;
+        int pendingRestores;
+        DateTime restoredUtc = DateTime.MinValue;
+        /// <summary>Set by the dashboard: why a test may not start now ("" = free).</summary>
+        public Func<string> OtherBusy;
         readonly Dictionary<string, byte[]> pcmCache = new Dictionary<string, byte[]>();
 
         public SpeakerTestController(Func<Ctx> getCtx, Func<string, bool> setMode, Action<string, Col> logEvent, ISpeakerPlayer player, string dataDir)
@@ -6110,6 +6144,28 @@ namespace RoomfillDash
             }
         }
 
+        /// <summary>True while a test runs or the previous mode is still being restored.</summary>
+        public bool Locked
+        {
+            get { lock (gate) return phase == "starting" || phase == "playing" || phase == "waiting" || PathBusy(); }
+        }
+
+        bool PathBusy()
+        {
+            var w = worker;
+            return Thread.VolatileRead(ref pendingRestores) > 0 || (w != null && w.IsAlive);
+        }
+
+        void QueueRestore(int myRun, string mode)
+        {
+            Interlocked.Increment(ref pendingRestores);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { DoRestore(myRun, mode); }
+                finally { Interlocked.Decrement(ref pendingRestores); }
+            });
+        }
+
         public bool Start(string by, out string err, out int statusCode)
         {
             err = "";
@@ -6117,7 +6173,11 @@ namespace RoomfillDash
             Ctx c = null;
             try { if (getCtx != null) c = getCtx(); } catch { }
             var pf = TestSignal.EvaluatePreflight(c);
+            string other = "";
+            try { if (OtherBusy != null) other = OtherBusy() ?? ""; } catch { }
+            if (other.Length > 0) { err = other; statusCode = 409; return false; }
             int myRun;
+            Thread before;
             lock (gate)
             {
                 if (phase == "starting" || phase == "playing" || phase == "waiting")
@@ -6146,8 +6206,9 @@ namespace RoomfillDash
                 results = new List<SpeakerAnswer>();
                 fixes = new List<string>();
                 index = 0;
-                prevMode = pf.CurrentMode;
-                switchedOff = false;
+                before = worker;
+                // The dashboard's mode lags a restore by a refresh, so keep the known one until it settles.
+                if (!PathBusy() && (DateTime.UtcNow - restoredUtc).TotalMilliseconds > 1000) prevMode = pf.CurrentMode;
                 modeRestored = false;
                 playing = false;
                 phase = "starting";
@@ -6159,13 +6220,22 @@ namespace RoomfillDash
             }
 
             Emit("speaker test started (" + layoutCh + " ch, " + lastBy + ")", Col.Cyan);
-            worker = new Thread((ThreadStart)delegate { RunStartAndPlay(myRun, prevMode); }) { IsBackground = true, Name = "RoomfillSpeakerTest" };
+            worker = new Thread((ThreadStart)delegate { RunStartAndPlay(myRun, prevMode, before); }) { IsBackground = true, Name = "RoomfillSpeakerTest" };
             worker.Start();
             return true;
         }
 
-        void RunStartAndPlay(int myRun, string origMode)
+        void RunStartAndPlay(int myRun, string origMode, Thread before)
         {
+            // Let an earlier run finish putting the mode back before switching it again.
+            if (before != null) { try { before.Join(); } catch { } }
+            while (Thread.VolatileRead(ref pendingRestores) > 0) Thread.Sleep(10);
+            lock (gate)
+            {
+                if (myRun != runGen || cancelRun) return;
+                switchedOff = false;
+                modeRestored = false;
+            }
             if (origMode != "off" && setMode != null)
             {
                 bool ok = false;
@@ -6174,7 +6244,7 @@ namespace RoomfillDash
                 {
                     if (myRun != runGen || cancelRun)
                     {
-                        if (ok) { switchedOff = true; RestoreModeLocked(origMode); }
+                        RestoreModeLocked(origMode);
                         return;
                     }
                     if (!ok)
@@ -6183,6 +6253,7 @@ namespace RoomfillDash
                         error = "failed to switch Roomfill to off before testing";
                         seq++;
                         Emit(error, Col.Red);
+                        QueueRestore(myRun, origMode);   // a timed-out switch may still have taken effect
                         return;
                     }
                     switchedOff = true;
@@ -6190,7 +6261,7 @@ namespace RoomfillDash
                 // Give Equalizer APO a short moment to pick up roomfill.txt
                 for (int i = 0; i < 15; i++)
                 {
-                    if (cancelRun) { FinishRestore(myRun, origMode); return; }
+                    if (cancelRun || myRun != runGen) { FinishRestore(myRun, origMode); return; }
                     Thread.Sleep(20);
                 }
             }
@@ -6239,7 +6310,7 @@ namespace RoomfillDash
                         {
                             switchedOff = false;
                             string restoreTo = prevMode;
-                            ThreadPool.QueueUserWorkItem(delegate { DoRestore(myRun, restoreTo); });
+                            QueueRestore(myRun, restoreTo);
                         }
                         return;
                     }
@@ -6398,7 +6469,7 @@ namespace RoomfillDash
                 Emit(analysis.Summary, analysis.OkCount == analysis.Total ? Col.Green : Col.Yellow);
                 if (needRestore)
                 {
-                    ThreadPool.QueueUserWorkItem(delegate { DoRestore(myRun, origMode); });
+                    QueueRestore(myRun, origMode);
                 }
                 return true;
             }
@@ -6431,7 +6502,7 @@ namespace RoomfillDash
             Emit("speaker test aborted (" + (by ?? "tui") + ")", Col.Yellow);
             if (needRestore)
             {
-                ThreadPool.QueueUserWorkItem(delegate { DoRestore(myRun, origMode); });
+                QueueRestore(myRun, origMode);
             }
         }
 
@@ -6457,8 +6528,10 @@ namespace RoomfillDash
             player.Stop();
             if (worker != null)
             {
-                try { worker.Join(500); } catch { }
+                // A run still switching to off restores the mode itself (up to 15 s each way).
+                try { worker.Join(32000); } catch { }
             }
+            for (int i = 0; i < 1600 && Thread.VolatileRead(ref pendingRestores) > 0; i++) Thread.Sleep(10);
             if (needRestore && setMode != null)
             {
                 try { setMode(origMode); } catch { }
@@ -6484,6 +6557,7 @@ namespace RoomfillDash
             {
                 try { setMode(origMode); } catch { }
                 modeRestored = true;
+                restoredUtc = DateTime.UtcNow;
                 seq++;
             }
         }
@@ -6495,6 +6569,7 @@ namespace RoomfillDash
             try { ok = setMode(origMode); } catch { ok = false; }
             lock (gate)
             {
+                restoredUtc = DateTime.UtcNow;
                 if (myRun == runGen)
                 {
                     modeRestored = ok;
@@ -6746,6 +6821,22 @@ namespace RoomfillDash
             ctrl.Abort("phone");
             WaitFor(delegate { return ctrl.Snapshot().ModeRestored; }, 2000);
             Check("spk: abort stops player & restores ai", st2 && mock.StopCalled && ctrl.Snapshot().Phase == "aborted" && modeCalls.LastOrDefault() == "ai", ref fail);
+
+            // 5b. Quit during the switch to off, or right after an abort: the mode is back before the process ends
+            foreach (bool abortFirst in new[] { false, true })
+            {
+                var qCalls = new List<string>();
+                var qc = new SpeakerTestController(
+                    delegate { return MakeCtx(true, true, "5.1 (0x60F) 48000 Hz", "ai"); },
+                    delegate(string m) { Thread.Sleep(700); lock (qCalls) qCalls.Add(m); return true; },
+                    null, new MockPlayer { WaitMs = 5000 }, "");
+                qc.Start("tui", out err, out code);
+                if (abortFirst) { WaitFor(delegate { return qc.Snapshot().Phase == "playing"; }, 3000); qc.Abort("tui"); }
+                else Thread.Sleep(50);
+                qc.AbortAndWait();
+                string qGot; lock (qCalls) qGot = string.Join(",", qCalls.ToArray());
+                Check("spk: quit " + (abortFirst ? "right after abort" : "during switch") + " restores ai", qGot == "off,ai" && !qc.Locked, ref fail);
+            }
 
             // 6. Silent rear analysis note mentions Windows speaker test caveat
             var silentAns = TestSignal.Analyze(
@@ -7422,7 +7513,9 @@ namespace RoomfillDash
                 {
                     sb.AppendLine("# LFE measured only (phone mic rolloff below ~80 Hz): arrival " +
                         ch.ArrivalMs.ToString("0.00", CultureInfo.InvariantCulture) + " ms, level " +
-                        ch.LevelDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB");
+                        ch.LevelDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB; delayed with the front speakers");
+                    sb.AppendLine("Channel: LFE");
+                    sb.AppendLine("Delay: " + Math.Max(0.0, Math.Min(20.0, ch.DelayMs)).ToString("0.00", CultureInfo.InvariantCulture) + " ms");
                     continue;
                 }
                 double trim = Math.Max(-12.0, Math.Min(0.0, ch.TrimDb));
@@ -7760,6 +7853,16 @@ namespace RoomfillDash
                 return a;
             }
 
+            var missing = a.Channels.Where(c => !c.IsLfe && c.SeatsValid == 0).Select(c => c.Name).ToArray();
+            if (missing.Length > 0)
+            {
+                a.Ok = false;
+                a.Error = "no valid measurement for " + string.Join(", ", missing) + ": check that speaker, then measure a seat again";
+                a.SafetyIssues.Add(a.Error);
+                a.Summary = a.Error;
+                return a;
+            }
+
             double maxArr = mains.Max(c => c.ArrivalMs);
             double minLvl = mains.Min(c => c.LevelDb);
             double maxLvl = mains.Max(c => c.LevelDb);
@@ -7780,10 +7883,15 @@ namespace RoomfillDash
             }
             a.MaxDelayMs = maxDelay;
 
+            // The phone can't time the sub well, so it follows the front speakers: never later than the earliest of them.
+            var lfe = a.Channels.FirstOrDefault(c => c.IsLfe);
+            var fronts = mains.Where(c => c.Name == "FL" || c.Name == "C" || c.Name == "FR").ToList();
+            if (lfe != null && fronts.Count > 0) lfe.DelayMs = fronts.Min(c => c.DelayMs);
+
             if (a.LevelSpreadDb > 4.0)
             {
                 a.BarTrimRecommended = true;
-                a.Notes.Add("channel level spread is " + a.LevelSpreadDb.ToString("0.1", CultureInfo.InvariantCulture) + " dB (> 4 dB): adjust soundbar trims first if possible.");
+                a.Notes.Add("channel level spread is " + a.LevelSpreadDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB (> 4 dB): adjust soundbar trims first if possible.");
             }
             if (a.HighDelayWarning)
                 a.Notes.Add("one or more delays exceed 15 ms: double-check before applying.");
@@ -7902,6 +8010,12 @@ namespace RoomfillDash
     public sealed class RoomProbeController
     {
         readonly object gate = new object();
+        // Held by a run from "switch to off" until the mode and room.txt are restored, so runs never overlap.
+        readonly object pathGate = new object();
+        int pathUsers;
+        DateTime restoredUtc = DateTime.MinValue;
+        /// <summary>Set by the dashboard: why a probe may not start now ("" = free).</summary>
+        public Func<string> OtherBusy;
         readonly Func<Ctx> getCtx;
         readonly Func<string, bool> setMode;
         readonly Action<string, Col> logEvent;
@@ -7927,7 +8041,7 @@ namespace RoomfillDash
         bool switchedOff;
         bool modeRestored;
         bool roomBypassed;
-        bool roomWasEnabled;
+        string restoreMode = "off";
         string lastBy = "";
         string error = "";
         string backupPath = "";
@@ -8015,6 +8129,41 @@ namespace RoomfillDash
             }
         }
 
+        /// <summary>True while a run plays or still has the mode / room.txt switched away.</summary>
+        public bool Locked
+        {
+            get { lock (gate) return pathUsers > 0 || phase == "probing" || phase == "playing" || phase == "analyzing"; }
+        }
+
+        string OtherBusyReason()
+        {
+            try { return OtherBusy != null ? (OtherBusy() ?? "") : ""; } catch { return ""; }
+        }
+
+        // Call under gate. The dashboard's mode lags a restore by a refresh, so keep the known one until it settles.
+        void CapturePrevMode(string current)
+        {
+            if (pathUsers == 0 && (DateTime.UtcNow - restoredUtc).TotalMilliseconds > 1000) prevMode = current;
+        }
+
+        void StartWorker(string name, ThreadStart body)
+        {
+            lock (gate) pathUsers++;
+            worker = new Thread((ThreadStart)delegate
+            {
+                try
+                {
+                    lock (pathGate)
+                    {
+                        try { body(); }
+                        finally { RestoreAudioPath(); }
+                    }
+                }
+                finally { lock (gate) { pathUsers--; seq++; } }
+            }) { IsBackground = true, Name = name };
+            worker.Start();
+        }
+
         public void UpdateMic(bool secure, bool micOk, int sampleRate, bool processingOff, string badFlags, double rmsDb, bool clipping)
         {
             lock (gate)
@@ -8038,6 +8187,8 @@ namespace RoomfillDash
             Ctx c = null;
             try { if (getCtx != null) c = getCtx(); } catch { }
             var pf = TestSignal.EvaluatePreflight(c);
+            string other = OtherBusyReason();
+            if (other.Length > 0) { err = other; code = 409; return false; }
             int myRun;
             double levelDb;
             string origMode;
@@ -8055,7 +8206,7 @@ namespace RoomfillDash
                 probeLevelDb = levelDb;
                 layoutCh = pf.LayoutCh;
                 mask = TestSignal.MaskFor(layoutCh);
-                if (!switchedOff) prevMode = pf.CurrentMode;
+                CapturePrevMode(pf.CurrentMode);
                 origMode = prevMode;
                 runGen++;
                 myRun = runGen;
@@ -8071,8 +8222,8 @@ namespace RoomfillDash
             }
 
             Emit("room probe: level check at " + levelDb.ToString("0", CultureInfo.InvariantCulture) + " dBFS", Col.Cyan);
-            worker = new Thread((ThreadStart)delegate { RunProbeWorker(myRun, origMode, layoutCh, levelDb); }) { IsBackground = true, Name = "RoomfillProbeLevel" };
-            worker.Start();
+            int chCount = pf.LayoutCh;
+            StartWorker("RoomfillProbeLevel", delegate { RunProbeWorker(myRun, origMode, chCount, levelDb); });
             return true;
         }
 
@@ -8134,6 +8285,8 @@ namespace RoomfillDash
             Ctx c = null;
             try { if (getCtx != null) c = getCtx(); } catch { }
             var pf = TestSignal.EvaluatePreflight(c);
+            string other = OtherBusyReason();
+            if (other.Length > 0) { err = other; code = 409; return false; }
             int myRun;
             string origMode;
             ProbePlan plan;
@@ -8153,7 +8306,7 @@ namespace RoomfillDash
                 currentSeat = seatNum;
                 plan = ProbeSignal.BuildPlan(layoutCh, quickMode, true, sweepPeakDb);
                 currentPlan = plan;
-                if (!switchedOff) prevMode = pf.CurrentMode;
+                CapturePrevMode(pf.CurrentMode);
                 origMode = prevMode;
                 runGen++;
                 myRun = runGen;
@@ -8169,8 +8322,7 @@ namespace RoomfillDash
             }
 
             Emit("room probe: playing seat " + seatNum + " sweep (" + layoutCh + " ch, " + (quick ? "quick" : "full") + ")", Col.Cyan);
-            worker = new Thread((ThreadStart)delegate { RunSweepWorker(myRun, origMode, plan, seatNum); }) { IsBackground = true, Name = "RoomfillProbeSweep" };
-            worker.Start();
+            StartWorker("RoomfillProbeSweep", delegate { RunSweepWorker(myRun, origMode, plan, seatNum); });
             return true;
         }
 
@@ -8232,84 +8384,83 @@ namespace RoomfillDash
             }
         }
 
+        // Runs under pathGate; StartWorker always calls RestoreAudioPath afterwards, whatever happens here.
         bool PrepareAudioPath(int myRun, string origMode)
         {
-            bool needOff = false;
-            bool needBypass = false;
+            if (cancelRun || myRun != runGen) return false;
             string rtPath = "";
             try { if (getRoomTxtPath != null) rtPath = getRoomTxtPath() ?? ""; } catch { }
-            lock (gate)
-            {
-                if (!switchedOff && origMode != "off") needOff = true;
-                if (!roomBypassed && !string.IsNullOrEmpty(rtPath))
-                {
-                    bool ex, act;
-                    RoomTxtStore.Inspect(rtPath, out ex, out act);
-                    if (ex && act) needBypass = true;
-                }
-            }
-
-            if (needBypass)
+            bool ex, act;
+            RoomTxtStore.Inspect(rtPath, out ex, out act);
+            if (ex && act)
             {
                 string berr;
-                if (RoomTxtStore.SetEnabled(rtPath, false, out berr))
+                if (!RoomTxtStore.SetEnabled(rtPath, false, out berr))
                 {
-                    lock (gate) { roomBypassed = true; roomWasEnabled = true; }
+                    FailRun(myRun, "could not bypass room.txt before measuring: " + berr);
+                    return false;
                 }
+                lock (gate) roomBypassed = true;
             }
 
-            if (needOff && setMode != null)
+            if (origMode != "off" && setMode != null)
             {
+                // Marked first: a switch that fails or times out may still have taken effect.
+                lock (gate) { switchedOff = true; modeRestored = false; restoreMode = origMode; }
                 bool ok = false;
                 try { ok = setMode("off"); } catch { ok = false; }
-                lock (gate)
+                if (cancelRun || myRun != runGen) return false;
+                if (!ok)
                 {
-                    if (myRun != runGen || cancelRun) { RestoreAudioPath(); return false; }
-                    if (!ok)
-                    {
-                        phase = "error";
-                        playing = false;
-                        error = "failed to switch Roomfill to off before measuring";
-                        seq++;
-                        Emit(error, Col.Red);
-                        return false;
-                    }
-                    switchedOff = true;
-                    modeRestored = false;
+                    FailRun(myRun, "failed to switch Roomfill to off before measuring");
+                    return false;
                 }
                 for (int i = 0; i < 15; i++)
                 {
-                    if (cancelRun || myRun != runGen) { RestoreAudioPath(); return false; }
+                    if (cancelRun || myRun != runGen) return false;
                     Thread.Sleep(20);
                 }
             }
             return true;
         }
 
-        void RestoreAudioPath()
+        void FailRun(int myRun, string why)
         {
-            string origMode = "off";
-            bool doMode = false;
-            bool doRoom = false;
             lock (gate)
             {
-                if (switchedOff && !modeRestored) { doMode = true; origMode = prevMode; switchedOff = false; }
-                if (roomBypassed) { doRoom = true; roomBypassed = false; }
+                if (myRun != runGen || cancelRun) return;
+                phase = "error";
+                playing = false;
+                activeChannel = "";
+                error = why;
+                seq++;
             }
-            if (doRoom && roomWasEnabled)
+            Emit(why, Col.Red);
+        }
+
+        void RestoreAudioPath()
+        {
+            bool doMode, doRoom;
+            string mode;
+            lock (gate)
             {
-                string rtPath = "";
+                doMode = switchedOff; switchedOff = false; mode = restoreMode;
+                doRoom = roomBypassed; roomBypassed = false;
+            }
+            if (doRoom)
+            {
+                string rtPath = "", e = "";
                 try { if (getRoomTxtPath != null) rtPath = getRoomTxtPath() ?? ""; } catch { }
-                string e;
-                RoomTxtStore.SetEnabled(rtPath, true, out e);
-                lock (gate) { roomWasEnabled = false; }
+                if (!RoomTxtStore.SetEnabled(rtPath, true, out e))
+                    Emit("room probe could not re-enable room.txt: " + e, Col.Red);
             }
             if (doMode && setMode != null)
             {
                 bool ok = false;
-                try { ok = setMode(origMode); } catch { ok = false; }
-                lock (gate) { modeRestored = ok; seq++; }
-                if (ok) Emit("room probe restored mode -> " + origMode, Col.DarkCyan);
+                try { ok = setMode(mode); } catch { ok = false; }
+                lock (gate) { modeRestored = ok; restoredUtc = DateTime.UtcNow; seq++; }
+                if (ok) Emit("room probe restored mode -> " + mode, Col.DarkCyan);
+                else Emit("room probe could not restore mode -> " + mode, Col.Red);
             }
         }
 
@@ -8407,6 +8558,7 @@ namespace RoomfillDash
             int chCount;
             lock (gate)
             {
+                if (phase == "probing" || phase == "playing" || phase == "analyzing") { err = "sound probe is busy"; code = 409; return false; }
                 if (seats.Count == 0) { err = "capture at least one seat first"; code = 409; return false; }
                 phase = "analyzing";
                 copy = seats.ToList();
@@ -8418,7 +8570,7 @@ namespace RoomfillDash
             {
                 analysis = a;
                 phase = a.Ok ? "review" : "error";
-                if (!a.Ok) error = a.Error;
+                error = a.Ok ? "" : a.Error;
                 seq++;
             }
             Emit(a.Ok ? a.Summary : "room analysis failed: " + a.Error, a.Ok ? Col.Green : Col.Yellow);
@@ -8429,35 +8581,42 @@ namespace RoomfillDash
         {
             err = ""; code = 200;
             RoomAnalysis a;
-            lock (gate) { a = analysis; }
+            lock (gate)
+            {
+                if (phase == "probing" || phase == "playing" || phase == "analyzing") { err = "sound probe is busy"; code = 409; return false; }
+                a = analysis;
+            }
             if (a == null || !a.Ok || string.IsNullOrEmpty(a.ProposedRoomTxt))
             {
                 err = "no valid proposed room.txt to apply"; code = 409; return false;
             }
             string rtPath = getRoomTxtPath != null ? getRoomTxtPath() : "";
             string bak;
-            if (!RoomTxtStore.Apply(rtPath, a.ProposedRoomTxt, out bak, out err))
+            lock (pathGate)     // wait for a finished run to put the old room.txt back first
             {
-                code = 400; return false;
+                if (!RoomTxtStore.Apply(rtPath, a.ProposedRoomTxt, out bak, out err))
+                {
+                    code = 400; return false;
+                }
             }
             lock (gate)
             {
                 backupPath = bak;
-                roomBypassed = false;
-                roomWasEnabled = false;
                 phase = "applied";
                 lastBy = by ?? "tui";
                 seq++;
             }
-            RestoreAudioPath();
             Emit("room.txt applied (" + lastBy + ")", Col.Green);
             return true;
         }
 
         public void Discard(string by)
         {
+            bool stop;
             lock (gate)
             {
+                stop = playing;
+                if (stop) { cancelRun = true; cancelPlay = true; playing = false; activeChannel = ""; }
                 analysis = null;
                 seats.Clear();
                 currentSeat = 1;
@@ -8470,7 +8629,7 @@ namespace RoomfillDash
                 lastBy = by ?? "tui";
                 seq++;
             }
-            RestoreAudioPath();
+            if (stop) player.Stop();
             Emit("room probe discarded (" + (by ?? "tui") + ")", Col.DarkGray);
         }
 
@@ -8489,7 +8648,6 @@ namespace RoomfillDash
             }
             player.Stop();
             Emit("room probe aborted (" + (by ?? "tui") + ")", Col.Yellow);
-            ThreadPool.QueueUserWorkItem(delegate { RestoreAudioPath(); });
         }
 
         public void AbortAndWait()
@@ -8500,12 +8658,13 @@ namespace RoomfillDash
                 cancelPlay = true;
                 playing = false;
                 activeChannel = "";
+                if (phase == "probing" || phase == "playing" || phase == "analyzing") phase = "aborted";
                 foreach (var kv in activeUploads) { try { kv.Value.Dispose(); } catch { } }
                 activeUploads.Clear();
             }
             player.Stop();
-            if (worker != null) { try { worker.Join(500); } catch { } }
-            RestoreAudioPath();
+            // The worker restores the mode itself; a mode switch may take up to 15 s each way.
+            if (worker != null) { try { worker.Join(32000); } catch { } }
         }
 
         void Emit(string text, Col c)
@@ -8786,8 +8945,74 @@ namespace RoomfillDash
             string json = RoomProbeJson.ToJson(snap);
             Check("room: snapshot json ok", json.Contains("\"phase\":\"idle\"") && json.Contains("\"preflightOk\":true"), ref fail);
 
-            // 7. Pure ASCII check
+            // 7. Aggregation: unmeasured speaker refused, sub follows the fronts, readable spread note
+            string[] names = { "FL", "C", "FR", "SR", "SL", "LFE" };
+            var seat = new ProbeSeatRecord { Seat = 1 };
+            foreach (string n in names)
+            {
+                bool rear = n == "SR" || n == "SL";
+                seat.Channels.Add(new ProbeChannelMeas { Name = n, IsLfe = n == "LFE", ArrivalMs = rear ? 9 : 0, LevelDb = rear ? -26 : -20, SnrDb = 30, Valid = true });
+            }
+            var late = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { seat });
+            Check("room: LFE is delayed with the fronts", late.Ok && late.ProposedRoomTxt.Contains("Channel: LFE\r\nDelay: 9.00 ms"), ref fail);
+            Check("room: level spread note reads 6.0 dB", late.Notes.Any(x => x.Contains("spread is 6.0 dB")), ref fail);
+            seat.Channels[2].Valid = false;
+            var miss = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { seat });
+            Check("room: unmeasured FR is refused", !miss.Ok && !miss.SafetyOk && miss.Error.Contains("FR") && string.IsNullOrEmpty(miss.ProposedRoomTxt), ref fail);
+
+            // 8. Mode and room.txt always come back (slow mode switch, like the real one)
+            foreach (string how in new[] { "finish", "abort in switch", "abort in play", "quit in switch", "error", "switch fails", "restart" })
+            {
+                string rt = Path.Combine(Path.GetTempPath(), "roomfill-rt-" + Guid.NewGuid().ToString("N") + ".txt");
+                File.WriteAllText(rt, "# roomfill-room-enabled=1\r\nChannel: FL\r\nPreamp: -1.00 dB\r\n");
+                try
+                {
+                    var calls = new List<string>();
+                    bool wrongModePlay = false;
+                    var pl = new SlowPlayer { Fail = how == "error" };
+                    pl.OnPlay = delegate { bool e2, a2; RoomTxtStore.Inspect(rt, out e2, out a2); lock (calls) { if (calls.LastOrDefault() != "off" || a2) wrongModePlay = true; } };
+                    var rc = new RoomProbeController(delegate { return ctx; }, delegate(string m)
+                    {
+                        Thread.Sleep(120);
+                        lock (calls) calls.Add(m);
+                        return !(how == "switch fails" && m == "off");
+                    }, null, pl, "", delegate { return rt; });
+                    string e3; int c3;
+                    bool ok = rc.StartLevelProbe(null, "test", out e3, out c3);
+                    bool locked = rc.Locked;
+                    if (how == "abort in switch") { Thread.Sleep(40); rc.Abort("test"); }
+                    if (how == "abort in play") { Thread.Sleep(550); rc.Abort("test"); }
+                    if (how == "quit in switch") { Thread.Sleep(40); rc.AbortAndWait(); }
+                    if (how == "restart") { Thread.Sleep(40); rc.Abort("test"); ok &= rc.StartLevelProbe(null, "test", out e3, out c3); }
+                    if (how != "quit in switch") for (int i = 0; i < 400 && rc.Locked; i++) Thread.Sleep(10);
+                    bool ex2, act2;
+                    RoomTxtStore.Inspect(rt, out ex2, out act2);
+                    string got; lock (calls) got = string.Join(",", calls.ToArray());
+                    string want = how == "restart" ? "off,ai,off,ai" : "off,ai";
+                    Check("room: mode + room.txt restored (" + how + ")", ok && locked && !rc.Locked && got == want && act2 && !wrongModePlay, ref fail);
+                }
+                finally { if (File.Exists(rt)) File.Delete(rt); }
+            }
+            ctrl.OtherBusy = delegate { return "speaker test is running"; };
+            string e4; int c4;
+            Check("room: refuses to start during another test (409)", !ctrl.StartSeatPlay(1, true, "test", out e4, out c4) && c4 == 409, ref fail);
             return fail;
+        }
+
+        class SlowPlayer : ISpeakerPlayer
+        {
+            public bool Fail;
+            public Action OnPlay;
+            volatile bool stop;
+            public bool PlayPcm16(byte[] pcm, int channels, int sampleRate, uint channelMask, Func<bool> shouldStop, out bool cancelled, out string error)
+            {
+                cancelled = false; error = ""; stop = false;
+                if (OnPlay != null) OnPlay();
+                if (Fail) { error = "test device error"; return false; }
+                for (int i = 0; i < 40; i++) { if (stop || shouldStop()) { cancelled = true; return true; } Thread.Sleep(10); }
+                return true;
+            }
+            public void Stop() { stop = true; }
         }
 
         class NullPlayer : ISpeakerPlayer

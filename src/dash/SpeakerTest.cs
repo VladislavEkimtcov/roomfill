@@ -597,6 +597,10 @@ namespace RoomfillDash
         Thread worker;
         volatile bool cancelPlay;
         volatile bool cancelRun;
+        int pendingRestores;
+        DateTime restoredUtc = DateTime.MinValue;
+        /// <summary>Set by the dashboard: why a test may not start now ("" = free).</summary>
+        public Func<string> OtherBusy;
         readonly Dictionary<string, byte[]> pcmCache = new Dictionary<string, byte[]>();
 
         public SpeakerTestController(Func<Ctx> getCtx, Func<string, bool> setMode, Action<string, Col> logEvent, ISpeakerPlayer player, string dataDir)
@@ -645,6 +649,28 @@ namespace RoomfillDash
             }
         }
 
+        /// <summary>True while a test runs or the previous mode is still being restored.</summary>
+        public bool Locked
+        {
+            get { lock (gate) return phase == "starting" || phase == "playing" || phase == "waiting" || PathBusy(); }
+        }
+
+        bool PathBusy()
+        {
+            var w = worker;
+            return Thread.VolatileRead(ref pendingRestores) > 0 || (w != null && w.IsAlive);
+        }
+
+        void QueueRestore(int myRun, string mode)
+        {
+            Interlocked.Increment(ref pendingRestores);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { DoRestore(myRun, mode); }
+                finally { Interlocked.Decrement(ref pendingRestores); }
+            });
+        }
+
         public bool Start(string by, out string err, out int statusCode)
         {
             err = "";
@@ -652,7 +678,11 @@ namespace RoomfillDash
             Ctx c = null;
             try { if (getCtx != null) c = getCtx(); } catch { }
             var pf = TestSignal.EvaluatePreflight(c);
+            string other = "";
+            try { if (OtherBusy != null) other = OtherBusy() ?? ""; } catch { }
+            if (other.Length > 0) { err = other; statusCode = 409; return false; }
             int myRun;
+            Thread before;
             lock (gate)
             {
                 if (phase == "starting" || phase == "playing" || phase == "waiting")
@@ -681,8 +711,9 @@ namespace RoomfillDash
                 results = new List<SpeakerAnswer>();
                 fixes = new List<string>();
                 index = 0;
-                prevMode = pf.CurrentMode;
-                switchedOff = false;
+                before = worker;
+                // The dashboard's mode lags a restore by a refresh, so keep the known one until it settles.
+                if (!PathBusy() && (DateTime.UtcNow - restoredUtc).TotalMilliseconds > 1000) prevMode = pf.CurrentMode;
                 modeRestored = false;
                 playing = false;
                 phase = "starting";
@@ -694,13 +725,22 @@ namespace RoomfillDash
             }
 
             Emit("speaker test started (" + layoutCh + " ch, " + lastBy + ")", Col.Cyan);
-            worker = new Thread((ThreadStart)delegate { RunStartAndPlay(myRun, prevMode); }) { IsBackground = true, Name = "RoomfillSpeakerTest" };
+            worker = new Thread((ThreadStart)delegate { RunStartAndPlay(myRun, prevMode, before); }) { IsBackground = true, Name = "RoomfillSpeakerTest" };
             worker.Start();
             return true;
         }
 
-        void RunStartAndPlay(int myRun, string origMode)
+        void RunStartAndPlay(int myRun, string origMode, Thread before)
         {
+            // Let an earlier run finish putting the mode back before switching it again.
+            if (before != null) { try { before.Join(); } catch { } }
+            while (Thread.VolatileRead(ref pendingRestores) > 0) Thread.Sleep(10);
+            lock (gate)
+            {
+                if (myRun != runGen || cancelRun) return;
+                switchedOff = false;
+                modeRestored = false;
+            }
             if (origMode != "off" && setMode != null)
             {
                 bool ok = false;
@@ -709,7 +749,7 @@ namespace RoomfillDash
                 {
                     if (myRun != runGen || cancelRun)
                     {
-                        if (ok) { switchedOff = true; RestoreModeLocked(origMode); }
+                        RestoreModeLocked(origMode);
                         return;
                     }
                     if (!ok)
@@ -718,6 +758,7 @@ namespace RoomfillDash
                         error = "failed to switch Roomfill to off before testing";
                         seq++;
                         Emit(error, Col.Red);
+                        QueueRestore(myRun, origMode);   // a timed-out switch may still have taken effect
                         return;
                     }
                     switchedOff = true;
@@ -725,7 +766,7 @@ namespace RoomfillDash
                 // Give Equalizer APO a short moment to pick up roomfill.txt
                 for (int i = 0; i < 15; i++)
                 {
-                    if (cancelRun) { FinishRestore(myRun, origMode); return; }
+                    if (cancelRun || myRun != runGen) { FinishRestore(myRun, origMode); return; }
                     Thread.Sleep(20);
                 }
             }
@@ -774,7 +815,7 @@ namespace RoomfillDash
                         {
                             switchedOff = false;
                             string restoreTo = prevMode;
-                            ThreadPool.QueueUserWorkItem(delegate { DoRestore(myRun, restoreTo); });
+                            QueueRestore(myRun, restoreTo);
                         }
                         return;
                     }
@@ -933,7 +974,7 @@ namespace RoomfillDash
                 Emit(analysis.Summary, analysis.OkCount == analysis.Total ? Col.Green : Col.Yellow);
                 if (needRestore)
                 {
-                    ThreadPool.QueueUserWorkItem(delegate { DoRestore(myRun, origMode); });
+                    QueueRestore(myRun, origMode);
                 }
                 return true;
             }
@@ -966,7 +1007,7 @@ namespace RoomfillDash
             Emit("speaker test aborted (" + (by ?? "tui") + ")", Col.Yellow);
             if (needRestore)
             {
-                ThreadPool.QueueUserWorkItem(delegate { DoRestore(myRun, origMode); });
+                QueueRestore(myRun, origMode);
             }
         }
 
@@ -992,8 +1033,10 @@ namespace RoomfillDash
             player.Stop();
             if (worker != null)
             {
-                try { worker.Join(500); } catch { }
+                // A run still switching to off restores the mode itself (up to 15 s each way).
+                try { worker.Join(32000); } catch { }
             }
+            for (int i = 0; i < 1600 && Thread.VolatileRead(ref pendingRestores) > 0; i++) Thread.Sleep(10);
             if (needRestore && setMode != null)
             {
                 try { setMode(origMode); } catch { }
@@ -1019,6 +1062,7 @@ namespace RoomfillDash
             {
                 try { setMode(origMode); } catch { }
                 modeRestored = true;
+                restoredUtc = DateTime.UtcNow;
                 seq++;
             }
         }
@@ -1030,6 +1074,7 @@ namespace RoomfillDash
             try { ok = setMode(origMode); } catch { ok = false; }
             lock (gate)
             {
+                restoredUtc = DateTime.UtcNow;
                 if (myRun == runGen)
                 {
                     modeRestored = ok;
@@ -1281,6 +1326,22 @@ namespace RoomfillDash
             ctrl.Abort("phone");
             WaitFor(delegate { return ctrl.Snapshot().ModeRestored; }, 2000);
             Check("spk: abort stops player & restores ai", st2 && mock.StopCalled && ctrl.Snapshot().Phase == "aborted" && modeCalls.LastOrDefault() == "ai", ref fail);
+
+            // 5b. Quit during the switch to off, or right after an abort: the mode is back before the process ends
+            foreach (bool abortFirst in new[] { false, true })
+            {
+                var qCalls = new List<string>();
+                var qc = new SpeakerTestController(
+                    delegate { return MakeCtx(true, true, "5.1 (0x60F) 48000 Hz", "ai"); },
+                    delegate(string m) { Thread.Sleep(700); lock (qCalls) qCalls.Add(m); return true; },
+                    null, new MockPlayer { WaitMs = 5000 }, "");
+                qc.Start("tui", out err, out code);
+                if (abortFirst) { WaitFor(delegate { return qc.Snapshot().Phase == "playing"; }, 3000); qc.Abort("tui"); }
+                else Thread.Sleep(50);
+                qc.AbortAndWait();
+                string qGot; lock (qCalls) qGot = string.Join(",", qCalls.ToArray());
+                Check("spk: quit " + (abortFirst ? "right after abort" : "during switch") + " restores ai", qGot == "off,ai" && !qc.Locked, ref fail);
+            }
 
             // 6. Silent rear analysis note mentions Windows speaker test caveat
             var silentAns = TestSignal.Analyze(
