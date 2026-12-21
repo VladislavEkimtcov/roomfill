@@ -10,6 +10,10 @@
 //   reads the stereo audio from shared memory and writes back a dialogue mask
 //   per bin. Dialogue is pulled to the centre and kept out of the rears. The
 //   audio thread never waits for it; stale or missing masks fade the AI out.
+// * Optional, off by default: "Boost" lifts dialogue up to 6 dB relative to the rest
+//   without raising the total power; "Night" holds back whatever is much louder
+//   than the dialogue. Both also act on real multichannel content, where the centre channel
+//   stands in for the dialogue. At 0 / 0 the audio is the same as without them.
 // * Safety: all state is initialised, non-finite input is zeroed, non-finite
 //   output resets the state, output is limited to -0.3 dBFS.
 #define WIN32_LEAN_AND_MEAN
@@ -72,9 +76,9 @@ struct Fft {
 };
 
 // ---------------------------------------------------------------- parameters
-enum { P_ENABLE, P_AI, P_CENTER, P_REAR, P_DIALOG, P_LFE, P_DELAY, P_SHARP, P_LAYOUT, P_SCENE, P_COUNT };
-static const char* kParamNames[P_COUNT] = { "Enable", "AI", "Center", "Rear", "DialogLock", "LFE", "RearDelay", "Sharpness", "Layout", "Scene" };
-static const float kParamDefaults[P_COUNT] = { 1.0f, 1.0f, 0.9f, 0.8f, 0.9f, 0.0f, 0.5f, 0.5f, 0.0f, 1.0f };
+enum { P_ENABLE, P_AI, P_CENTER, P_REAR, P_DIALOG, P_LFE, P_DELAY, P_SHARP, P_LAYOUT, P_SCENE, P_BOOST, P_NIGHT, P_COUNT };
+static const char* kParamNames[P_COUNT] = { "Enable", "AI", "Center", "Rear", "DialogLock", "LFE", "RearDelay", "Sharpness", "Layout", "Scene", "Boost", "Night" };
+static const float kParamDefaults[P_COUNT] = { 1.0f, 1.0f, 0.9f, 0.8f, 0.9f, 0.0f, 0.5f, 0.5f, 0.0f, 1.0f, 0.0f, 0.0f };
 static_assert(P_COUNT <= RF_NPARAMS, "param count");
 // Channel order (WAVEFORMATEXTENSIBLE): 5.1 0x60F/0x3F = FL FR C LFE SL SR; 7.1 0x63F = FL FR C LFE BL BR SL SR
 
@@ -86,6 +90,54 @@ struct Biquad {   // direct form I, lowpass
     }
     void reset() { x1 = x2 = y1 = y2 = 0; }
     float run(float x) { float y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x; y2 = y1; y1 = y; return y; }
+};
+
+// ---------------------------------------------------------------- dialogue boost + night mode
+static float dbToAmp(float db) { return powf(10.f, db * 0.05f); }
+
+// Broadband decisions once per hop; the caller applies them per bin (upmix) or per channel (real surround).
+struct Dynamics {
+    float eD = 0, eB = 0;            // smoothed energies: dialogue, everything else (mean squares)
+    float voiceDb = 0, restDb = 0;   // boost: gain on the dialogue, gain on the rest
+    float env = 0;                   // night: level of what may be held back (mean square)
+    float anchorDb = -24.f;          // night: how loud this programme's dialogue is
+    float anchorT = 0;               // seconds of dialogue heard so far
+    float nightDb = 0;               // night: gain, <= 0
+    int hold = 0;
+    void reset() { *this = Dynamics(); }
+    bool idle() const { return voiceDb == 0 && restDb == 0 && nightDb == 0; }
+
+    // dlg, rest: mean squares of this hop. loud: the part night mode may hold back.
+    // ref: level of what is probably dialogue; anchorW 0..1: how sure we are of that.
+    void step(float dlg, float rest, float loud, float ref, float anchorW, float boost, float night, float hopSec) {
+        // boost: the dialogue ends up 6 dB (at full) above where it was relative to the rest, total power unchanged:
+        // over loud effects the voice rises, over quiet ones they drop
+        eD += (dlg - eD) * 0.05f; eB += (rest - eB) * 0.05f;                 // ~200 ms
+        float v = 0, b = 0;
+        if (boost > 0 && eD > 1e-9f) {
+            b = 10.f * log10f((eD + eB) / (dbToAmp(12.f * boost) * eD + eB));
+            v = b + 6.f * boost;
+        }
+        glide(voiceDb, v, 0.08f); glide(restDb, b, 0.08f);
+        // night: anything well above the dialogue level comes down; dialogue itself is left alone
+        env = loud > env ? loud : env + (loud - env) * 0.05f;
+        if (ref > 1e-6f && anchorW > 0) {                                     // above -60 dBFS
+            anchorT = std::min(10.f, anchorT + anchorW * hopSec);
+            const float l = std::max(-40.f, std::min(-16.f, 10.f * log10f(ref)));
+            anchorDb += (l - anchorDb) * std::min(1.f, anchorW * hopSec / std::max(1.f, anchorT));
+        }
+        float n = 0;
+        if (night > 0 && env > 1e-9f) {
+            const float x = 10.f * log10f(env) - (anchorDb + 5.f), knee = 6.f;   // 5 dB above dialogue is fine
+            const float overDb = x <= -knee / 2 ? 0.f : x >= knee / 2 ? x : (x + knee / 2) * (x + knee / 2) / (2 * knee);
+            n = -std::min(24.f, overDb * 0.85f * night);                         // about 7:1 at full strength
+        }
+        if (n < nightDb) { nightDb += (n - nightDb) * 0.6f; hold = 30; }         // down within ~20 ms
+        else if (hold > 0) hold--;                                               // 300 ms hold
+        else { nightDb = std::min(n, nightDb + 12.f * hopSec); if (nightDb > -0.01f && n == 0) nightDb = 0; }   // back at 12 dB/s
+        if (!std::isfinite(voiceDb + restDb + nightDb + anchorDb + env + eD + eB)) reset();
+    }
+    static void glide(float& x, float to, float k) { x += (to - x) * k; if (to == 0 && fabsf(x) < 0.01f) x = 0; }
 };
 
 // ---------------------------------------------------------------- plugin
@@ -120,6 +172,8 @@ struct Roomfill {
     int silentHops = 0;
     float limG = 1.f;
     float nnW = 0.f;
+    Dynamics dyn;              // dialogue boost + night mode
+    float dryG[NCH];           // their gains on real multichannel content, as of the end of the last hop
     float sceneD[3] = { 0, 0, 0 };   // smoothed scene shifts actually applied (Center, Rear, DialogLock)
     int64_t frame = 0;
     int mode = RF_MODE_SILENT;
@@ -134,6 +188,9 @@ struct Roomfill {
     float mInRms[2] = { 0, 0 }, mInPk[2] = { 0, 0 }, mOutRms[NCH] = {}, mOutPk[NCH] = {};
     double mLL = 0, mRR = 0, mLR = 0;
     float mCentre = 0, mRear = 0, mDlg = 0;
+#ifdef RF_TEST_HOST
+    const float* testMask = nullptr;     // stands in for the sidecar
+#endif
     // scratch
     std::vector<cpx> zin, zout, tmp;
 
@@ -161,6 +218,7 @@ struct Roomfill {
         lfe1.lowpass(fs, 100.f, 0.7071f); lfe2.lowpass(fs, 100.f, 0.7071f); lfe1.reset(); lfe2.reset();
         pos = 0; mixW = 0; discreteHold = 0; silentHops = 0; limG = 1; nnW = 0;
         sceneD[0] = sceneD[1] = sceneD[2] = 0;
+        dyn.reset(); for (float& g : dryG) g = 1.f;
     }
 
     // ------------------------------------------------------------ shared memory
@@ -281,6 +339,9 @@ struct Roomfill {
                 }
             }
         }
+#ifdef RF_TEST_HOST
+        if (testMask) { mask = testMask; fresh = true; maskAge = 0; }
+#endif
         nnW += ((fresh ? 1.f : 0.f) - nnW) * (fresh ? 0.15f : 0.05f);
         // scene classifier shifts: follow slowly (~2 s), fall back to 0 when the sidecar is gone
         {
@@ -307,6 +368,10 @@ struct Roomfill {
         const float binHz = fs / N;
         static thread_local cpx FL[BINS], FR[BINS], CC[BINS], SL[BINS], SR[BINS];
         double dNum = 0, dDen = 0;
+        const float boost = params[P_BOOST], night = params[P_NIGHT];
+        const bool shaping = boost > 0 || night > 0;
+        static thread_local float dlgP[BINS];
+        double eVoice = 0, eAll = 0, eMidC = 0, eMid = 0;      // spectral energies for boost/night
         for (int k = 0; k < BINS; k++) {
             cpx Z = zout[k], Zc = std::conj(zout[(N - k) % N]);
             cpx XL = 0.5f * (Z + Zc);
@@ -347,7 +412,40 @@ struct Roomfill {
             float g = std::min(gaS[k], 0.95f), keep = sqrtf(1.f - g * g);
             FL[k] = keep * dL; FR[k] = keep * dR;
             SL[k] = g * dL;    SR[k] = g * dR;
+            if (shaping) {
+                dlgP[k] = s; eAll += eIn; eVoice += (double)s * cPow;
+                if (f >= 150.f && f <= 4000.f) { eMidC += cPow; eMid += eIn; }
+            }
         }
+
+        // --- dialogue boost + night mode
+        float dryTo[NCH]; for (float& g : dryTo) g = 1.f;
+        if (shaping && mode == RF_MODE_DISCRETE) {
+            // real surround: the centre channel stands in for the dialogue (no AI on this path)
+            double e[NCH] = {}, tot = 0;
+            for (int c = 0; c < nOut; c++) { for (int i = 0; i < HOP; i++) e[c] += (double)pending[c][i] * pending[c][i]; e[c] /= HOP; tot += e[c]; }
+            const float cShare = tot > 0 ? (float)(e[2] / tot) : 0.f;
+            dyn.step((float)e[2], (float)(tot - e[2]), (float)tot, (float)e[2], cShare > 0.5f ? cShare : 0.f, boost, night, HOP / fs);
+            for (int c = 0; c < nOut; c++) {
+                const float share = c == 2 ? 0.5f : c == 3 ? 1.5f : 1.f;       // night: centre half as much, LFE more
+                dryTo[c] = dbToAmp((c == 2 ? dyn.voiceDb : dyn.restDb) + share * dyn.nightDb);
+            }
+        } else if (shaping && mode == RF_MODE_UPMIX) {
+            const float ms = 4.f / ((float)N * N);                               // half spectrum -> mean square, L + R
+            const float dShare = dDen > 1e-12 ? (float)(dNum / dDen) : 0.f, cShare = eMid > 1e-12 ? (float)(eMidC / eMid) : 0.f;
+            const float aw = nnW > 0.5f ? (dShare > 0.4f ? dShare : 0.f) : (cShare > 0.5f ? 0.3f * cShare : 0.f);
+            dyn.step((float)eVoice * ms, (float)(eAll - eVoice) * ms, (float)(eAll - eVoice) * ms, (float)(nnW > 0.5f ? eVoice : eAll) * ms, aw, boost, night, HOP / fs);
+            if (!dyn.idle()) {
+                const float gV = dbToAmp(dyn.voiceDb), gR = dbToAmp(dyn.restDb), nLn = dyn.nightDb * 0.115129255f;
+                for (int k = 0; k < BINS; k++) {
+                    const float s = dlgP[k];
+                    float gn = nLn == 0 ? 1.f : expf(nLn * (1.f - 0.8f * s) * (k * binHz < 120.f ? 1.5f : 1.f));   // dialogue is spared, bass isn't
+                    CC[k] *= gn * (s * gV + (1.f - s) * gR);
+                    const float g = gn * gR;
+                    FL[k] *= g; FR[k] *= g; SL[k] *= g; SR[k] *= g;
+                }
+            }
+        } else dyn.step(0, 0, 0, 0, 0, 0, 0, HOP / fs);                             // let go smoothly
 
         // --- synthesis: three inverse FFTs of Hermitian pairs
         const float scale = 1.f / N;
@@ -395,15 +493,17 @@ struct Roomfill {
         const float step = 1.f / (0.05f * fs);                  // 50 ms crossfade
         bool bad = false;
         float minG = 1.f;
+        bool dryShaped = false;
+        for (int c = 0; c < NCH; c++) if (dryG[c] != 1.f || dryTo[c] != 1.f) dryShaped = true;
         for (int i = 0; i < HOP; i++) {
             mixW += std::max(-step, std::min(step, target - mixW));
             float o[NCH], peak = 0;
             for (int c = 0; c < NCH; c++) {
-                o[c] = mixW * up[c][i] + (1.f - mixW) * prevHop[c][i];
+                o[c] = mixW * up[c][i] + (1.f - mixW) * (dryShaped ? prevHop[c][i] * (dryG[c] + (dryTo[c] - dryG[c]) * (i + 1) / HOP) : prevHop[c][i]);
                 if (!std::isfinite(o[c])) bad = true;
                 peak = std::max(peak, fabsf(o[c]));
             }
-            if (mixW > 0.f) {                                    // limiter only when we are changing the signal
+            if (mixW > 0.f || dryShaped) {                                  // limiter only when we are changing the signal
                 const float thr = 0.966f;                        // -0.3 dBFS
                 float want = peak > thr ? thr / peak : 1.f;
                 limG = want < limG ? want : limG + (1.f - limG) * 0.0005f;
@@ -412,6 +512,7 @@ struct Roomfill {
             }
             for (int c = 0; c < NCH; c++) ready[c][i] = o[c];
         }
+        memcpy(dryG, dryTo, sizeof dryG);
         // --- meters
         {
             const float ar = 0.967f, pf = 0.99f;                   // ~300 ms RMS, ~9 dB/s peak fall
@@ -464,6 +565,7 @@ struct Roomfill {
             m->corr = den > 1e-12 ? (float)(mLR / den) : 0.f;
             m->centreShare = mCentre; m->rearShare = mRear; m->dialogue = mDlg;
             m->inChannels = (uint32_t)nch; m->mixW = mixW;
+            m->voiceDb = dyn.voiceDb; m->restDb = dyn.restDb; m->nightDb = dyn.nightDb; m->anchorDb = dyn.anchorDb;
             uint64_t now = GetTickCount64();
             m->beatMs = now;
             h->pluginBeatMs = now;

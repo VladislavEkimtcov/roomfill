@@ -14,6 +14,8 @@ Run it again at any time: it repairs whatever is missing. Every download is pinn
   .\Roomfill.ps1                      live dashboard once installed (signal path, meters, AI, mode keys); otherwise install
   .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos      install or repair (asks for admin)
   .\Roomfill.ps1 dashboard [-Once] | status | ai | dsp | off | toggle | surround | stereo
+  .\Roomfill.ps1 night on | off         night mode: loud effects come down, dialogue stays
+  .\Roomfill.ps1 boost 0 | 3 | 6        dialogue boost: voices up to 6 dB clearer over the rest
   .\Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
 
 https://github.com/VladislavEkimtcov/roomfill  (MIT)
@@ -21,8 +23,9 @@ https://github.com/VladislavEkimtcov/roomfill  (MIT)
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "setup-companion", "uninstall")]
+    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "night", "boost", "setup-companion", "uninstall")]
     [string]$Command = "",
+    [Parameter(Position = 1)][string]$Value = "",      # night on|off, boost 0..6 (dB)
     [string]$Device = "",
     [ValidateSet("auto", "7.1", "5.1")][string]$Layout = "auto",
     [ValidateSet("ai", "dsp", "off", "")][string]$Mode = "",
@@ -199,10 +202,22 @@ DialogLock 0.9
 LFE 0
 RearDelay 0.5
 Sharpness 0.5
+Boost 0
+Night 0
 "@, [Text.Encoding]::ASCII)
         & icacls $t /grant "*S-1-5-32-545:(M)" | Out-Null
     }
-    ((Get-Content $t) | Where-Object { $_ -notmatch '^\s*(#|$)' }) -join ' '
+    # the plugin reports its parameter names cut to 8 characters (VST2) and Equalizer APO only matches those;
+    # "companion = on" and the like are not for the plugin
+    ((Get-Content $t) | ForEach-Object { if ($_ -match '^\s*([A-Za-z]+)\s+([0-9.]+)\s*$') { $Matches[1].Substring(0, [Math]::Min(8, $Matches[1].Length)) + " " + $Matches[2] } }) -join ' '
+}
+function Set-Tuning([string]$key, [double]$v) {
+    $null = Get-Tuning                                       # creates the file if it is missing
+    $t = Join-Path $Data "tuning.txt"
+    $line = $key + " " + $v.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $rx = "^\s*$key\s+[0-9.]+\s*$"; $old = @(Get-Content $t)
+    $new = if ($old -match $rx) { @($old -replace $rx, $line) } else { $old + $line }
+    [IO.File]::WriteAllLines($t, [string[]]$new)
 }
 
 function Get-RoomfillMode {
@@ -217,6 +232,7 @@ function Set-RoomfillMode([string]$m) {
     $eq = Get-EqDir; if (-not $eq) { throw "Equalizer APO is not installed: run .\Roomfill.ps1 install" }
     $inc = Join-Path $eq "config\roomfill.txt"
     $dll = Join-Path $eq "VSTPlugins\Roomfill\Roomfill.dll"
+    if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "Roomfill.staged.dll"))) { $dll = Join-Path $PSScriptRoot "Roomfill.staged.dll" }     # try an unreleased plugin without installing it
     $t = Get-Tuning
     $body = "# mode=$m  (Roomfill.ps1, $(Get-Date -Format s))`r`n"
     if ($m -eq "ai" -or $m -eq "dsp") {
@@ -280,6 +296,19 @@ function Switch-Mode([string]$new) {
     }
     "mode $cur -> $new"
 }
+function Set-Extra([string]$what, [string]$value) {
+    if ($what -eq "night") {
+        $v = switch ($value) { "on" { 1.0 } "off" { 0.0 } default { throw "night on or night off" } }
+        Set-Tuning "Night" $v; $msg = "night mode $value"
+    } else {
+        $db = 0.0
+        if (-not [double]::TryParse($value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$db) -or $db -lt 0 -or $db -gt 6) { throw "boost 0 to 6 (dB)" }
+        Set-Tuning "Boost" ($db / 6); $msg = if ($db -gt 0) { "dialogue boost +$value dB" } else { "dialogue boost off" }
+    }
+    $cur = Get-RoomfillMode
+    if ($cur -in "ai", "dsp") { $null = Set-RoomfillMode $cur } elseif ($cur -eq "off") { $msg += " (works once the upmix is on)" } else { $msg += " (needs the Roomfill plugin)" }
+    $msg
+}
 function Get-ConfValue([string]$key, [string]$default) {
     if (Test-Path $Conf) {
         $l = Get-Content $Conf | Where-Object { $_ -match "^\s*$key\s*=" } | Select-Object -First 1
@@ -329,6 +358,7 @@ if (-not $Command) { $Command = if (Test-Path (Join-Path $Root "RoomfillKeeper.e
 if ($Command -eq "dashboard") { Show-Dashboard; return }
 if ($Command -eq "status") { Show-Status; return }
 if ($Command -in "ai", "dsp", "off", "toggle") { $m = Switch-Mode $Command; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; Start-Sleep -Milliseconds 1500; Show-Status; return }
+if ($Command -in "night", "boost") { $m = Set-Extra $Command $Value; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
 if ($Command -in "surround", "stereo") { $m = Set-Layout $(if ($Command -eq "stereo") { "stereo" } else { "auto" }); if ($Quiet) { return $m }; Say $m Green; Start-Sleep 4; Show-Status; return }
 
 # ------------------------------------------------------------------------------------------ elevate

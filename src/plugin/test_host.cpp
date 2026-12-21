@@ -83,16 +83,37 @@ static void writeWav(const char* path, const Buf& b, int sr) {
     fclose(f);
 }
 
+// noise limited to lo..hi Hz, with a 4 Hz syllable-like swell when speech is true; rms is the overall level
+static void band(std::vector<float>& x, std::mt19937& g, float lo, float hi, float rms, bool speech, int from = 0, int to = -1) {
+    if (to < 0) to = (int)x.size();
+    std::normal_distribution<float> d(0, 1); Biquad a, b, c, e; a.lowpass(48000, hi, 0.7f); b.lowpass(48000, hi, 0.7f); c.lowpass(48000, lo, 0.7f); e.lowpass(48000, lo, 0.7f);
+    std::vector<float> y(to - from); double en = 0;
+    for (size_t i = 0; i < y.size(); i++) {
+        float v = b.run(a.run(d(g))); v -= e.run(c.run(v));
+        if (speech) v *= 0.3f + 0.7f * (0.5f - 0.5f * cosf(2 * PI_F * 4 * i / 48000.f));
+        y[i] = v; en += (double)v * v;
+    }
+    float s = rms / (float)sqrt(en / y.size());
+    for (size_t i = 0; i < y.size(); i++) x[from + i] += y[i] * s;
+}
+// power in dB of one channel (or all: ch < 0) over a..b seconds
+static double lvl(const Buf& b, int ch, double t0, double t1) {
+    double e = 0; int a = (int)(t0 * 48000), z = std::min((int)b[0].size(), (int)(t1 * 48000));
+    for (int c = 0; c < (int)b.size(); c++) if (ch < 0 || c == ch) for (int i = a; i < z; i++) e += (double)b[c][i] * b[c][i];
+    return db(e / (z - a));
+}
+
 int main(int argc, char** argv) {
     const int SR = 48000;
     std::mt19937 g(1234);
 
-    // --wav in out [ai]: process a file (for listening / sidecar end-to-end tests)
+    // --wav in out [ai|dsp [Boost 1] [Night 1] ...]: process a file (for listening / sidecar end-to-end tests)
     if (argc >= 4 && std::string(argv[1]) == "--wav") {
         Buf in; int sr;
         if (!readWav(argv[2], in, sr)) { printf("cannot read %s\n", argv[2]); return 2; }
         Roomfill r; r.fs = (float)sr; r.resetState();
         r.params[P_AI] = (argc >= 5 && std::string(argv[4]) == "ai") ? 1.f : 0.f;
+        for (int a = 5; a + 1 < argc; a += 2) for (int p = 0; p < P_COUNT; p++) if (std::string(argv[a]) == kParamNames[p]) r.params[p] = (float)atof(argv[a + 1]);
         bool realtime = r.params[P_AI] > 0.5f;   // pace like a sound card so the sidecar keeps up
         int n = (int)in[0].size();
         Buf inn = in; inn.resize(NCH, std::vector<float>(n, 0.f));
@@ -216,6 +237,82 @@ int main(int argc, char** argv) {
         Buf s51 = make(2, LEN); pinkish(s51[0], g, 0.15f); pinkish(s51[1], g, 0.15f);
         Roomfill r3; r3.params[P_AI] = 0; Buf o3 = run(r3, s51);
         CHECK(energy(o3[6]) == 0 && energy(o3[7]) == 0, "5.1 layout leaves channels 7-8 silent");
+    }
+
+    printf("== dialogue boost and night mode\n");
+    {
+        const double LAG = N / 48000.0;
+        std::vector<float> speechMask(BINS, 0.f); for (int k = 6; k <= 70; k++) speechMask[k] = 1.f;      // 300..3500 Hz
+        // stereo film: a centred voice, plus ambience that is only below or above the voice band so both can be measured
+        const int L10 = SR * 10;
+        Buf voice = make(1, L10), in = make(2, L10); band(voice[0], g, 400, 3000, 0.03f, true);
+        for (int c = 0; c < 2; c++) { in[c] = voice[0]; band(in[c], g, 6000, 9000, 0.03f, false); }
+        auto runAi = [&](const Buf& x, float boost, float night, bool ai) {
+            Roomfill* r = new Roomfill(); r->params[P_AI] = 0; r->params[P_BOOST] = boost; r->params[P_NIGHT] = night; if (ai) r->testMask = speechMask.data();
+            Buf o = run(*r, x); delete r; return o; };
+        auto split2 = [&](const Buf& o, double a, double b, double& lo, double& hi) {      // power in 300..3500 Hz and 5.5..10 kHz, all channels
+            double el = 0, eh = 0; Fft f; f.init(N); std::vector<cpx> x(N), X(N);
+            for (auto& ch : o) for (int i = (int)(a * SR); i + N <= (int)(b * SR); i += N) {
+                for (int n = 0; n < N; n++) x[n] = ch[i + n] * (0.5f - 0.5f * cosf(2 * PI_F * n / N));
+                f.forward(x.data(), X.data());
+                for (int k = 6; k <= 70; k++) el += std::norm(X[k]);
+                for (int k = 110; k <= 200; k++) eh += std::norm(X[k]);
+            }
+            lo = db(el); hi = db(eh); };
+        double v0, a0, v6, a6, v3, a3, vn, an;
+        Buf o0 = runAi(in, 0, 0, true), o6 = runAi(in, 1, 0, true), o3 = runAi(in, 0.5f, 0, true), oN = runAi(in, 1, 0, false), oN0 = runAi(in, 0, 0, false);
+        split2(o0, 3, 10, v0, a0); split2(o6, 3, 10, v6, a6); split2(o3, 3, 10, v3, a3); split2(oN, 3, 10, vn, an);
+        printf("      boost +3: voice %+.1f, rest %+.1f dB   +6: voice %+.1f, rest %+.1f dB\n", v3 - v0, a3 - a0, v6 - v0, a6 - a0);
+        CHECK((v6 - a6) - (v0 - a0) > 5 && (v3 - a3) - (v0 - a0) > 2.5 && v6 > v0 + 0.5, "AI upmix: +6 lifts the voice %.1f dB over the rest, +3 lifts it %.1f dB", (v6 - a6) - (v0 - a0), (v3 - a3) - (v0 - a0));
+        double t0 = lvl(o0, -1, 3, 10), t6 = lvl(o6, -1, 3, 10);
+        CHECK(t6 - t0 < 0.3 && t6 - t0 > -2, "boost is paid for: total %+.2f dB", t6 - t0);
+        double md = 0; for (int c = 0; c < NCH; c++) for (int i = 0; i < L10; i++) md = std::max(md, (double)fabsf(oN[c][i] - oN0[c][i]));
+        CHECK(md < 1e-5, "without the AI, boost leaves stereo content alone (max diff %.1g)", md);
+
+        // night, stereo: 6 s of dialogue, a 1.5 s explosion 20 dB louder, then dialogue again
+        Buf film = make(2, L10); Buf boom = make(2, L10), talk = make(1, L10);
+        band(talk[0], g, 400, 3000, 0.03f, true); talk[0].resize(L10);
+        for (int i = 6 * SR; i < (int)(7.5 * SR); i++) talk[0][i] = 0;
+        for (int c = 0; c < 2; c++) band(boom[c], g, 5, 300, 0.3f, false, 6 * SR, (int)(7.5 * SR));
+        for (int c = 0; c < 2; c++) for (int i = 0; i < L10; i++) film[c][i] = talk[0][i] + boom[c][i];
+        for (int ai = 1; ai >= 0; ai--) {
+            Buf d = runAi(film, 0, 0, ai), n = runAi(film, 0, 1, ai), h = runAi(film, 0, 0.5f, ai);
+            double dTalk = lvl(n, -1, 2, 5.9) - lvl(d, -1, 2, 5.9), dBoom = lvl(n, -1, 6.05 + LAG, 7.5) - lvl(d, -1, 6.05 + LAG, 7.5), dHalf = lvl(h, -1, 6.05 + LAG, 7.5) - lvl(d, -1, 6.05 + LAG, 7.5);
+            double on = -99; for (double t = 6.0; t < 6.05; t += 0.005) on = std::max(on, lvl(n, -1, t + LAG, t + LAG + 0.005)); on -= lvl(d, -1, 6.05 + LAG, 7.5);
+            double back = lvl(n, -1, 9.2, 10) - lvl(d, -1, 9.2, 10);
+            printf("      %s: talk %+.1f, explosion %+.1f (half strength %+.1f), loudest 5 ms at its start %+.1f, talk 1.7 s later %+.1f dB\n", ai ? "with AI" : "no AI  ", dTalk, dBoom, dHalf, on, back);
+            CHECK(fabs(dTalk) < 1 && dBoom < -8 && dHalf < -4 && dHalf > dBoom && on < 0 && back > -1, "night (%s): the explosion comes down, the talking doesn't", ai ? "AI" : "no AI");
+        }
+
+        // real 5.1: voice in C, explosion everywhere
+        Buf ds = make(NCH, L10); ds[2] = talk[0];
+        for (int c : { 0, 1, 4, 5 }) { band(ds[c], g, 100, 8000, 0.01f, false); for (int i = 0; i < L10; i++) ds[c][i] += boom[c & 1][i] * 0.6f; }
+        for (int i = 0; i < L10; i++) { ds[2][i] += boom[0][i] * 0.6f; ds[3][i] = boom[1][i]; }
+        Buf p0 = runAi(ds, 0, 0, false), p1 = runAi(ds, 1, 0, false), pn = runAi(ds, 0, 1, false);
+        bool exact = true; for (int c = 0; c < NCH; c++) for (int i = N; i < L10; i++) if (p0[c][i] != ds[c][i - N]) exact = false;
+        CHECK(exact, "real 5.1 stays bit-exact with both off");
+        double dc = lvl(p1, 2, 3, 5.9) - lvl(p0, 2, 3, 5.9), df = lvl(p1, 0, 3, 5.9) - lvl(p0, 0, 3, 5.9), dt = lvl(p1, -1, 3, 5.9) - lvl(p0, -1, 3, 5.9);
+        CHECK(dc - df > 5 && dt < 0.3, "real 5.1, boost: centre %+.1f, fronts %+.1f, total %+.1f dB", dc, df, dt);
+        double nt = lvl(pn, 2, 2, 5.9) - lvl(p0, 2, 2, 5.9), nf = lvl(pn, 0, 6.05, 7.5) - lvl(p0, 0, 6.05, 7.5), nl = lvl(pn, 3, 6.05, 7.5) - lvl(p0, 3, 6.05, 7.5), nc = lvl(pn, 2, 6.05, 7.5) - lvl(p0, 2, 6.05, 7.5);
+        CHECK(fabs(nt) < 1 && nf < -8 && nl < nf && nc > nf, "real 5.1, night: talk %+.1f; explosion fronts %+.1f, sub %+.1f, centre %+.1f dB", nt, nf, nl, nc);
+
+        // turned on and off again while playing: exact again, no step
+        Roomfill* sw = new Roomfill(); sw->params[P_AI] = 0; sw->params[P_BOOST] = 1; sw->params[P_NIGHT] = 1; run(*sw, ds);
+        sw->params[P_BOOST] = 0; sw->params[P_NIGHT] = 0; run(*sw, ds); Buf again = run(*sw, ds); delete sw;
+        exact = true; for (int c = 0; c < NCH; c++) for (int i = SR; i < L10; i++) if (again[c][i] != ds[c][i - N]) exact = false;
+        CHECK(exact, "switched off again: real 5.1 is bit-exact again");
+
+        // hard cases: both on, far over full scale, NaN burst, random block sizes
+        bool fine = true; double pk = 0;
+        for (int disc = 0; disc < 2; disc++) {
+            Buf x = make(NCH, LEN); for (int c = 0; c < (disc ? 6 : 2); c++) { pinkish(x[c], g, 3.0f); for (int i = SR; i < SR + 50; i++) x[c][i] = c ? INFINITY : NAN; }
+            Roomfill* r = new Roomfill(); r->params[P_AI] = 0; r->params[P_BOOST] = r->params[P_NIGHT] = 1; if (!disc) r->testMask = speechMask.data();
+            Buf o = run(*r, x, &g); delete r; fine = fine && allFinite(o); pk = std::max(pk, peakOf(o));
+        }
+        CHECK(fine && pk <= 1.0, "both on, 10 dB over full scale plus NaN/Inf: finite, peak %.3f", pk);
+        auto c0 = std::chrono::high_resolution_clock::now(); runAi(film, 1, 1, true); auto c1 = std::chrono::high_resolution_clock::now(); runAi(film, 0, 0, true); auto c2 = std::chrono::high_resolution_clock::now();
+        double on = std::chrono::duration<double, std::milli>(c1 - c0).count(), off = std::chrono::duration<double, std::milli>(c2 - c1).count();
+        CHECK(on < 1000, "both on cost %.1f%% of one core (off: %.1f%%)", on / 100, off / 100);
     }
 
     printf("== robustness\n");

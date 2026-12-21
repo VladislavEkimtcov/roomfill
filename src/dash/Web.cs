@@ -231,7 +231,7 @@ namespace RoomfillDash
         RoomProbeController roomProbe;
         AbTestController abTest;
 
-        static readonly string[] AllowedCmds = { "ai", "dsp", "off", "toggle", "surround", "stereo", "output_tv" };
+        static readonly string[] AllowedCmds = { "ai", "dsp", "off", "toggle", "surround", "stereo", "output_tv", "night_on", "night_off", "boost_off", "boost_low", "boost_high" };
 
         public WebRouter(string token)
         {
@@ -674,6 +674,11 @@ namespace RoomfillDash
                 case "toggle": return "mode toggle";
                 case "surround": return "layout -> surround";
                 case "stereo": return "layout -> stereo";
+                case "night_on": return "night mode on";
+                case "night_off": return "night mode off";
+                case "boost_off": return "voices: normal";
+                case "boost_low": return "voices +3 dB";
+                case "boost_high": return "voices +6 dB";
                 case "output_tv": return "output -> TV";
                 default: return cmd;
             }
@@ -905,6 +910,7 @@ namespace RoomfillDash
 
             sb.Append(",\"roomActive\":").Append(room != null && room.Active ? "true" : "false")
               .Append(",\"roomPhase\":").Append(Esc(room != null ? room.Phase : "idle"));
+            sb.Append(",\"night\":").Append(Num(c.Night)).Append(",\"boost\":").Append(Num(c.Boost)).Append(",\"nightDb\":").Append(Num(live ? shm.NightDb : 0));
             sb.Append(",\"abActive\":").Append(abActive ? "true" : "false");
 
             sb.Append('}');
@@ -1310,6 +1316,16 @@ namespace RoomfillDash
             "<button id='b-off' class='btn' onclick=\"send('off')\">Original stereo</button>" +
             "<button id='b-tog' class='btn' onclick=\"send('toggle')\">Toggle</button>" +
             "</div></div>" +
+            "<div class='card'><div class='h'><span>NIGHT MODE</span><span id='curNight'></span></div>" +
+            "<div class='btns'>" +
+            "<button id='b-n0' class='btn' onclick=\"send('night_off')\">Off</button>" +
+            "<button id='b-n1' class='btn' onclick=\"send('night_on')\">On: tame loud effects</button>" +
+            "</div><div class='h' style='margin-top:14px'><span>VOICES</span></div>" +
+            "<div class='btns'>" +
+            "<button id='b-v0' class='btn wide' onclick=\"send('boost_off')\">Normal</button>" +
+            "<button id='b-v1' class='btn' onclick=\"send('boost_low')\">Clearer (+3 dB)</button>" +
+            "<button id='b-v2' class='btn' onclick=\"send('boost_high')\">Clearest (+6 dB)</button>" +
+            "</div></div>" +
             "<div class='card'><div class='h'><span>OUTPUT</span><span id='curLay'></span></div>" +
             "<div class='btns'>" +
             "<button id='b-sur' class='btn' onclick=\"send('surround')\">Layout: surround</button>" +
@@ -1363,6 +1379,8 @@ namespace RoomfillDash
             "$('b-ai').className='btn'+(d.mode==='ai'?' on':'');$('b-ai').disabled=!d.aiInstalled;" +
             "$('b-dsp').className='btn'+(d.mode==='dsp'?' on':'');$('b-off').className='btn'+(d.mode==='off'?' on':'');" +
             "$('b-sur').className='btn'+(d.layout!=='stereo'?' on':'');$('b-ste').className='btn'+(d.layout==='stereo'?' on':'');" +
+            "$('b-n0').className='btn'+(!d.night?' on':'');$('b-n1').className='btn'+(d.night?' on':'');$('b-v0').className='btn wide'+(d.boost<0.25?' on':'');$('b-v1').className='btn'+(d.boost>=0.25&&d.boost<0.75?' on':'');$('b-v2').className='btn'+(d.boost>=0.75?' on':'');" +
+            "$('curNight').textContent=(d.night||d.boost)&&d.mode==='off'?'waits for the upmix':d.nightDb<-0.5?'holding back '+(-d.nightDb).toFixed(0)+' dB':'';" +
             "$('b-tv').disabled=!(d.target&&d.target.active);" +
             "if(d.testActive&&curTab!=='test'){$('tban').className='banner';}else if(!d.testActive){$('tban').className='banner hide';}" +
             "$('aban').className=d.abActive&&curTab!=='ab'?'banner':'banner hide';" +
@@ -1645,13 +1663,17 @@ namespace RoomfillDash
             r.ClientSummary(t0.AddSeconds(12), out count, out lastSec);
             Check("web: client summary tracks phone", count == 1 && lastSec == 2, ref fail);
 
+            while (r.DequeueCommand() != null) { }
+            int fine = 0; foreach (string nc in new[] { "night_on", "night_off", "boost_off", "boost_low", "boost_high" }) { res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, "{\"cmd\":\"" + nc + "\"}", "10.0.0.20", t0.AddSeconds(100 + 2 * fine)); var nq = r.DequeueCommand(); if (res.Status == 200 && nq != null && nq.Item1 == nc) fine++; }
+            Check("web: night mode and voices commands queued", fine == 5, ref fail);
+
             // 12. JSON escape & state serialization
             string esc = Json.Esc("a\"b\\c\nd");
             Check("web: json escape", esc == "\"a\\\"b\\\\c\\nd\"", ref fail);
             var c = new Ctx { K = new KeeperInfo { Format = "5.1 (0x60F) 48000 Hz", Present = true, Hooked = true, HookKnown = true }, Mode = "ai", Layout = "auto", Version = "0.3.0", AiInstalled = true };
             var d = Dashboard.Diagnose(c);
             string j = Json.BuildState(c, d, new List<Tuple<string, string, Col>>(), new WebInfo { Running = true, ConnectedPhones = 1 });
-            Check("web: state json well-formed fields", j.Contains("\"ok\":true") && j.Contains("\"mode\":\"ai\"") && j.Contains("\"stages\":[") && j.Contains("\"connectedPhones\":1"), ref fail);
+            Check("web: state json well-formed fields", j.Contains("\"ok\":true") && j.Contains("\"mode\":\"ai\"") && j.Contains("\"stages\":[") && j.Contains("\"connectedPhones\":1") && j.Contains("\"night\":0,\"boost\":0,\"nightDb\":0"), ref fail);
 
             // 13. WebPage is pure ASCII
             bool ascii = true;

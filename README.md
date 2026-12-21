@@ -2,7 +2,7 @@
 
 One PowerShell script that gives a Windows PC proper surround on an HDMI soundbar or AV receiver, and keeps it that way.
 
-- **Real 5.1 / 7.1 passes through untouched.** VLC, games and discs get the layout they ask for, bit for bit.
+- **Real 5.1 / 7.1 passes through untouched.** VLC, games and discs get the layout they ask for, bit for bit (unless you switch on night mode or voices).
 - **Stereo becomes 5.1 or 7.1** inside the Windows audio engine, for every app (browser, Spotify, Steam). The centre comes from in-phase, centre-panned content. The surrounds get the ambience (inter-channel incoherence), delayed for precedence. Power is preserved per bin.
 - **AI on the GPU, optional:** works on any DirectX 12 card through DirectML, even a GT 1030.
   - **DeepFilterNet3** marks where dialogue is, frame by frame. Dialogue is pulled into the centre and kept out of the surrounds.
@@ -65,7 +65,7 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
 ── EVENTS ─────────────────────────────────────────────────────────────────────────────────────────────────
   09:46:23  TV format -> 5.1 (0x60F) 48000 Hz
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
- MODES  [1] surround upmix   [2] original stereo   [Space] switch   [A] AI on/off
+ MODES  [1] surround upmix  [2] original stereo  [Space] switch  [A] AI on/off  [N] night  [V] voices
  TOOLS  [L] output stereo   [O] send Windows to TV   [E] tuning   [G] logs   [R] repair   [Q] quit
 
 
@@ -88,6 +88,8 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
 - **Resources:** the AI process's CPU, RAM and GPU time; the PC's CPU, GPU, VRAM and temperature; and the yield guard.
 - **Events:** the last few changes, such as mode switches, the AI yielding, scene changes, apps starting, or the output changing.
 
+**Night mode and voices (`[N]`, `[V]`, or the phone's Modes tab; both off by default):** night mode holds back whatever is much louder than the dialogue, so an explosion comes down by 10 dB or more while the talking stays where it is. Voices lifts dialogue 3 or 6 dB relative to everything else without making the total louder. In stereo, voices needs the AI, which finds the speech; for real 5.1/7.1 the centre channel stands in for it, so both also work on films that otherwise pass through untouched. Neither works in original stereo mode, where the plugin isn't loaded.
+
 **Blind A/B test (`[B]`, or the A/B tab on the phone):** play something in stereo and find out whether you really prefer the original, the upmix, or the upmix with AI. Roomfill first makes them equally loud on what is playing (about 20 seconds), then hides two of them behind A and B, nine times. Neither screen shows which is which until the end, when you get the votes per pair and whether they could be chance. Votes are kept in `C:\ProgramData\Roomfill\ab.csv`. Your mode comes back when the test ends; if the dashboard was killed, it comes back at the next start.
 
 `1` / `2` / `Space` switch between the two modes. **Surround upmix** spreads stereo over 5.1/7.1, with the AI if it's installed; **original stereo** plays on front left/right only. `A` keeps the upmix and turns the AI on or off. `L` flips the output to stereo (for example, headphones gaming) and back. `O` makes the TV the Windows output. `E` opens the tuning, `G` the logs, `R` runs a repair. The same things work as commands:
@@ -97,6 +99,8 @@ Roomfill.ps1 dashboard -Once # one frame as plain text, for logs or ssh
 Roomfill.ps1 status          # plain text: what is running, what the sink accepts, current scene
 Roomfill.ps1 ai | dsp | off  # AI upmix / plain upmix / no upmix (real surround always passes)
 Roomfill.ps1 toggle          # off <-> ai   (desktop: "Roomfill toggle")
+Roomfill.ps1 night on | off  # tame loud effects
+Roomfill.ps1 boost 0 | 3 | 6 # voices, dB over the rest
 Roomfill.ps1 stereo          # e.g. for headphones gaming; "surround" goes back
 Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
 ```
@@ -111,6 +115,10 @@ The script lives in `C:\Program Files\Roomfill\Roomfill.ps1` after install. Tuni
 | `LFE` | extra sub feed; receivers already bass-manage | 0 |
 | `RearDelay` | 0..24 ms surround delay | 0.5 = 12 ms |
 | `Sharpness` | higher = only tightly centred content goes to the centre | 0.5 |
+| `Boost` | voices over the rest: 1 = 6 dB (`[V]` sets it) | 0 |
+| `Night` | night mode strength (`[N]` sets 0 or 1) | 0 |
+
+Up to 0.3.0, `DialogLock`, `RearDelay` and `Sharpness` never reached the plugin and always ran at their defaults (it reports parameter names cut to 8 characters and Equalizer APO didn't match them). They work now, so check those lines if you changed them.
 
 ## What it installs
 
@@ -177,10 +185,11 @@ src/dash/        Dash.cs          the dashboard (--once, --selftest: diagnosis c
                  Dialogue.cs      the dialogue view ([D]): spectrogram of the input, tinted where the AI hears speech
                  AbTest.cs        the blind A/B test ([B] and the phone's A/B tab)
 src/Roomfill.template.ps1         installer/toggle; tools/bundle.py splices the sources in -> Roomfill.ps1
+tools/heights/   can this PC reach the height speakers? edid.ps1 (what the sink says), heights.cpp (what Windows and the driver do); not in the release
 tests/           test material and checks (speech mix with ground truth, masks, provider parity, yield, scenes)
 ```
 
-`src\plugin\build.cmd && src\plugin\build\test_host.exe src\plugin\build\Roomfill.dll` runs the offline suite: FFT, bit-exact passthrough, upmix shares, power, limiter, NaN, block sizes, determinism, 7.1, DLL ABI. A release is built like this:
+`src\plugin\build.cmd && src\plugin\build\test_host.exe src\plugin\build\Roomfill.dll` runs the offline suite: FFT, bit-exact passthrough, upmix shares, power, limiter, night mode and dialogue boost, NaN, block sizes, determinism, 7.1, DLL ABI. To try an unreleased plugin without installing it, put it next to the script as `Roomfill.staged.dll`; mode changes made with that script use it. A release is built like this:
 
 1. Build the DLL.
 2. `python3 tools/bundle.py <version> <dll sha256>`.

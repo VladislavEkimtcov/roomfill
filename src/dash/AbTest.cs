@@ -222,6 +222,7 @@ namespace RoomfillDash
             if (s != null) playing = s.Process; else issues.Add("nothing is playing on the TV: start a film or music first (in stereo)");
             var shm = c.Shm;
             if (shm != null && shm.PluginFresh && shm.Mode == 2) issues.Add("this is real surround: Roomfill passes it through, so all modes sound the same. Play something in stereo");
+            if (c.Night > 0 || c.Boost > 0) issues.Add("night mode or voices are on: turn them off first, they would change what you compare");
             if (c.K != null && c.K.HookKnown && !c.K.Hooked) issues.Add("the TV output is not hooked into the audio engine: [R] repair");
             return issues;
         }
@@ -696,6 +697,7 @@ namespace RoomfillDash
                 r.PluginMode = 1; Check(r.Hear() && r.T.Vote("none", 0, "tui", out err, out code) && r.T.Snapshot().Index == 1, "the repeat counts", err);
             }
             using (var r = new Rig("speaker test is running")) Check(!r.T.Start("phone", out err, out code) && code == 409 && r.Text() == Rig.Original, "won't start over another test", err);
+            using (var r = new Rig()) { r.C.Night = 1; Check(!r.T.Start("tui", out err, out code) && err.Contains("night mode or voices"), "won't start with night mode on", err); }
             using (var r = new Rig()) { r.C.Au.Sessions.Clear(); Check(!r.T.Start("tui", out err, out code) && err.Contains("nothing is playing"), "won't start in silence", err); }
             using (var r = new Rig("", false)) Check(r.Go() && r.T.Snapshot().Total == 8, "without the AI: 8 trials, original vs DSP");
             using (var r = new Rig())

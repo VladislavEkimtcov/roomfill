@@ -86,6 +86,10 @@ struct RfMeters {
     uint32_t inChannels;   // 352  channels of the mix the plugin is handed
     float mixW;            // 356  0 dry .. 1 upmixed (50 ms crossfade)
     uint64_t beatMs;       // 360
+    float voiceDb;         // 368  dialogue boost: gain on the dialogue right now (dB)
+    float restDb;          // 372  ... and on everything else (<= 0)
+    float nightDb;         // 376  night mode: gain on what is too loud (<= 0)
+    float anchorDb;        // 380  ... the dialogue level it measures against (dBFS)
 };
 #define RF_OFF_METERS 256
 

@@ -14,6 +14,8 @@ Run it again at any time: it repairs whatever is missing. Every download is pinn
   .\Roomfill.ps1                      live dashboard once installed (signal path, meters, AI, mode keys); otherwise install
   .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos      install or repair (asks for admin)
   .\Roomfill.ps1 dashboard [-Once] | status | ai | dsp | off | toggle | surround | stereo
+  .\Roomfill.ps1 night on | off         night mode: loud effects come down, dialogue stays
+  .\Roomfill.ps1 boost 0 | 3 | 6        dialogue boost: voices up to 6 dB clearer over the rest
   .\Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
 
 https://github.com/VladislavEkimtcov/roomfill  (MIT)
@@ -21,8 +23,9 @@ https://github.com/VladislavEkimtcov/roomfill  (MIT)
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "setup-companion", "uninstall")]
+    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "night", "boost", "setup-companion", "uninstall")]
     [string]$Command = "",
+    [Parameter(Position = 1)][string]$Value = "",      # night on|off, boost 0..6 (dB)
     [string]$Device = "",
     [ValidateSet("auto", "7.1", "5.1")][string]$Layout = "auto",
     [ValidateSet("ai", "dsp", "off", "")][string]$Mode = "",
@@ -42,11 +45,11 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ------------------------------------------------------------------------------------------ pins
-$Version = "0.3.0"
+$Version = "0.4.0"
 $Rel = "https://github.com/VladislavEkimtcov/roomfill/releases/download/v$Version"
 $Pins = @{
     EqualizerAPO = @{ Url = "https://sourceforge.net/projects/equalizerapo/files/1.4.2/EqualizerAPO-x64-1.4.2.exe/download"; Sha = "7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA501F0AE055AFA"; File = "EqualizerAPO-x64-1.4.2.exe" }
-    Plugin       = @{ Url = "$Rel/Roomfill.dll"; Sha = "EC0E0AB3A11CD065F93F37CD5958581B83B686A89BEA667C11E926BE6879CDEE"; File = "Roomfill.dll" }
+    Plugin       = @{ Url = "$Rel/Roomfill.dll"; Sha = "0EE1B46C4FBCB09AC86E5E264C9CF543A9888F203621DE74BEA8B5284DA7CD85"; File = "Roomfill.dll" }
     Uv           = @{ Url = "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip"; Sha = "4599E5FCAB7F4EB1C1524C2EAD0A95F825971B5D32015CDC22477193B4B7E27F"; File = "uv-0.14.0.zip" }
     Dfn3         = @{ Url = "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/84d57ec2c08fe08e68a13fb32a58cd7092060a0f/models/DeepFilterNet3_onnx.tar.gz"; Sha = "C94D91F70911001C946E0FABB4AA9ADC37045F45A03B56008CB0C8244CB63616"; File = "DeepFilterNet3_onnx.tar.gz" }
     Yamnet       = @{ Url = "$Rel/yamnet.onnx"; Sha = "854ACC1A4975BAC83443DE60F6CF0716532E57AED1044C10D732DC89639DBF96"; File = "yamnet.onnx" }
@@ -1410,10 +1413,22 @@ DialogLock 0.9
 LFE 0
 RearDelay 0.5
 Sharpness 0.5
+Boost 0
+Night 0
 "@, [Text.Encoding]::ASCII)
         & icacls $t /grant "*S-1-5-32-545:(M)" | Out-Null
     }
-    ((Get-Content $t) | Where-Object { $_ -notmatch '^\s*(#|$)' }) -join ' '
+    # the plugin reports its parameter names cut to 8 characters (VST2) and Equalizer APO only matches those;
+    # "companion = on" and the like are not for the plugin
+    ((Get-Content $t) | ForEach-Object { if ($_ -match '^\s*([A-Za-z]+)\s+([0-9.]+)\s*$') { $Matches[1].Substring(0, [Math]::Min(8, $Matches[1].Length)) + " " + $Matches[2] } }) -join ' '
+}
+function Set-Tuning([string]$key, [double]$v) {
+    $null = Get-Tuning                                       # creates the file if it is missing
+    $t = Join-Path $Data "tuning.txt"
+    $line = $key + " " + $v.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $rx = "^\s*$key\s+[0-9.]+\s*$"; $old = @(Get-Content $t)
+    $new = if ($old -match $rx) { @($old -replace $rx, $line) } else { $old + $line }
+    [IO.File]::WriteAllLines($t, [string[]]$new)
 }
 
 function Get-RoomfillMode {
@@ -1428,6 +1443,7 @@ function Set-RoomfillMode([string]$m) {
     $eq = Get-EqDir; if (-not $eq) { throw "Equalizer APO is not installed: run .\Roomfill.ps1 install" }
     $inc = Join-Path $eq "config\roomfill.txt"
     $dll = Join-Path $eq "VSTPlugins\Roomfill\Roomfill.dll"
+    if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "Roomfill.staged.dll"))) { $dll = Join-Path $PSScriptRoot "Roomfill.staged.dll" }     # try an unreleased plugin without installing it
     $t = Get-Tuning
     $body = "# mode=$m  (Roomfill.ps1, $(Get-Date -Format s))`r`n"
     if ($m -eq "ai" -or $m -eq "dsp") {
@@ -1490,6 +1506,19 @@ function Switch-Mode([string]$new) {
         }
     }
     "mode $cur -> $new"
+}
+function Set-Extra([string]$what, [string]$value) {
+    if ($what -eq "night") {
+        $v = switch ($value) { "on" { 1.0 } "off" { 0.0 } default { throw "night on or night off" } }
+        Set-Tuning "Night" $v; $msg = "night mode $value"
+    } else {
+        $db = 0.0
+        if (-not [double]::TryParse($value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$db) -or $db -lt 0 -or $db -gt 6) { throw "boost 0 to 6 (dB)" }
+        Set-Tuning "Boost" ($db / 6); $msg = if ($db -gt 0) { "dialogue boost +$value dB" } else { "dialogue boost off" }
+    }
+    $cur = Get-RoomfillMode
+    if ($cur -in "ai", "dsp") { $null = Set-RoomfillMode $cur } elseif ($cur -eq "off") { $msg += " (works once the upmix is on)" } else { $msg += " (needs the Roomfill plugin)" }
+    $msg
 }
 function Get-ConfValue([string]$key, [string]$default) {
     if (Test-Path $Conf) {
@@ -1783,7 +1812,7 @@ namespace RoomfillDash
     {
         public bool PluginFresh, SideFresh, TeleFresh;
         public int Rate, Mode, Channels, SidePid, SideState, SceneId, Flags;
-        public float NnWeight, InferMs, LimiterDb, MaskAge, CpuOther, Gpu, OwnCpu, OwnMb, Vram, VramTot, Temp, Duty, Corr, CentreShare, RearShare, Dialogue, MixW;
+        public float NnWeight, InferMs, LimiterDb, MaskAge, CpuOther, Gpu, OwnCpu, OwnMb, Vram, VramTot, Temp, Duty, Corr, CentreShare, RearShare, Dialogue, MixW, VoiceDb, RestDb, NightDb;
         public ulong Hops;
         public float[] Params = new float[12], Score = new float[4], Applied = new float[3], InRms = new float[2], InPeak = new float[2], OutRms = new float[8], OutPeak = new float[8];
         public string Reason = "";
@@ -1811,6 +1840,7 @@ namespace RoomfillDash
                     var b = new byte[16]; v.ReadArray(240, b, 0, 16); s.Reason = Encoding.ASCII.GetString(b).TrimEnd('\0');
                     Floats(v, 256, s.InRms); Floats(v, 264, s.InPeak); Floats(v, 272, s.OutRms); Floats(v, 304, s.OutPeak);
                     s.Corr = v.ReadSingle(336); s.CentreShare = v.ReadSingle(340); s.RearShare = v.ReadSingle(344); s.Dialogue = v.ReadSingle(348); s.MixW = v.ReadSingle(356);
+                    s.VoiceDb = v.ReadSingle(368); s.RestDb = v.ReadSingle(372); s.NightDb = v.ReadSingle(376);      // 0 with an older plugin
                     return s;
                 }
             }
@@ -1904,6 +1934,9 @@ namespace RoomfillDash
         public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo(); public WebInfo Web;
         public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
         public bool AiInstalled;
+        public double Night, Boost;     // tuning.txt, 0..1
+        /// <summary>The running plugin was told about night mode / dialogue boost (an older one ignores them).</summary>
+        public bool ExtrasReached { get { return Shm == null || !Shm.PluginFresh || (Math.Abs(Shm.Params[10] - Boost) < 0.02 && Math.Abs(Shm.Params[11] - Night) < 0.02); } }
     }
 
     public class Dashboard
@@ -1983,7 +2016,9 @@ namespace RoomfillDash
             else if (stereoOut) { d.Sev = "halt"; d.Head = c.Layout == "stereo" ? "HALTED   layout is set to stereo: nothing to upmix into.  [L] back to surround" : "HALTED   the TV offers stereo only right now (eARC renegotiating?). The keeper switches to surround as soon as it can."; }
             else if (c.Mode == "off") { d.Sev = "info"; d.Head = "ORIGINAL stereo plays on the front speakers only; real 5.1/7.1 still passes through.  [1] upmix"; }
             else if (onTgt.Count > 0 && !live) { d.Sev = "warn"; d.Head = "BYPASSED " + who + " plays but the audio engine is not running Roomfill (exclusive mode / bitstream passthrough? The bar decodes it)."; }
-            else if (pm == 2) { d.Head = "REAL SURROUND  " + (who.Length > 0 ? who + " sends " : "") + "real multichannel audio: passed through untouched to " + shm.Channels + " ch."; }
+            else if (pm == 2) { d.Head = "REAL SURROUND  " + (who.Length > 0 ? who + " sends " : "") + "real multichannel audio: passed through untouched to " + shm.Channels + " ch.";
+                if (c.ExtrasReached && (c.Night > 0 || c.Boost > 0)) { d.Head = d.Head.Replace(" untouched", ""); d.Notes.Add(new Seg("night mode / voices are shaping it: turn both off for the untouched original", Col.Gray)); }
+            }
             else if (pm == 1)
             {
                 string how = aiOn && sideOk && shm.SideState == 1 ? "AI steering dialogue to the centre"
@@ -1994,6 +2029,7 @@ namespace RoomfillDash
                 if (aiOn && sideOk && shm.SideState == 2) { d.Sev = "warn"; d.Notes.Add(new Seg("AI paused: PC busy (" + shm.Reason + ") and VLC idle. The DSP upmix carries on.", Col.Yellow)); }
             }
             else { d.Sev = "idle"; d.Head = "READY    nothing playing. " + (aiOn ? "Roomfill and the AI start" : "Roomfill starts") + " with the next sound."; }
+            if ((c.Night > 0 || c.Boost > 0) && c.Mode != "off" && c.Mode != "hidden" && !c.ExtrasReached) d.Notes.Add(new Seg("night mode / voices are set but the plugin isn't using them: press the key again; if that doesn't help, [R] repair updates the plugin", Col.Yellow));
             if (elsewhere.Count > 0 && !defElsewhere) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
             if (live && shm.LimiterDb < -3) d.Notes.Add(new Seg(string.Format(CultureInfo.InvariantCulture, "limiter working hard ({0:0.0} dB): turn the source down a little", shm.LimiterDb), Col.Yellow));
             return d;
@@ -2152,6 +2188,16 @@ namespace RoomfillDash
                 float[] p = shm.Params, a = shm.Applied;
                 R.W("  dials       ", Col.DarkGray); R.W(F("centre {0:0.00}  rears {1:0.00}  lock {2:0.00}", p[2] + a[0], p[3] + a[1], p[4] + a[2]), Col.White); R.NL();
                 if (c.Mode == "ai") { R.W("  by scene    ", Col.DarkGray); R.W(F("       {0,5:+0.00;-0.00; 0.00}        {1,5:+0.00;-0.00; 0.00}       {2,5:+0.00;-0.00; 0.00}", a[0], a[1], a[2]), Col.Magenta); R.NL(); }
+                if (c.ExtrasReached && c.Mode != "off")
+                {
+                    bool acts = shm.Mode == 1 || shm.Mode == 2;
+                    if (c.Night > 0) { R.W("  night mode  ", Col.DarkGray); Frac(R, acts ? -shm.NightDb / 24 : 0, fw, Col.Yellow); R.W(acts && shm.NightDb < -0.5 ? F(" holding back {0:0.0} dB", -shm.NightDb) : " on, nothing too loud"); R.NL(); }
+                    if (c.Boost > 0)
+                    {
+                        bool noAi = shm.Mode == 1 && (c.Mode != "ai" || shm.NnWeight < 0.3);      // stereo needs the AI to find the voices
+                        R.W("  voices      ", Col.DarkGray); R.W(F("+{0:0.#} dB over the rest", 6 * c.Boost), Col.White); if (noAi) R.W("  (waits for the AI)", Col.Yellow); R.NL();
+                    }
+                }
                 R.W("  upmixed     ", Col.DarkGray); R.W(Dur(shm.Hops / 100.0) + " so far, " + Pct(shm.MixW) + " wet", Col.DarkGray); R.NL();
             }
             else { R.W(c.Mode == "off" ? "  off: stereo stays stereo" : "  waiting for sound", Col.DarkGray); R.NL(); }
@@ -2258,7 +2304,7 @@ namespace RoomfillDash
             // keys
             f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
             f.W(" MODES  ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" }, new[] { "N", "night" }, new[] { "V", "voices" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" ROOM   ", Col.DarkGray);
             foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "correction" }, new[] { "T", "speakers" }, new[] { "D", "dialogue" }, new[] { "B", "blind A/B" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
@@ -2831,6 +2877,22 @@ namespace RoomfillDash
             if (v != null) return v;
             return ConfFile(Path.Combine(Data, "tuning.txt"), key, def);
         }
+        static double Tuning(string key)
+        {
+            try
+            {
+                string t; using (var fs = new FileStream(Path.Combine(Data, "tuning.txt"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) using (var sr = new StreamReader(fs)) t = sr.ReadToEnd();
+                return TuningValue(t, key);
+            }
+            catch { return 0; }
+        }
+        internal static double TuningValue(string text, string key)
+        {
+            var m = Regex.Match(text, @"^\s*" + key + @"\s+([0-9.]+)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase); double v;
+            return m.Success && double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? Math.Max(0, Math.Min(1, v)) : 0;
+        }
+        /// <summary>[V]: off, +3 dB, +6 dB, off.</summary>
+        internal static string NextBoost(double now) { return now < 0.25 ? "boost 3" : now < 0.75 ? "boost 6" : "boost 0"; }
         static string StartWeb()
         {
             if (web == null) web = new WebServer(webPort);
@@ -2931,6 +2993,7 @@ namespace RoomfillDash
             keeper.Poll();
             c.Shm = ShmView.Read();
             try { c.Au = Audio.Take(device); } catch { c.Au = null; }
+            c.Night = Tuning("Night"); c.Boost = Tuning("Boost");
             c.Mode = ModeNow(eq); c.Layout = Conf("layout", "auto");
             c.AiInstalled = File.Exists(Path.Combine(Data, @"venv\Scripts\pythonw.exe"));
             try { c.Installed = File.ReadAllText(Path.Combine(Data, "version.txt")).Trim(); } catch { }
@@ -3023,6 +3086,7 @@ namespace RoomfillDash
                     if (job == null && DateTime.Now > msgUntil) msg = "";
                     var c = Gather();
                     latestCtx = c;
+                    maxEv = Math.Max(0, maxEv - (c.Night > 0 ? 1 : 0) - (c.Boost > 0 ? 1 : 0));
                     lock (spkEvGate)
                     {
                         foreach (var se in spkEvents) dash.AddEvent(se.Item1, se.Item2);
@@ -3050,6 +3114,11 @@ namespace RoomfillDash
                                 case "dsp": RunScript("dsp", ref msg); break;
                                 case "off": RunScript("off", ref msg); break;
                                 case "toggle": RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
+                                case "night_on": RunScript("night on", ref msg); break;
+                                case "night_off": RunScript("night off", ref msg); break;
+                                case "boost_off": RunScript("boost 0", ref msg); break;
+                                case "boost_low": RunScript("boost 3", ref msg); break;
+                                case "boost_high": RunScript("boost 6", ref msg); break;
                                 case "surround": RunScript("surround", ref msg); break;
                                 case "stereo": RunScript("stereo", ref msg); break;
                                 case "output_tv":
@@ -3244,7 +3313,7 @@ namespace RoomfillDash
                     }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
-                    if ("12 alorc".IndexOf(ch) >= 0)
+                    if ("12 alorcnv".IndexOf(ch) >= 0)
                     {
                         string held = TestLock();
                         if (held.Length > 0) { msg = held; continue; }
@@ -3255,6 +3324,8 @@ namespace RoomfillDash
                         case '2': if (c.Mode != "off") RunScript("off", ref msg); else msg = "already original stereo"; break;
                         case ' ': RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
                         case 'a': if (!c.AiInstalled) msg = "the AI is not installed"; else RunScript(c.Mode == "ai" ? "dsp" : "ai", ref msg); break;
+                        case 'n': RunScript(c.Night > 0 ? "night off" : "night on", ref msg); break;
+                        case 'v': RunScript(NextBoost(c.Boost), ref msg); break;
                         case 't': testView = true; pickingWrong = false; pickIdx = 0; Console.Clear(); break;
                         case 'd': dlgView = true; tap.Start(); Console.Clear(); break;
                         case 'b': abView = true; Console.Clear(); break;
@@ -3311,13 +3382,14 @@ namespace RoomfillDash
             s.InRms = new float[] { .1f, .09f }; s.InPeak = new float[] { .4f, .35f }; s.OutRms = new float[] { .05f, .05f, .1f, .01f, .03f, .03f, 0, 0 }; s.OutPeak = new float[] { .2f, .2f, .4f, .03f, .1f, .1f, 0, 0 };
             return s;
         }
+        static ShmView Extras(int mode, int side, float boost, float night) { var s = Shm(mode, side); s.Params[10] = boost; s.Params[11] = night; s.NightDb = -11.5f * night; return s; }
         static Endpoint Ep(string id, string name, bool active = true) { return new Endpoint { Id = id, Name = name, Desc = name, FormFactor = 9, Active = active }; }
         static readonly Endpoint Tv = Ep("tv", "INSIGNIA-TV (NVIDIA High Definition Audio)");
         static Snap Au(Endpoint def, Endpoint tgt, params Session[] s) { var a = new Snap { Default = def, Target = tgt, TargetCount = 2, TargetPeaks = new float[] { .2f, .2f, .3f, 0, .1f, .1f } }; a.Sessions.AddRange(s); return a; }
         static Session S(string p, bool active = true, bool onTarget = true, string dev = "INSIGNIA-TV") { return new Session { Process = p, Pid = p.Length, Active = active, Peak = .3f, Device = dev, OnTarget = onTarget }; }
         static KeeperInfo K(string format = "5.1 (0x60F) 48000 Hz", bool present = true, bool hooked = true) { return new KeeperInfo { Format = format, Accepts = "5.1", Present = present, Hooked = hooked, HookKnown = true }; }
 
-        class Case { public string N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
+        class Case { public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
 
         public static int Run()
         {
@@ -3340,19 +3412,27 @@ namespace RoomfillDash
                 new Case { N = "other output playing too", K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc"), S("discord", true, false, "Headset")), Head = "^UPMIXING", Note = "also playing on other outputs: discord -> Headset", StageLabel = "APPS", StageText = "1 playing" },
                 new Case { N = "limiter working hard", K = K(), Shm = hot, Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", Note = @"limiter working hard \(-6.5 dB\)", StageLabel = "ROOMFILL", StageText = "UPMIX" },
                 new Case { N = "no Core Audio data", K = K(), Shm = Shm(1, 1), Au = null, Head = "^UPMIXING +stereo -> 6 ch", StageLabel = "ROOMFILL", StageText = "UPMIX" },
+                new Case { N = "night mode and voices on", Night = 1, Boost = 1, K = K(), Shm = Extras(1, 1, 1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "ROOMFILL", StageText = "UPMIX", Shows = @"night mode .*holding back 11.5 dB[\s\S]*voices +\+6 dB over the rest *$" },
+                new Case { N = "night mode, real 5.1", Night = 1, Boost = .5, K = K(), Shm = Extras(2, 3, .5f, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^REAL SURROUND", StageLabel = "ROOMFILL", StageText = "pass-thru", Note = "night mode / voices are shaping it", Shows = @"voices +\+3 dB over the rest *$" },
+                new Case { N = "voices without the AI", Mode = "dsp", Boost = 1, K = K(), Shm = Extras(1, 3, 1, 0), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "AI ASSIST", StageText = "off", Shows = @"voices .*waits for the AI" },
+                new Case { N = "night mode, old plugin", Night = 1, K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "ROOMFILL", StageText = "UPMIX", Note = @"isn't using them.*\[R\]" },
                 new Case { N = "7.1 output", K = K("7.1 (0x63F) 48000 Hz"), Shm = ((Func<ShmView>)(() => { var s = Shm(1, 1); s.Channels = 8; return s; }))(), Au = Au(Tv, Tv, S("vlc")), Head = "-> 8 ch", StageLabel = "WINDOWS MIX", StageText = "7.1 48 kHz" },
             };
             int fail = 0;
             foreach (var t in cases)
             {
-                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Audiodg = "1.0%" };
+                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
                 var d = Dashboard.Diagnose(c);
                 bool ok = Regex.IsMatch(d.Head, t.Head);
                 var st = d.Stages.FirstOrDefault(s => s.Label == t.StageLabel);
                 ok &= st != null && st.Text == t.StageText;
                 if (t.Note != null) ok &= Regex.IsMatch(string.Join("\n", d.Notes.Select(n => n.T).ToArray()), t.Note);
                 int wide = -1;
-                try { wide = new Dashboard().Build(c, "", 104, 5).Count(l => Fb.Len(l) > 104); } catch (Exception e) { Console.WriteLine("      render error: " + e); }
+                try
+                {
+                    var fr = new Dashboard().Build(c, "", 104, 5); wide = fr.Count(l => Fb.Len(l) > 104);
+                    if (t.Shows != null) ok &= Regex.IsMatch(string.Join("\n", fr.Select(l => string.Concat(l.Select(g => g.T).ToArray())).ToArray()), t.Shows, RegexOptions.Multiline);
+                } catch (Exception e) { Console.WriteLine("      render error: " + e); }
                 ok &= wide == 0;
                 Console.WriteLine((ok ? "PASS  " : "FAIL  ") + t.N.PadRight(38) + d.Head);
                 if (!ok) { fail++; Console.WriteLine("      stage " + t.StageLabel + " = " + (st == null ? "?" : st.Text) + " (want " + t.StageText + "); notes: " + string.Join(" | ", d.Notes.Select(n => n.T).ToArray()) + "; lines over 104: " + wide); }
@@ -3361,6 +3441,10 @@ namespace RoomfillDash
             var dash = new Dashboard(); var sw = Stopwatch.StartNew();
             for (int i = 0; i < 200; i++) dash.Build(cc, "", 104, 5);
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "frame build: {0:0.00} ms", sw.Elapsed.TotalMilliseconds / 200));
+            const string tun = "# Night 1\r\nBoost 0.5\r\ncompanion = on\r\nNight 1\r\n";
+            bool tk = Program.TuningValue(tun, "Night") == 1 && Program.TuningValue(tun, "Boost") == .5 && Program.TuningValue("Center 0.9", "Night") == 0 && Program.TuningValue("Night 7", "Night") == 1
+                && Program.NextBoost(0) == "boost 3" && Program.NextBoost(.5) == "boost 6" && Program.NextBoost(1) == "boost 0";
+            Console.WriteLine((tk ? "PASS  " : "FAIL  ") + "night mode / voices are read from tuning.txt, [V] goes off, +3, +6"); if (!tk) fail++;
             // companion rendering width checks
             var wi = new WebInfo { Running = true, Host = "10.0.0.15", Port = 47621, Url = "http://10.0.0.15:47621/?t=0123456789abcdef0123456789abcdef", ConnectedPhones = 1, LastSeenSec = 2, PublicNetwork = true };
             cc.Web = wi;
@@ -3401,7 +3485,7 @@ namespace RoomfillDash
             Action<List<List<Seg>>> look = delegate(List<List<Seg>> fr) { foreach (var l in fr) foreach (var g in l) foreach (char x in g.T) if (x > 126) glyphs.Add(x); };
             foreach (int w in new[] { 80, 104, 118 }) foreach (var s in AbSelfTest.Samples()) { var fr = AbView.Build(s, "", w); look(fr); if (w > 80) abWide += fr.Count(l => Fb.Len(l) > w); }
             Console.WriteLine((abWide == 0 ? "PASS  " : "FAIL  ") + "blind A/B views fit"); if (abWide != 0) fail++;
-            foreach (var t in cases) for (int k = 0; k < 3; k++) look(dash.Build(new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, AiInstalled = true, Web = wi }, "", 104, 5));
+            foreach (var t in cases) for (int k = 0; k < 3; k++) look(dash.Build(new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, AiInstalled = true, Web = wi, Night = t.Night, Boost = t.Boost }, "", 104, 5));
             look(Dashboard.BuildQrModal(wi, "", 104)); look(Dashboard.BuildSpeakerTest(spPlay, false, 0, true, "test", "", 104)); look(Dashboard.BuildSpeakerTest(sp71, true, 2, true, "test", "", 104)); look(Dashboard.BuildSpeakerTest(spDone, false, 0, true, "test", "", 104));
             look(Dashboard.BuildRoomProbe(rpIdle, true, "test", "", 104)); look(Dashboard.BuildRoomProbe(rpPlay, true, "test", "", 104)); look(Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104));
             foreach (bool colour in new[] { true, false }) look(DialogueView.Build(cc, new DialogueSnapshot { Cols = 20, Db = new float[20, DialogueTap.Rows], Mask = new float[20, DialogueTap.Rows] }, colour, "", 104));
@@ -4205,7 +4289,7 @@ namespace RoomfillDash
         RoomProbeController roomProbe;
         AbTestController abTest;
 
-        static readonly string[] AllowedCmds = { "ai", "dsp", "off", "toggle", "surround", "stereo", "output_tv" };
+        static readonly string[] AllowedCmds = { "ai", "dsp", "off", "toggle", "surround", "stereo", "output_tv", "night_on", "night_off", "boost_off", "boost_low", "boost_high" };
 
         public WebRouter(string token)
         {
@@ -4648,6 +4732,11 @@ namespace RoomfillDash
                 case "toggle": return "mode toggle";
                 case "surround": return "layout -> surround";
                 case "stereo": return "layout -> stereo";
+                case "night_on": return "night mode on";
+                case "night_off": return "night mode off";
+                case "boost_off": return "voices: normal";
+                case "boost_low": return "voices +3 dB";
+                case "boost_high": return "voices +6 dB";
                 case "output_tv": return "output -> TV";
                 default: return cmd;
             }
@@ -4879,6 +4968,7 @@ namespace RoomfillDash
 
             sb.Append(",\"roomActive\":").Append(room != null && room.Active ? "true" : "false")
               .Append(",\"roomPhase\":").Append(Esc(room != null ? room.Phase : "idle"));
+            sb.Append(",\"night\":").Append(Num(c.Night)).Append(",\"boost\":").Append(Num(c.Boost)).Append(",\"nightDb\":").Append(Num(live ? shm.NightDb : 0));
             sb.Append(",\"abActive\":").Append(abActive ? "true" : "false");
 
             sb.Append('}');
@@ -5284,6 +5374,16 @@ namespace RoomfillDash
             "<button id='b-off' class='btn' onclick=\"send('off')\">Original stereo</button>" +
             "<button id='b-tog' class='btn' onclick=\"send('toggle')\">Toggle</button>" +
             "</div></div>" +
+            "<div class='card'><div class='h'><span>NIGHT MODE</span><span id='curNight'></span></div>" +
+            "<div class='btns'>" +
+            "<button id='b-n0' class='btn' onclick=\"send('night_off')\">Off</button>" +
+            "<button id='b-n1' class='btn' onclick=\"send('night_on')\">On: tame loud effects</button>" +
+            "</div><div class='h' style='margin-top:14px'><span>VOICES</span></div>" +
+            "<div class='btns'>" +
+            "<button id='b-v0' class='btn wide' onclick=\"send('boost_off')\">Normal</button>" +
+            "<button id='b-v1' class='btn' onclick=\"send('boost_low')\">Clearer (+3 dB)</button>" +
+            "<button id='b-v2' class='btn' onclick=\"send('boost_high')\">Clearest (+6 dB)</button>" +
+            "</div></div>" +
             "<div class='card'><div class='h'><span>OUTPUT</span><span id='curLay'></span></div>" +
             "<div class='btns'>" +
             "<button id='b-sur' class='btn' onclick=\"send('surround')\">Layout: surround</button>" +
@@ -5337,6 +5437,8 @@ namespace RoomfillDash
             "$('b-ai').className='btn'+(d.mode==='ai'?' on':'');$('b-ai').disabled=!d.aiInstalled;" +
             "$('b-dsp').className='btn'+(d.mode==='dsp'?' on':'');$('b-off').className='btn'+(d.mode==='off'?' on':'');" +
             "$('b-sur').className='btn'+(d.layout!=='stereo'?' on':'');$('b-ste').className='btn'+(d.layout==='stereo'?' on':'');" +
+            "$('b-n0').className='btn'+(!d.night?' on':'');$('b-n1').className='btn'+(d.night?' on':'');$('b-v0').className='btn wide'+(d.boost<0.25?' on':'');$('b-v1').className='btn'+(d.boost>=0.25&&d.boost<0.75?' on':'');$('b-v2').className='btn'+(d.boost>=0.75?' on':'');" +
+            "$('curNight').textContent=(d.night||d.boost)&&d.mode==='off'?'waits for the upmix':d.nightDb<-0.5?'holding back '+(-d.nightDb).toFixed(0)+' dB':'';" +
             "$('b-tv').disabled=!(d.target&&d.target.active);" +
             "if(d.testActive&&curTab!=='test'){$('tban').className='banner';}else if(!d.testActive){$('tban').className='banner hide';}" +
             "$('aban').className=d.abActive&&curTab!=='ab'?'banner':'banner hide';" +
@@ -5619,13 +5721,17 @@ namespace RoomfillDash
             r.ClientSummary(t0.AddSeconds(12), out count, out lastSec);
             Check("web: client summary tracks phone", count == 1 && lastSec == 2, ref fail);
 
+            while (r.DequeueCommand() != null) { }
+            int fine = 0; foreach (string nc in new[] { "night_on", "night_off", "boost_off", "boost_low", "boost_high" }) { res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, "{\"cmd\":\"" + nc + "\"}", "10.0.0.20", t0.AddSeconds(100 + 2 * fine)); var nq = r.DequeueCommand(); if (res.Status == 200 && nq != null && nq.Item1 == nc) fine++; }
+            Check("web: night mode and voices commands queued", fine == 5, ref fail);
+
             // 12. JSON escape & state serialization
             string esc = Json.Esc("a\"b\\c\nd");
             Check("web: json escape", esc == "\"a\\\"b\\\\c\\nd\"", ref fail);
             var c = new Ctx { K = new KeeperInfo { Format = "5.1 (0x60F) 48000 Hz", Present = true, Hooked = true, HookKnown = true }, Mode = "ai", Layout = "auto", Version = "0.3.0", AiInstalled = true };
             var d = Dashboard.Diagnose(c);
             string j = Json.BuildState(c, d, new List<Tuple<string, string, Col>>(), new WebInfo { Running = true, ConnectedPhones = 1 });
-            Check("web: state json well-formed fields", j.Contains("\"ok\":true") && j.Contains("\"mode\":\"ai\"") && j.Contains("\"stages\":[") && j.Contains("\"connectedPhones\":1"), ref fail);
+            Check("web: state json well-formed fields", j.Contains("\"ok\":true") && j.Contains("\"mode\":\"ai\"") && j.Contains("\"stages\":[") && j.Contains("\"connectedPhones\":1") && j.Contains("\"night\":0,\"boost\":0,\"nightDb\":0"), ref fail);
 
             // 13. WebPage is pure ASCII
             bool ascii = true;
@@ -9935,6 +10041,7 @@ namespace RoomfillDash
             if (s != null) playing = s.Process; else issues.Add("nothing is playing on the TV: start a film or music first (in stereo)");
             var shm = c.Shm;
             if (shm != null && shm.PluginFresh && shm.Mode == 2) issues.Add("this is real surround: Roomfill passes it through, so all modes sound the same. Play something in stereo");
+            if (c.Night > 0 || c.Boost > 0) issues.Add("night mode or voices are on: turn them off first, they would change what you compare");
             if (c.K != null && c.K.HookKnown && !c.K.Hooked) issues.Add("the TV output is not hooked into the audio engine: [R] repair");
             return issues;
         }
@@ -10409,6 +10516,7 @@ namespace RoomfillDash
                 r.PluginMode = 1; Check(r.Hear() && r.T.Vote("none", 0, "tui", out err, out code) && r.T.Snapshot().Index == 1, "the repeat counts", err);
             }
             using (var r = new Rig("speaker test is running")) Check(!r.T.Start("phone", out err, out code) && code == 409 && r.Text() == Rig.Original, "won't start over another test", err);
+            using (var r = new Rig()) { r.C.Night = 1; Check(!r.T.Start("tui", out err, out code) && err.Contains("night mode or voices"), "won't start with night mode on", err); }
             using (var r = new Rig()) { r.C.Au.Sessions.Clear(); Check(!r.T.Start("tui", out err, out code) && err.Contains("nothing is playing"), "won't start in silence", err); }
             using (var r = new Rig("", false)) Check(r.Go() && r.T.Snapshot().Total == 8, "without the AI: 8 trials, original vs DSP");
             using (var r = new Rig())
@@ -10467,6 +10575,7 @@ if (-not $Command) { $Command = if (Test-Path (Join-Path $Root "RoomfillKeeper.e
 if ($Command -eq "dashboard") { Show-Dashboard; return }
 if ($Command -eq "status") { Show-Status; return }
 if ($Command -in "ai", "dsp", "off", "toggle") { $m = Switch-Mode $Command; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; Start-Sleep -Milliseconds 1500; Show-Status; return }
+if ($Command -in "night", "boost") { $m = Set-Extra $Command $Value; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
 if ($Command -in "surround", "stereo") { $m = Set-Layout $(if ($Command -eq "stereo") { "stereo" } else { "auto" }); if ($Quiet) { return $m }; Say $m Green; Start-Sleep 4; Show-Status; return }
 
 # ------------------------------------------------------------------------------------------ elevate
