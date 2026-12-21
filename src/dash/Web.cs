@@ -229,6 +229,7 @@ namespace RoomfillDash
         bool targetActive;
         SpeakerTestController speakerTest;
         RoomProbeController roomProbe;
+        AbTestController abTest;
 
         static readonly string[] AllowedCmds = { "ai", "dsp", "off", "toggle", "surround", "stereo", "output_tv" };
 
@@ -248,11 +249,17 @@ namespace RoomfillDash
             lock (gate) roomProbe = ctrl;
         }
 
+        public void AttachAbTest(AbTestController ctrl)
+        {
+            lock (gate) abTest = ctrl;
+        }
+
         /// <summary>Why mode, layout and output may not change now ("" = free).</summary>
         public string TestLock()
         {
-            SpeakerTestController st; RoomProbeController rp;
-            lock (gate) { st = speakerTest; rp = roomProbe; }
+            SpeakerTestController st; RoomProbeController rp; AbTestController ab;
+            lock (gate) { st = speakerTest; rp = roomProbe; ab = abTest; }
+            if (ab != null && ab.Locked) return "blind A/B test is running: stop it first";
             if (rp != null && rp.Locked) return "room check is running: stop it first";
             if (st != null && st.Locked) return "speaker test is running: stop it first";
             return "";
@@ -505,6 +512,37 @@ namespace RoomfillDash
             return new WebResponse { Status = 404, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"not found\"}", SetCookie = setCookie };
         }
 
+        WebResponse HandleAb(string method, string p, string body, string setCookie, DateTime now)
+        {
+            const string json = "application/json; charset=utf-8";
+            AbTestController ab;
+            lock (gate) ab = abTest;
+            if (ab == null)
+                return new WebResponse { Status = 503, ContentType = json, Body = "{\"ok\":false,\"error\":\"blind A/B test unavailable\"}", SetCookie = setCookie };
+            if (method == "GET" && p == "/api/ab/state")
+                return new WebResponse { ContentType = json, Body = AbJson.ToJson(ab.Snapshot()), SetCookie = setCookie };
+            if (method == "POST" && p == "/api/ab/stop")
+            {
+                ab.Stop("phone");           // never rate-limited
+                return new WebResponse { ContentType = json, Body = AbJson.ToJson(ab.Snapshot()), SetCookie = setCookie };
+            }
+            if (method == "POST" && (p == "/api/ab/start" || p == "/api/ab/listen" || p == "/api/ab/vote"))
+            {
+                if (!AllowCommand(now))
+                    return new WebResponse { Status = 429, ContentType = json, Body = "{\"ok\":false,\"error\":\"rate limited\"}", SetCookie = setCookie };
+                if (body != null && body.Length > 4096)
+                    return new WebResponse { Status = 413, ContentType = json, Body = "{\"ok\":false,\"error\":\"body too large\"}", SetCookie = setCookie };
+                string err; int code;
+                bool ok = p == "/api/ab/start" ? ab.Start("phone", out err, out code)
+                        : p == "/api/ab/listen" ? ab.Listen(ParseJsonStr(body, "side"), "phone", out err, out code)
+                        : ab.Vote(ParseJsonStr(body, "pick"), ParseJsonInt(body, "trial"), "phone", out err, out code);
+                string state = AbJson.ToJson(ab.Snapshot());
+                return ok ? new WebResponse { ContentType = json, Body = state, SetCookie = setCookie }
+                          : new WebResponse { Status = code, ContentType = json, Body = "{\"ok\":false,\"error\":" + Json.Esc(err) + ",\"state\":" + state + "}", SetCookie = setCookie };
+            }
+            return new WebResponse { Status = 404, ContentType = json, Body = "{\"ok\":false,\"error\":\"not found\"}", SetCookie = setCookie };
+        }
+
         WebResponse HandleSpeakerTest(string method, string p, string body, string setCookie, DateTime now)
         {
             SpeakerTestController st;
@@ -613,7 +651,9 @@ namespace RoomfillDash
                 return HandleSpeakerTest(method, p, body, setCookie, now);
             if (p.StartsWith("/api/room/"))
                 return HandleRoomProbe(method, p, query, body, rawBody, setCookie, now);
-            if (p.StartsWith("/api/ab/") || p == "/api/dialogue")
+            if (p.StartsWith("/api/ab/"))
+                return HandleAb(method, p, body, setCookie, now);
+            if (p == "/api/dialogue")
                 return new WebResponse { Status = 501, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"not implemented yet\"}", SetCookie = setCookie };
             return new WebResponse
             {
@@ -686,7 +726,7 @@ namespace RoomfillDash
             return BuildState(c, d, events, web, test, null);
         }
 
-        public static string BuildState(Ctx c, Diag d, List<Tuple<string, string, Col>> events, WebInfo web, SpeakerTestSnapshot test, RoomProbeSnapshot room)
+        public static string BuildState(Ctx c, Diag d, List<Tuple<string, string, Col>> events, WebInfo web, SpeakerTestSnapshot test, RoomProbeSnapshot room, bool abActive = false)
         {
             var sb = new StringBuilder(4096);
             var shm = c.Shm;
@@ -865,6 +905,7 @@ namespace RoomfillDash
 
             sb.Append(",\"roomActive\":").Append(room != null && room.Active ? "true" : "false")
               .Append(",\"roomPhase\":").Append(Esc(room != null ? room.Phase : "idle"));
+            sb.Append(",\"abActive\":").Append(abActive ? "true" : "false");
 
             sb.Append('}');
             return sb.ToString();
@@ -1208,7 +1249,7 @@ namespace RoomfillDash
             ".btn.wide{grid-column:1 / -1}.btn.on{background:#123426;border-color:var(--green);color:#b7f7d0}" +
             ".btn:active{transform:scale(.98)}.btn:disabled{opacity:.4}" +
             ".msg{margin-top:10px;font-size:13px;color:var(--cyan);min-height:18px}" +
-            ".muted{color:var(--dim);font-size:13px}.hide{display:none}" +
+            ".muted{color:var(--dim);font-size:13px}.hide{display:none!important}" +
             ".ev{font-size:12px;color:var(--dim);padding:3px 0;border-top:1px solid #20262e}.ev:first-child{border-top:0}.ev b{color:var(--fg);font-weight:500}" +
             ".banner{background:#122a38;border:1px solid var(--cyan);border-radius:10px;padding:8px 12px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;font-size:13px;cursor:pointer}" +
             ".room{background:#0f1318;border:1px solid var(--line);border-radius:12px;padding:14px 10px;margin:8px 0 12px;display:flex;flex-direction:column;gap:16px}" +
@@ -1252,6 +1293,7 @@ namespace RoomfillDash
             "<div id='conn' class='card hide'><div class='head c-red'>Disconnected from RoomfillDash</div><div class='muted'>Retrying automatically. Keep Roomfill open on the PC.</div></div>" +
             "<div id='tban' class='banner hide' onclick=\"openTab('test')\"><span><b>Speaker test running</b></span><span class='c-cyan'>Open &gt;</span></div>" +
             "<div id='rban' class='banner hide' onclick=\"openTab('room')\"><span><b>Room sound probe running</b></span><span class='c-cyan'>Open &gt;</span></div>" +
+            "<div id='aban' class='banner hide' onclick=\"openTab('ab')\"><span><b>Blind A/B test running</b></span><span class='c-cyan'>Open &gt;</span></div>" +
             "<section id='t-status'>" +
             "<div class='card'><div class='h'><span>SIGNAL PATH</span><span id='ts'></span></div>" +
             "<div id='head' class='head'>Loading...</div><div id='notes'></div><div id='stages' class='stages'></div></div>" +
@@ -1280,7 +1322,7 @@ namespace RoomfillDash
             "<div id='t-body'><div class='muted'>Loading speaker test state...</div></div>" +
             "<div id='t-msg' class='msg'></div></div>" +
             "</section>" +
-            "<section id='t-ab' class='hide'><div class='card'><div class='h'>BLIND A/B</div><p class='muted'>Not built yet (backlog R5). Level-matched blind listening test voting will live here.</p></div></section>" +
+            "<section id='t-ab' class='hide'><div class='card'><div class='h'><span>BLIND A/B</span><span id='a-tag'></span></div><div id='a-body'><div class='muted'>Loading...</div></div><div id='a-msg' class='msg'></div></div></section>" +
             "<section id='t-room' class='hide'>" +
             "<div class='card'><div class='h'><span>ROOM CHECK (SOUND PROBE)</span><span id='r-tag'></span></div>" +
             "<div id='r-sec' class='hide'></div>" +
@@ -1288,15 +1330,15 @@ namespace RoomfillDash
             "<div id='r-body'><div class='muted'>Loading room check state...</div></div>" +
             "<div id='r-msg' class='msg'></div></div>" +
             "</section>" +
-            "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>Not built yet (backlog R3). Live AI dialogue-mask spectrogram will live here.</p></div></section>" +
+            "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>On the PC for now: press D in the Roomfill dashboard.</p></div></section>" +
             "</main><script>" +
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
             "var $=function(id){return document.getElementById(id)};" +
             "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],stop:['STOPPED','stop'],idle:['READY','']};" +
-            "var curTab='status',testState=null,picking=false,lastPickKey='',roomState=null,micCtx=null,micStream=null,micNode=null,micOk=false,micProcOff=false,micBad='',micSr=0,micRmsDb=-120,micClip=false,recActive=false,recChunks=[],recLen=0,roomQuick=false,uploadPct=0,uploadingNow=false;" +
-            "function openTab(t){curTab=t;var tabs=document.querySelectorAll('#tabs button');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j].getAttribute('data-t')===t?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';if(t==='test')pollTest();if(t==='room'){renderMicBox();pollRoom();}updateBanner();}" +
+            "var curTab='status',testState=null,abState=null,abHtml='',picking=false,lastPickKey='',roomState=null,micCtx=null,micStream=null,micNode=null,micOk=false,micProcOff=false,micBad='',micSr=0,micRmsDb=-120,micClip=false,recActive=false,recChunks=[],recLen=0,roomQuick=false,uploadPct=0,uploadingNow=false;" +
+            "function openTab(t){curTab=t;var tabs=document.querySelectorAll('#tabs button');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j].getAttribute('data-t')===t?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';if(t==='test')pollTest();if(t==='ab')pollAb();if(t==='room'){renderMicBox();pollRoom();}updateBanner();}" +
             "var tabs=document.querySelectorAll('#tabs button');for(var i=0;i<tabs.length;i++){tabs[i].onclick=function(){openTab(this.getAttribute('data-t'));};}" +
-            "function updateBanner(){var on=testState&&testState.active&&curTab!=='test';$('tban').className=on?'banner':'banner hide';var ron=roomState&&roomState.active&&curTab!=='room';$('rban').className=ron?'banner':'banner hide';}" +
+            "function updateBanner(){var on=testState&&testState.active&&curTab!=='test';$('tban').className=on?'banner':'banner hide';var ron=roomState&&roomState.active&&curTab!=='room';$('rban').className=ron?'banner':'banner hide';$('aban').className=abState&&abState.active&&curTab!=='ab'?'banner':'banner hide';}" +
             "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
             "function meter(lbl,db,cls){var p=Math.max(0,Math.min(100,(db+60)/60*100));var c=cls||(db>-6?'r':db>-18?'y':'');var t=db<=-90?'-inf':db.toFixed(1)+' dB';return \"<div class='row'><div class='lbl'>\"+esc(lbl)+\"</div><div class='bar'><div class='fill \"+c+\"' style='width:\"+p+\"%'></div></div><div class='val'>\"+t+\"</div></div>\";}" +
             "function frac(lbl,v,cls){var p=Math.max(0,Math.min(100,v*100));return \"<div class='row'><div class='lbl'>\"+esc(lbl)+\"</div><div class='bar'><div class='fill \"+cls+\"' style='width:\"+p+\"%'></div></div><div class='val'>\"+Math.round(p)+\"%</div></div>\";}" +
@@ -1317,12 +1359,13 @@ namespace RoomfillDash
             "var uh='';if(u.live){uh+=frac('ctr',u.centreShare,'c')+frac('rear',u.rearShare,'c')+frac('dlg',ai.dialogue||0,'');}else{uh=\"<div class='muted'>Waiting for sound</div>\";}$('upmix').innerHTML=uh;" +
             "var sc='',sn=['speech','music','crowd','nature'];if(ai.sceneLoaded){for(var i=0;i<4;i++)sc+=frac(sn[i],(ai.scores||[])[i]||0,ai.scene===sn[i]?'m':'c');}$('scenes').innerHTML=sc;" +
             "var ev=d.events||[],eh='';for(var i=0;i<ev.length;i++)eh+=\"<div class='ev'>\"+esc(ev[i].time)+\"  <b>\"+esc(ev[i].text)+\"</b></div>\";$('events').innerHTML=eh||\"<div class='muted'>No events yet</div>\";" +
-            "$('curMode').textContent=d.mode;$('curLay').textContent='layout '+d.layout;" +
+            "$('curMode').textContent=d.mode==='hidden'?'hidden: blind test running':d.mode;$('curLay').textContent='layout '+d.layout;" +
             "$('b-ai').className='btn'+(d.mode==='ai'?' on':'');$('b-ai').disabled=!d.aiInstalled;" +
             "$('b-dsp').className='btn'+(d.mode==='dsp'?' on':'');$('b-off').className='btn'+(d.mode==='off'?' on':'');" +
             "$('b-sur').className='btn'+(d.layout!=='stereo'?' on':'');$('b-ste').className='btn'+(d.layout==='stereo'?' on':'');" +
             "$('b-tv').disabled=!(d.target&&d.target.active);" +
             "if(d.testActive&&curTab!=='test'){$('tban').className='banner';}else if(!d.testActive){$('tban').className='banner hide';}" +
+            "$('aban').className=d.abActive&&curTab!=='ab'?'banner':'banner hide';" +
             "if(d.roomActive&&curTab!=='room'){$('rban').className='banner';}else if(!d.roomActive){$('rban').className='banner hide';}" +
             "}" +
             "function spkNode(name,st){var res='',i;for(i=0;i<(st.results||[]).length;i++)if(st.results[i].expected===name)res=st.results[i].result;var cls='spk';if(st.active&&st.current===name)cls+=' cur'+(st.playing?' play':'');else if(res)cls+=' '+res;return \"<div class='\"+cls+\"'>\"+esc(name)+\"</div>\";}" +
@@ -1374,6 +1417,25 @@ namespace RoomfillDash
             "function testStop(){testPost('/api/test/stop',{});}" +
             "function testAnswer(ans,heard){if(!testState)return;testPost('/api/test/answer',{answer:ans,heardAt:heard,step:testState.index});}" +
             "var tBusy=false;function pollTest(){if(tBusy||document.hidden)return;tBusy=true;fetch('/api/test/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderTest).catch(function(){}).then(function(){tBusy=false;});}" +
+            "function abPairs(t,l){if(!l||!l.length)return '';var h=\"<div class='stepbox'><div class='h'><span>\"+t+\"</span></div>\";for(var i=0;i<l.length;i++)h+=\"<div class='ev'><b>\"+esc(l[i].text)+\"</b><br>\"+esc(l[i].verdict)+\"</div>\";return h+'</div>';}" +
+            "function abSide(st,x){var on=st.side===x,hd=x==='A'?st.heardA:st.heardB;return \"<button class='btn\"+(on?' on':'')+\"' style='min-height:96px;font-size:22px' onclick=\\\"abPost('listen',{side:'\"+x+\"'})\\\">\"+x+\"<div class='muted'>\"+(on?'playing':hd?'heard':'tap to play')+\"</div></button>\";}" +
+            "function renderAb(st){abState=st;updateBanner();$('a-tag').textContent=st.active&&st.phase==='trial'?'TRIAL '+(st.index+1)+' OF '+st.total:(st.phase||'').toUpperCase();var h='';" +
+            "if(st.active&&st.phase==='trial'){var rdy=st.heardA&&st.heardB,dis=rdy?'':' disabled';" +
+            "h+=\"<div class='bar' style='margin:4px 0 12px'><div class='fill c' style='width:\"+(100*st.index/st.total)+\"%'></div></div>\";" +
+            "if(st.note)h+=\"<div class='note' style='margin-bottom:8px'>\"+esc(st.note)+\"</div>\";" +
+            "h+=\"<div class='btns'>\"+abSide(st,'A')+abSide(st,'B')+\"</div><div class='tsub' style='margin-top:12px'>\"+(rdy?'Which sounds better to you?':'Listen to both, then vote.')+\"</div>\";" +
+            "h+=\"<div class='btns'><button class='btn okbtn'\"+dis+\" onclick=\\\"abVote('A')\\\">Prefer A</button><button class='btn okbtn'\"+dis+\" onclick=\\\"abVote('B')\\\">Prefer B</button><button class='btn wide'\"+dis+\" onclick=\\\"abVote('none')\\\">No difference</button><button class='btn wide stopbtn' onclick=\\\"abPost('stop',{})\\\">Stop the test</button></div>\";}" +
+            "else if(st.active){h+=\"<div class='tbig'>\"+(st.phase==='matching'?'Matching loudness...':'Preparing...')+\"</div><div class='tsub'>Keep the sound playing. This takes about 20 seconds.</div><div class='bar' style='margin:8px 0 12px'><div class='fill c' style='width:\"+st.matchPct+\"%'></div></div><div class='btns'><button class='btn wide stopbtn' onclick=\\\"abPost('stop',{})\\\">Stop</button></div>\";}" +
+            "else{if(st.error)h+=\"<div class='pf err'>\"+esc(st.error)+\"</div>\";" +
+            "if((st.reveal||[]).length){h+=\"<div class='tbig'>\"+(st.phase==='done'?'Finished':'Stopped early')+\"</div><div class='tsub'>\"+esc(st.summary)+\"</div>\"+abPairs('THIS TEST',st.results)+abPairs('ALL TESTS SO FAR',st.allTime)+\"<div class='stepbox'><div class='h'><span>WHAT A AND B WERE</span></div>\";" +
+            "for(var i=0;i<st.reveal.length;i++){var v=st.reveal[i];h+=\"<div class='ev'>\"+(i+1)+'. '+(v.pick==='A'?'<b>A '+esc(v.a)+'</b>':'A '+esc(v.a))+' / '+(v.pick==='B'?'<b>B '+esc(v.b)+'</b>':'B '+esc(v.b))+(v.counted?(v.pick==='none'?' (no difference)':''):' (not counted)')+\"</div>\";}h+='</div>';}" +
+            "else h+=\"<p class='muted'>Which do you really prefer: the original stereo, the upmix, or the upmix with AI? Play something in stereo; Roomfill makes them equally loud and hides them behind A and B. About 5 minutes.</p>\";" +
+            "if(st.preflightOk)h+=\"<div class='pf ok'>Ready: \"+esc(st.app)+\" is playing on the TV.</div>\";else for(var i=0;i<(st.preflightIssues||[]).length;i++)h+=\"<div class='pf err'>- \"+esc(st.preflightIssues[i])+\"</div>\";" +
+            "h+=\"<div class='btns' style='margin-top:10px'><button class='btn wide okbtn' onclick=\\\"abPost('start',{})\\\"\"+(st.preflightOk?'':' disabled')+\">Start blind test</button></div>\";}" +
+            "if(h!==abHtml){abHtml=h;$('a-body').innerHTML=h;}}" +
+            "function abPost(a,d){$('a-msg').textContent='';fetch('/api/ab/'+a,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json().then(function(j){if(j.phase)renderAb(j);else if(j.state)renderAb(j.state);if(!j.ok)$('a-msg').textContent=j.error||('Error '+r.status);});}).catch(function(){$('a-msg').textContent='Request failed';});}" +
+            "function abVote(p){if(abState)abPost('vote',{pick:p,trial:abState.index});}" +
+            "var aBusy=false;function pollAb(){if(aBusy||document.hidden)return;aBusy=true;fetch('/api/ab/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderAb).catch(function(){}).then(function(){aBusy=false;});}" +
             "function hasMicApi(){return !!(window.isSecureContext&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);}" +
             "function copyTxt(s){if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(s);}" +
             "function renderMicBox(){" +
@@ -1460,8 +1522,8 @@ namespace RoomfillDash
             "var rBusy=false;function pollRoom(){if(rBusy||document.hidden)return;rBusy=true;fetch('/api/room/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderRoom).catch(function(){}).then(function(){rBusy=false;});}" +
             "function send(cmd){$('msg').textContent='Sending '+cmd+'...';fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json().then(function(j){$('msg').textContent=j.ok?('Sent: '+cmd):('Error: '+(j.error||r.status));poll();});}).catch(function(e){$('msg').textContent='Request failed';});}" +
             "var busy=false;function poll(){if(busy||document.hidden)return;busy=true;fetch('/api/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(render).catch(function(){$('conn').className='card';}).then(function(){busy=false;});}" +
-            "poll();setInterval(poll,500);setInterval(function(){if(curTab==='test'||(testState&&testState.active))pollTest();if(curTab==='room'||(roomState&&roomState.active)){if(micOk&&micProcOff){renderMicBox();postMic();}if(!uploadingNow)pollRoom();}},350);" +
-            "document.addEventListener('visibilitychange',function(){if(!document.hidden){poll();if(curTab==='test')pollTest();if(curTab==='room')pollRoom();}});" +
+            "poll();setInterval(poll,500);setInterval(function(){if(curTab==='test'||(testState&&testState.active))pollTest();if(curTab==='ab'||(abState&&abState.active))pollAb();if(curTab==='room'||(roomState&&roomState.active)){if(micOk&&micProcOff){renderMicBox();postMic();}if(!uploadingNow)pollRoom();}},350);" +
+            "document.addEventListener('visibilitychange',function(){if(!document.hidden){poll();if(curTab==='test')pollTest();if(curTab==='ab')pollAb();if(curTab==='room')pollRoom();}});" +
             "</script></body></html>";
     }
 
@@ -1512,8 +1574,9 @@ namespace RoomfillDash
             Check("web: oversized body -> 413", res.Status == 413, ref fail);
 
             // 9. Placeholder routes -> 501 (behind auth); unattached /api/test/* & /api/room/* -> 503 / 403
-            res = r.Handle("POST", "/api/ab/start", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
-            Check("web: placeholder /api/ab/start -> 501", res.Status == 501, ref fail);
+            res = r.Handle("GET", "/api/dialogue", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(2.4));
+            Check("web: hidden banners stay hidden", WebPage.Html.Contains(".hide{display:none!important}"), ref fail);
+            Check("web: placeholder /api/dialogue -> 501", res.Status == 501, ref fail);
             res = r.Handle("POST", "/api/test/start", "", null, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
             Check("web: /api/test/start without token -> 403", res.Status == 403, ref fail);
             res = r.Handle("GET", "/api/test/state", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(2.4));

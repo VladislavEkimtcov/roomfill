@@ -36,23 +36,23 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
 
 ```
 ╭ ROOMFILL 0.3.0 ─────────────────────────────────────────────────────────────────────── ● LIVE  09:46:50 ╮
-│  MODE  ▶ SURROUND UPMIX  + AI     ○ original stereo                         layout auto -> 5.1 (0x60F) │
+│  MODE  ► SURROUND UPMIX  + AI     ○ original stereo                         layout auto -> 5.1 (0x60F) │
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- APPS ──────────▶ WINDOWS MIX ───▶ EQUALIZER APO ─▶ ROOMFILL ──────▶ AI ASSIST ─────▶ TV / BAR
+ APPS ──────────► WINDOWS MIX ───► EQUALIZER APO ─► ROOMFILL ──────► AI ASSIST ─────► TV / BAR
  ● silent         ● 5.1 48 kHz     ● hooked         ● UPMIX          ● ACTIVE         ● on
  UPMIXING  stereo -> 6 ch, AI steering dialogue to the centre.
 
 ── LEVELS ──────────────── dBFS, from the plugin    ── UPMIX ───────────────────────────── limiter -0.4 dB
   in  L   ██████████░░░░┃░░░░░░░░░░░  -36.9           width       ██░░░░░░░░ corr  0.78 ▆▆▆▆▆▆▇▇▇▇█████
-      R   ██████████░░░░┃░░░░░░░░░░░  -37.7           to centre   ████░░░░░░        37% ▅▅▅▅▄▄▄▄▄▄▄▄▄▃▃
-  out FL  ███████░░░░┃░░░░░░░░░░░░░░  -44.5           to rears    ██░░░░░░░░        15% ▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂
+      R   ██████████░░░░┃░░░░░░░░░░░  -37.7           to centre   ████░░░░░░        37% ▓▓▓▓▄▄▄▄▄▄▄▄▄▒▒
+  out FL  ███████░░░░┃░░░░░░░░░░░░░░  -44.5           to rears    ██░░░░░░░░        15% ░░░░░░░░░░░░░░░
       FR  ███████░░░░┃░░░░░░░░░░░░░░  -44.5           dials       centre 0.89  rears 0.81  lock 0.90
       C   █████████░░░░░┃░░░░░░░░░░░  -38.5           by scene           -0.01        +0.01        0.00
       LFE ░░░░░░░░░░░░░░░░░░░░░░░░░░   -inf           upmixed     0m 33s so far, 100% wet
       SL  █████░░░░┃░░░░░░░░░░░░░░░░  -49.0
       SR  █████░░░░┃░░░░░░░░░░░░░░░░  -49.6         ── AI ──────────────────────── DeepFilterNet3 + YAMNet
                                                       state       ● ACTIVE  on GPU (DirectML)
-── SOURCES ──────────────────────────────────────     dialogue    █░░░░░░░░░        10% ▃▃▃▂▂▂▂▂▂▁▁▁▁▁▁
+── SOURCES ──────────────────────────────────────     dialogue    █░░░░░░░░░        10% ▒▒▒░░░░░░░░░░░░
   no app has audio open                               inference    13.8 ms w 0.95 age  0 ▃▃▄▃▄▄▃▃▃▃▄▃▄▄▃
                                                       scene       speech ░░░░░░ 0.03 music  ░░░░░░ 0.01
                                                                   crowd  ░░░░░░ 0.00 nature ░░░░░░ 0.07
@@ -87,6 +87,8 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
 - **AI:** state, GPU or CPU, inference time, how much dialogue it hears, and the scene scores.
 - **Resources:** the AI process's CPU, RAM and GPU time; the PC's CPU, GPU, VRAM and temperature; and the yield guard.
 - **Events:** the last few changes, such as mode switches, the AI yielding, scene changes, apps starting, or the output changing.
+
+**Blind A/B test (`[B]`, or the A/B tab on the phone):** play something in stereo and find out whether you really prefer the original, the upmix, or the upmix with AI. Roomfill first makes them equally loud on what is playing (about 20 seconds), then hides two of them behind A and B, nine times. Neither screen shows which is which until the end, when you get the votes per pair and whether they could be chance. Votes are kept in `C:\ProgramData\Roomfill\ab.csv`. Your mode comes back when the test ends; if the dashboard was killed, it comes back at the next start.
 
 `1` / `2` / `Space` switch between the two modes. **Surround upmix** spreads stereo over 5.1/7.1, with the AI if it's installed; **original stereo** plays on front left/right only. `A` keeps the upmix and turns the AI on or off. `L` flips the output to stereo (for example, headphones gaming) and back. `O` makes the TV the Windows output. `E` opens the tuning, `G` the logs, `R` runs a repair. The same things work as commands:
 
@@ -173,6 +175,7 @@ src/sidecar/     roomfill_ai.py   (--offline, --scene, --bench, --selftest)
 src/keeper/      Keeper.cs        (--status, --once, --unhook)
 src/dash/        Dash.cs          the dashboard (--once, --selftest: diagnosis checks for mocked situations)
                  Dialogue.cs      the dialogue view ([D]): spectrogram of the input, tinted where the AI hears speech
+                 AbTest.cs        the blind A/B test ([B] and the phone's A/B tab)
 src/Roomfill.template.ps1         installer/toggle; tools/bundle.py splices the sources in -> Roomfill.ps1
 tests/           test material and checks (speech mix with ground truth, masks, provider parity, yield, scenes)
 ```

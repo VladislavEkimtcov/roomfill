@@ -379,8 +379,10 @@ namespace RoomfillDash
     public static class Glyph
     {
         public const string Full = "\u2588", Light = "\u2591", H = "\u2500", V = "\u2502", TL = "\u256D", TR = "\u256E", BL = "\u2570", BR = "\u256F",
-            Arrow = "\u25B6", On = "\u25CF", Off = "\u25CB", Warn = "\u25B2", Peak = "\u2503";
-        public static readonly char[] Spark = { '\u2581', '\u2582', '\u2583', '\u2584', '\u2585', '\u2586', '\u2587', '\u2588' };
+            Arrow = "\u25BA", On = "\u25CF", Off = "\u25CB", Warn = "\u25B2", Peak = "\u2503";
+        // Only characters Consolas has (the default console font): it lacks the eighth blocks and U+25B6, which show as boxes.
+        public static readonly char[] Spark = { '\u2591', '\u2592', '\u2593', '\u2588' };
+        public const string InConsolas = "\u2500\u2502\u2503\u2514\u2524\u256D\u256E\u256F\u2570\u2580\u2584\u2588\u2591\u2592\u2593\u25B2\u25BA\u25CB\u25CF";
         public static string Rep(string s, int n) { if (n <= 0) return ""; var b = new StringBuilder(s.Length * n); for (int i = 0; i < n; i++) b.Append(s); return b.ToString(); }
     }
 
@@ -510,7 +512,7 @@ namespace RoomfillDash
         static void Spark(Fb f, float[] h, double lo, double hi, Col c)
         {
             var b = new StringBuilder();
-            foreach (float x in h) { int i = (int)Math.Floor((Math.Max(lo, Math.Min(hi, x)) - lo) / (hi - lo + 1e-9) * 7.999); b.Append(Glyph.Spark[Math.Max(0, Math.Min(7, i))]); }
+            foreach (float x in h) { int i = (int)Math.Floor((Math.Max(lo, Math.Min(hi, x)) - lo) / (hi - lo + 1e-9) * (Glyph.Spark.Length - 0.001)); b.Append(Glyph.Spark[Math.Max(0, Math.Min(Glyph.Spark.Length - 1, i))]); }
             f.W(b.ToString(), c);
         }
         static void Title(Fb f, string t, int w, string right = "")
@@ -750,7 +752,7 @@ namespace RoomfillDash
             foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" ROOM   ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "correction" }, new[] { "T", "speaker test" }, new[] { "D", "dialogue view" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "correction" }, new[] { "T", "speakers" }, new[] { "D", "dialogue" }, new[] { "B", "blind A/B" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
             bool webOn = c.Web != null && c.Web.Running;
@@ -1237,6 +1239,7 @@ namespace RoomfillDash
         static volatile Ctx latestCtx;
         static SpeakerTestController speakerTest;
         static RoomProbeController roomProbe;
+        static AbTestController abTest;
         static readonly List<Tuple<string, Col>> spkEvents = new List<Tuple<string, Col>>();
         static readonly object spkEvGate = new object();
 
@@ -1324,6 +1327,7 @@ namespace RoomfillDash
             if (web == null) web = new WebServer(webPort);
             if (speakerTest != null) web.Router.AttachSpeakerTest(speakerTest);
             if (roomProbe != null) web.Router.AttachRoomProbe(roomProbe);
+            if (abTest != null) web.Router.AttachAbTest(abTest);
             if (web.Running) return "phone web already running: " + web.Url;
             string err;
             if (!web.Start(out err)) return "phone web failed: " + err;
@@ -1369,6 +1373,7 @@ namespace RoomfillDash
         {
             if (roomProbe != null && roomProbe.Locked) return "room check is running: [M] then Esc stops it";
             if (speakerTest != null && speakerTest.Locked) return "speaker test is running: [T] then Esc stops it";
+            if (abTest != null && abTest.Locked) return "blind A/B test is running: Esc stops it";
             return "";
         }
         static bool SetModeSync(string mode)
@@ -1455,6 +1460,10 @@ namespace RoomfillDash
             return code == 0 ? (last.Length > 0 ? last : jobWhat + ": done") : "failed: " + last;
         }
 
+        delegate bool CtrlHandler(int ev);
+        static CtrlHandler onClose;                     // kept here so it isn't collected
+        [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(CtrlHandler h, bool add);
+
         static int Live()
         {
             keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
@@ -1473,14 +1482,20 @@ namespace RoomfillDash
             Console.CursorVisible = false; Console.Clear();
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
-            bool qrView = false, testView = false, roomView = false, dlgView = false, pickingWrong = false;
+            bool qrView = false, testView = false, roomView = false, dlgView = false, abView = false, pickingWrong = false;
             var tap = new DialogueTap();
             int pickIdx = 0;
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data);
             roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data, delegate { return RoomTxtStore.PathFor(eq); });
-            speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : ""; };
-            roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : ""; };
+            speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : abTest.Locked ? "blind A/B test is running" : ""; };
+            roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : abTest.Locked ? "blind A/B test is running" : ""; };
+            string incPath = eq == null ? "" : Path.Combine(eq, @"config\roomfill.txt");
+            if (eq != null && AbFiles.Recover(incPath, Data)) dash.AddEvent("blind A/B was cut off last time: your mode is restored", Col.Yellow);
+            abTest = new AbTestController(delegate { return latestCtx; }, ShmView.Read, SetModeSync, QueueSpkEvent, delegate { if (eq == null) throw new InvalidOperationException("Equalizer APO is not installed"); return new AbFiles(incPath, Data); }, Data);
+            abTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : roomProbe.Locked ? "room check is running" : ""; };
+            onClose = delegate(int ev) { abTest.AbortAndWait(); return false; };      // the window's X button: put the mode back first
+            SetConsoleCtrlHandler(onClose, true);
             var clock = Stopwatch.StartNew(); int frames = 0;
             if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
             if (forceWeb || string.Equals(Setting("companion", "off"), "on", StringComparison.OrdinalIgnoreCase))
@@ -1506,6 +1521,8 @@ namespace RoomfillDash
                     }
                     var spkSnap = speakerTest.Snapshot();
                     var roomSnap = roomProbe.Snapshot();
+                    var abSnap = abTest.Snapshot();
+                    if (abSnap.Active && !abView) { abView = true; testView = roomView = dlgView = false; tap.Stop(); Console.Clear(); }   // the main screen would give the mode away
                     string spkKey = spkSnap.Phase + ":" + spkSnap.Index;
                     if (spkKey != lastSpkKey) { pickingWrong = false; pickIdx = 0; lastSpkKey = spkKey; }
                     if (web != null && web.Running)
@@ -1533,7 +1550,8 @@ namespace RoomfillDash
                             }
                         }
                         bool tgtAct = c.Au != null && c.Au.Target != null && c.Au.Target.Active;
-                        web.Router.UpdateState(Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web, spkSnap, roomSnap), c.Mode, c.AiInstalled, tgtAct);
+                        web.Router.UpdateState(abSnap.Active ? Json.BuildState(AbJson.Hide(c), AbJson.HiddenDiag(), dash.Events, c.Web, spkSnap, roomSnap, true)
+                                                             : Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web, spkSnap, roomSnap, false), c.Mode, c.AiInstalled, tgtAct);
                     }
                     string showMsg = (!testView && !roomView && !qrView && spkSnap.Active && string.IsNullOrEmpty(msg)) ? "speaker test running  [T] open"
                                    : (!testView && !roomView && !qrView && roomSnap.Active && string.IsNullOrEmpty(msg)) ? "room probe running  [M] open"
@@ -1542,6 +1560,7 @@ namespace RoomfillDash
                     var frame = qrView ? Dashboard.BuildQrModal(c.Web, showMsg, W)
                               : testView ? Dashboard.BuildSpeakerTest(spkSnap, pickingWrong, pickIdx, webRunning, c.Version, showMsg, W)
                               : roomView ? Dashboard.BuildRoomProbe(roomSnap, webRunning, c.Version, showMsg, W)
+                              : abView ? AbView.Build(abSnap, showMsg, W)
                               : dlgView ? DialogueView.Build(c, tap.Snapshot(DialogueView.Columns(W)), vt, showMsg, W)
                               : dash.Build(c, showMsg, W, maxEv);
                     frames++;
@@ -1556,6 +1575,28 @@ namespace RoomfillDash
                         if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 'p') { qrView = false; Console.Clear(); continue; }
                         if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
                         if (ch == 'w') { StopWeb(); qrView = false; msg = "phone web stopped"; msgUntil = DateTime.Now.AddSeconds(6); Console.Clear(); }
+                        continue;
+                    }
+                    if (abView)
+                    {
+                        msgUntil = DateTime.Now.AddSeconds(6);
+                        string err = ""; int code; bool ok = true;
+                        if (ch == 'p')
+                        {
+                            if (web == null || !web.Running) msg = StartWeb();
+                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
+                            continue;
+                        }
+                        if (key.Value.Key == ConsoleKey.Escape) { if (abSnap.Active) { abTest.Stop("tui"); msg = "stopping..."; } else { abView = false; Console.Clear(); } continue; }
+                        if (!abSnap.Active)
+                        {
+                            if (ch == 'q') { abView = false; Console.Clear(); continue; }
+                            if (key.Value.Key == ConsoleKey.Enter) { ok = abTest.Start("tui", out err, out code); Console.Clear(); }
+                        }
+                        else if (ch == 'a' || key.Value.Key == ConsoleKey.LeftArrow) ok = abTest.Listen("A", "tui", out err, out code);
+                        else if (ch == 'b' || key.Value.Key == ConsoleKey.RightArrow) ok = abTest.Listen("B", "tui", out err, out code);
+                        else if (ch == '1' || ch == '2' || ch == '0') ok = abTest.Vote(ch == '1' ? "A" : ch == '2' ? "B" : "none", abSnap.Index, "tui", out err, out code);
+                        msg = ok ? "" : err;
                         continue;
                     }
                     if (roomView)
@@ -1707,6 +1748,7 @@ namespace RoomfillDash
                         case 'a': if (!c.AiInstalled) msg = "the AI is not installed"; else RunScript(c.Mode == "ai" ? "dsp" : "ai", ref msg); break;
                         case 't': testView = true; pickingWrong = false; pickIdx = 0; Console.Clear(); break;
                         case 'd': dlgView = true; tap.Start(); Console.Clear(); break;
+                        case 'b': abView = true; Console.Clear(); break;
                         case 'm': roomView = true; Console.Clear(); break;
                         case 'c': msg = ToggleRoomCorrection(); break;
                         case 'f': msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); break;
@@ -1735,6 +1777,7 @@ namespace RoomfillDash
             finally
             {
                 tap.Dispose();
+                abTest.AbortAndWait();
                 if (roomProbe != null) roomProbe.AbortAndWait();
                 if (speakerTest != null) speakerTest.AbortAndWait();
                 StopWeb();
@@ -1843,6 +1886,19 @@ namespace RoomfillDash
             fail += RoomProbeSelfTest.Run();
             fail += WebSelfTest.Run();
             fail += DialogueSelfTest.Run();
+            fail += AbSelfTest.Run();
+            // every screen, at three widths: nothing too wide, and only characters the default console font has
+            var glyphs = new HashSet<char>(); int abWide = 0;
+            Action<List<List<Seg>>> look = delegate(List<List<Seg>> fr) { foreach (var l in fr) foreach (var g in l) foreach (char x in g.T) if (x > 126) glyphs.Add(x); };
+            foreach (int w in new[] { 80, 104, 118 }) foreach (var s in AbSelfTest.Samples()) { var fr = AbView.Build(s, "", w); look(fr); if (w > 80) abWide += fr.Count(l => Fb.Len(l) > w); }
+            Console.WriteLine((abWide == 0 ? "PASS  " : "FAIL  ") + "blind A/B views fit"); if (abWide != 0) fail++;
+            foreach (var t in cases) for (int k = 0; k < 3; k++) look(dash.Build(new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, AiInstalled = true, Web = wi }, "", 104, 5));
+            look(Dashboard.BuildQrModal(wi, "", 104)); look(Dashboard.BuildSpeakerTest(spPlay, false, 0, true, "test", "", 104)); look(Dashboard.BuildSpeakerTest(sp71, true, 2, true, "test", "", 104)); look(Dashboard.BuildSpeakerTest(spDone, false, 0, true, "test", "", 104));
+            look(Dashboard.BuildRoomProbe(rpIdle, true, "test", "", 104)); look(Dashboard.BuildRoomProbe(rpPlay, true, "test", "", 104)); look(Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104));
+            foreach (bool colour in new[] { true, false }) look(DialogueView.Build(cc, new DialogueSnapshot { Cols = 20, Db = new float[20, DialogueTap.Rows], Mask = new float[20, DialogueTap.Rows] }, colour, "", 104));
+            string odd = new string(glyphs.Where(x => Glyph.InConsolas.IndexOf(x) < 0).ToArray());
+            Console.WriteLine((odd.Length == 0 && glyphs.Count > 10 ? "PASS  " : "FAIL  ") + "all screens use characters Consolas has (" + glyphs.Count + " kinds)" + string.Concat(odd.Select(x => " U+" + ((int)x).ToString("X4")).ToArray()));
+            if (odd.Length != 0 || glyphs.Count <= 10) fail++;
             // dialogue view: what it says in each situation, and that it fits
             var dlOff = Shm(1, 3); var dlDead = Shm(1, 1); dlDead.SideFresh = false;
             var dlMask = new DialogueSnapshot { AnyMask = true };
