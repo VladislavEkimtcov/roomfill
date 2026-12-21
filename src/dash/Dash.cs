@@ -317,12 +317,23 @@ namespace RoomfillDash
     {
         public string Format = "", Accepts = "";
         public bool Hooked, HookKnown, Present, ApoOk = true;
+        /// <summary>The background keeper is gone (it runs as SYSTEM in session 0; our own --status runs don't count).</summary>
+        public bool Down; DateTime nextLook = DateTime.MinValue; int missed; public int Looks;
+        void Look()
+        {
+            if (DateTime.Now < nextLook) return;
+            nextLook = DateTime.Now.AddSeconds(3);
+            bool found = false; int own = -1; try { if (proc != null) own = proc.Id; } catch { }
+            foreach (var p in Process.GetProcessesByName("RoomfillKeeper")) { try { if (p.SessionId == 0 && p.Id != own) found = true; } catch { found = true; } finally { p.Dispose(); } }
+            Looks++; missed = found ? 0 : missed + 1; Down = missed >= 2;
+        }
         Process proc; DateTime next = DateTime.MinValue;
         public string Exe;
 
         public void Poll()
         {
             if (Exe == null || !File.Exists(Exe)) return;
+            Look();
             if (proc != null)
             {
                 if (!proc.HasExited) return;
@@ -474,7 +485,7 @@ namespace RoomfillDash
             Stage tv = tgtOn ? (paused ? new Stage("TV / BAR", "not in use", Col.DarkGray) : defElsewhere ? new Stage("TV / BAR", "not default", Col.Yellow) : new Stage("TV / BAR", "on", Col.Green)) : new Stage("TV / BAR", "off", Col.Red);
             d.Stages.AddRange(new[] { apps, mix, apo, rf, ai, tv });
 
-            if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. The keeper waits and restores surround when it is back."; }
+            if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. " + (k.Down ? "" : "The keeper waits and restores surround when it is back."); }
             else if (paused) { d.Sev = "pause"; d.Head = "PAUSED   Windows plays to \"" + def.Name + "\", which Roomfill leaves alone. It carries on when the TV is the output again.  [O] switch back"; }
             else if (k.HookKnown && !k.Hooked) { d.Sev = "halt"; d.Head = "HALTED   the TV output is not hooked into the audio engine.  [R] repair"; }
             else if (stereoOut) { d.Sev = "halt"; d.Head = c.Layout == "stereo" ? "HALTED   layout is set to stereo: nothing to upmix into.  [L] back to surround" : "HALTED   the TV offers stereo only right now (eARC renegotiating?). The keeper switches to surround as soon as it can."; }
@@ -495,6 +506,7 @@ namespace RoomfillDash
             else { d.Sev = "idle"; d.Head = "READY    nothing playing. " + (aiOn ? "Roomfill and the AI start" : "Roomfill starts") + " with the next sound."; }
             if ((c.Night > 0 || c.Boost > 0) && c.Mode != "off" && c.Mode != "hidden" && !c.ExtrasReached) d.Notes.Add(new Seg("night mode / voices are set but the plugin isn't using them: press the key again; if that doesn't help, [R] repair updates the plugin", Col.Yellow));
             if (live && pm == 1 && aiOn && (shm.Rate < 44000 || shm.Rate > 48100)) d.Notes.Add(new Seg("the TV output runs at " + shm.Rate + " Hz: the AI only works at 48000. Set 48000 Hz in Windows' sound settings", Col.Yellow));
+            if (k.Down) d.Notes.Add(new Seg("the keeper is not running: surround won't come back by itself after the TV was off.  [R] repair", Col.Yellow));
             if (elsewhere.Count > 0 && !paused) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
             if (live && shm.LimiterDb < -3) d.Notes.Add(new Seg(string.Format(CultureInfo.InvariantCulture, "limiter working hard ({0:0.0} dB): turn the source down a little", shm.LimiterDb), Col.Yellow));
             return d;
@@ -1471,7 +1483,7 @@ namespace RoomfillDash
         {
             keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
             var t0 = DateTime.Now;
-            while ((DateTime.Now - t0).TotalSeconds < 4 && !keeper.HookKnown) { keeper.Poll(); Audiodg(); Thread.Sleep(100); }
+            while ((DateTime.Now - t0).TotalSeconds < 5 && (!keeper.HookKnown || keeper.Looks < 2)) { keeper.Poll(); Audiodg(); Thread.Sleep(100); }
             Thread.Sleep(300);
             var dash = new Dashboard();
             Screen.Plain(dash.Build(Gather(), "", 104, 5), 104, !Console.IsOutputRedirected, false);
@@ -1863,6 +1875,7 @@ namespace RoomfillDash
             var hot = Shm(); hot.LimiterDb = -6.5f;
             var cases = new List<Case> {
                 new Case { N = "TV off", K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^STOPPED", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "TV off, keeper dead", K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true }, Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = @"^STOPPED .*unplugged\. *$", Note = "keeper is not running", StageLabel = "TV / BAR", StageText = "off" },
                 new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^PAUSED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not in use", Shows = @"PAUSED  \d" },
                 new Case { N = "headphones default, vlc still on the TV", K = K(), Shm = Shm(1, 1), Au = Au(Ep("bt", "Headphones"), Tv, S("vlc"), S("chrome", true, false, "Headphones")), Head = "^UPMIXING +stereo from vlc", Note = "chrome -> Headphones", StageLabel = "TV / BAR", StageText = "not default" },
                 new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
