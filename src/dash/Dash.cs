@@ -716,12 +716,14 @@ namespace RoomfillDash
                 f.W("  companion   ", Col.DarkGray);
                 if (c.Web.LocalhostOnly)
                 {
-                    f.W(Glyph.Warn + " localhost:" + c.Web.Port + " only (missing URL ACL: [R] repair)", Col.Yellow);
+                    f.W(Glyph.Warn + " localhost:" + c.Web.Port + " only (missing URL ACL: [F] fix firewall/ACL)", Col.Yellow);
                 }
                 else
                 {
                     f.W("web ", Col.DarkGray); f.W(Glyph.On + " on ", Col.Green); f.W(c.Web.Host + ":" + c.Web.Port, Col.White);
-                    if (c.Web.ConnectedPhones > 0)
+                    if (c.Web.Net != null && c.Web.Net.Checked && !c.Web.Net.OkForLan)
+                        f.W("  " + Glyph.Warn + " firewall blocked ([F] fix)", Col.Yellow);
+                    else if (c.Web.ConnectedPhones > 0)
                         f.W("  " + c.Web.ConnectedPhones + " phone" + (c.Web.ConnectedPhones == 1 ? "" : "s") + " connected (last " + c.Web.LastSeenSec + " s ago)", Col.Cyan);
                     else
                         f.W("  no phone connected  [P] QR", Col.DarkGray);
@@ -739,11 +741,14 @@ namespace RoomfillDash
             // keys
             f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
             f.W(" MODES  ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" }, new[] { "T", "speaker test" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            f.NL();
+            f.W(" ROOM   ", Col.DarkGray);
+            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "correction" }, new[] { "T", "speaker test" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
             bool webOn = c.Web != null && c.Web.Running;
-            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "to TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
@@ -973,6 +978,136 @@ namespace RoomfillDash
             return f.Lines;
         }
 
+        public static List<List<Seg>> BuildRoomProbe(RoomProbeSnapshot st, bool webOn, string version, string msg, int W)
+        {
+            var f = new Fb();
+            if (st == null) st = new RoomProbeSnapshot();
+            string phase = st.Phase ?? "idle";
+            Col pcol = phase == "review" || phase == "applied" ? Col.Green : phase == "playing" || phase == "probing" || phase == "analyzing" ? Col.Cyan : phase == "aborted" ? Col.Yellow : phase == "error" ? Col.Red : Col.DarkGray;
+            string title = " ROOMFILL " + (version ?? "") + "  ROOM CHECK (SOUND PROBE) ";
+            string now = DateTime.Now.ToString("HH:mm:ss");
+            string ptxt = phase.ToUpperInvariant();
+            int rightLen = 3 + ptxt.Length + 2 + now.Length + 1;
+            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
+            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length - rightLen)), Col.DarkGray);
+            f.W(" " + Glyph.On + " ", pcol); f.W(ptxt + "  " + now + " ", Col.White); f.W(Glyph.TR, Col.DarkGray); f.NL();
+            f.NL();
+
+            if (!string.IsNullOrEmpty(st.Error))
+            {
+                foreach (string l in Wrap("ERROR: " + st.Error, W - 4, 7)) { f.W("  " + l, Col.Red); f.NL(); }
+                f.NL();
+            }
+
+            // Room.txt status strip
+            f.W("  room.txt    ", Col.DarkGray);
+            if (!st.RoomTxtExists) f.W("not calibrated yet", Col.DarkGray);
+            else if (st.RoomTxtActive) f.W(Glyph.On + " ACTIVE (cut-only levels + delays, PC PCM only)", Col.Green);
+            else f.W(Glyph.Off + " bypassed  [C] enable", Col.Yellow);
+            f.NL();
+
+            // Preflight + Mic
+            Title(f, "CHECKS & PHONE MIC", W);
+            if (st.PreflightOk) { f.W("  " + Glyph.On + " PC ready: " + st.LayoutCh + " ch (" + st.MaskHex + "), TV default, no active app audio.", Col.Green); f.NL(); }
+            else { foreach (string iss in st.PreflightIssues) { foreach (string l in Wrap(Glyph.Warn + " " + iss, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); } } }
+
+            var m = st.Mic ?? new ProbeMicStatus();
+            f.W("  phone mic   ", Col.DarkGray);
+            if (!m.MicOk) f.W(webOn ? "waiting (open Room check tab on phone, [P] QR)" : "companion web off ([P] starts QR)", Col.DarkGray);
+            else if (!m.ProcessingOff) f.W(Glyph.Warn + " REFUSED: processing ON (" + m.BadFlags + ")", Col.Red);
+            else
+            {
+                f.W(Glyph.On + " raw " + m.SampleRate + " Hz (EC/NS/AGC off)  ", Col.Green);
+                double a = Math.Pow(10.0, Math.Max(-120.0, m.RmsDb) / 20.0);
+                Meter(f, a, a, 16);
+                f.W(" " + DbText(a) + " dB", m.Clipping ? Col.Red : Col.Gray);
+            }
+            f.NL();
+
+            if (st.ProbeResult != null)
+            {
+                f.W("  level probe ", Col.DarkGray);
+                f.W(F("{0:0} dBFS  noise {1:0.0} dB  probe {2:0.0} dB  SNR {3:0.0} dB ", st.ProbeResult.LevelDb, st.ProbeResult.NoiseDb, st.ProbeResult.ProbeDb, st.ProbeResult.SnrDb), st.ProbeResult.Ok ? Col.Green : Col.Yellow);
+                f.W(st.ProbeResult.Ok ? "(OK >= 30 dB)" : "(low: step +6 dB)", st.ProbeResult.Ok ? Col.Green : Col.Yellow);
+                f.NL();
+            }
+            f.NL();
+
+            // Active sweep / upload progress
+            if (phase == "playing" || phase == "probing")
+            {
+                Title(f, phase == "probing" ? "LEVEL PROBE" : "MEASURING SEAT " + st.CurrentSeat, W);
+                f.W("  channel     ", Col.DarkGray); f.W(Glyph.Arrow + " " + st.ActiveChannel, Col.Green);
+                f.W("   progress " + st.ProgressPct + "%  ", Col.White);
+                Frac(f, st.ProgressPct / 100.0, Math.Max(10, W - 46), Col.Cyan); f.NL();
+                f.W("  Keep the room quiet and the phone flat where your head sits.", Col.DarkGray); f.NL();
+                f.NL();
+            }
+            else if (phase == "uploading")
+            {
+                Title(f, "UPLOADING", W);
+                double pct = st.UploadTotalBytes > 0 ? (double)st.UploadedBytes / st.UploadTotalBytes : 0.0;
+                f.W("  receiving   ", Col.DarkGray); f.W((st.UploadedBytes / 1024) + " / " + (st.UploadTotalBytes / 1024) + " KB  ", Col.White);
+                Frac(f, pct, Math.Max(10, W - 44), Col.Green); f.NL(); f.NL();
+            }
+
+            // Seats summary
+            Title(f, "CAPTURED SEATS (" + st.Seats.Count + "/" + st.TargetSeats + ")", W);
+            if (st.Seats.Count == 0) { f.W("  no seats captured yet (use the Room check tab on the phone)", Col.DarkGray); f.NL(); }
+            else
+            {
+                foreach (var s in st.Seats)
+                {
+                    if (!string.IsNullOrEmpty(s.Error)) { f.W("  Seat " + s.Seat + ": " + s.Error, Col.Yellow); f.NL(); }
+                    else
+                    {
+                        f.W("  Seat " + s.Seat + "  ", Col.White);
+                        f.W(F("{0}/{1} refs  offset {2:0.0} ms  drift {3:+0.0;-0.0;0.0} ppm  rms {4:0.00} ms", s.RefsMatched, s.RefsTotal, s.ClockOffsetMs, s.ClockDriftPpm, s.ClockRmsMs), Col.DarkCyan);
+                        f.NL();
+                    }
+                }
+            }
+            f.NL();
+
+            // Analysis / Review
+            if (st.Analysis != null && st.Analysis.Channels != null && st.Analysis.Channels.Count > 0)
+            {
+                var a = st.Analysis;
+                Title(f, "ANALYSIS & PROPOSED ROOM.TXT", W, a.SafetyOk ? "CUT-ONLY VERIFIED" : "CHECK");
+                f.W("  CH     ARRIVAL ms   SPREAD ms   LEVEL dB   DELAY ms   TRIM dB   SNR dB", Col.DarkGray); f.NL();
+                foreach (var c in a.Channels)
+                {
+                    string del = c.IsLfe ? "     -" : F("{0,6:0.00}", c.DelayMs);
+                    string trm = c.IsLfe ? "     -" : F("{0,6:0.00}", c.TrimDb);
+                    Col rc = c.SeatsValid == 0 ? Col.Red : (c.DelayMs > 15.0 ? Col.Yellow : Col.White);
+                    f.W(F("  {0,-5}  {1,10:0.00}   {2,9:0.00}   {3,8:0.0}     {4}    {5}   {6,6:0.0}", c.Name, c.ArrivalMs, c.ArrivalSpreadMs, c.LevelDb, del, trm, c.SnrDb), rc);
+                    f.NL();
+                }
+                foreach (string n in a.Notes)
+                {
+                    foreach (string l in Wrap(Glyph.Warn + " " + n, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
+                }
+                f.NL();
+            }
+
+            if (phase == "applied")
+            {
+                f.W("  " + Glyph.On + " Applied room.txt" + (string.IsNullOrEmpty(st.BackupPath) ? "." : " (backup: " + st.BackupPath + ")"), Col.Green); f.NL();
+                f.NL();
+            }
+
+            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
+            f.W(" ", Col.DarkGray);
+            if (phase == "review") { f.W("[Y]", Col.Cyan); f.W(" apply room.txt   "); f.W("[N]", Col.Cyan); f.W(" discard   "); }
+            else if (phase == "playing" || phase == "probing") { f.W("[Esc]", Col.Cyan); f.W(" abort sound   "); }
+            else { if (st.Seats.Count > 0) { f.W("[Enter]", Col.Cyan); f.W(" analyze   "); } f.W("[C]", Col.Cyan); f.W(" toggle corr   "); }
+            if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
+            f.W("[F]", Col.Cyan); f.W(" firewall   ");
+            f.W("[Esc]/[Q]", Col.Cyan); f.W(" back"); f.NL();
+            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
+            return f.Lines;
+        }
+
         public static List<List<Seg>> BuildQrModal(WebInfo web, string msg, int W)
         {
             var f = new Fb();
@@ -998,18 +1133,30 @@ namespace RoomfillDash
                 f.NL();
                 f.W("  URL      ", Col.DarkGray); f.W(web.Url, Col.White); f.NL();
                 f.W("  STATUS   ", Col.DarkGray);
-                if (web.LocalhostOnly) f.W(Glyph.Warn + " localhost only (missing URL ACL: [R] repair)", Col.Yellow);
+                if (web.LocalhostOnly) f.W(Glyph.Warn + " localhost only (missing URL ACL: [F] fix firewall/ACL)", Col.Yellow);
                 else { f.W(Glyph.On + " listening on LAN", Col.Green); f.W(web.ConnectedPhones > 0 ? "  (" + web.ConnectedPhones + " phone" + (web.ConnectedPhones == 1 ? "" : "s") + ", last " + web.LastSeenSec + " s ago)" : "  (waiting for phone to scan)", Col.Gray); }
                 f.NL();
-                if (web.PublicNetwork && !web.LocalhostOnly)
+                if (web.Net != null && web.Net.Checked)
                 {
-                    f.W("  NOTE     ", Col.DarkGray); f.W("active network profile is Public; firewall rule allows Private networks only", Col.Yellow); f.NL();
+                    f.W("  URL ACL  ", Col.DarkGray); f.W(web.Net.UrlAclOk ? (Glyph.On + " ok (" + web.Net.UrlAclUser + ")") : (Glyph.Warn + " missing"), web.Net.UrlAclOk ? Col.Green : Col.Yellow); f.NL();
+                    f.W("  FIREWALL ", Col.DarkGray);
+                    if (!web.Net.FirewallExists) f.W(Glyph.Warn + " missing rule '" + WebNetSetup.RuleName + "' (TCP " + web.Port + ")", Col.Yellow);
+                    else if (!web.Net.FirewallEnabled) f.W(Glyph.Warn + " rule disabled", Col.Yellow);
+                    else if (!web.Net.FirewallPortOk) f.W(Glyph.Warn + " rule port mismatch (needs TCP " + web.Port + ")", Col.Yellow);
+                    else if (!web.Net.ProfileCovered) f.W(Glyph.Warn + " blocked on " + web.Net.NetworkProfile + " (rule allows " + web.Net.FirewallProfiles + " only)", Col.Yellow);
+                    else f.W(Glyph.On + " ok (TCP " + web.Port + ", " + web.Net.FirewallProfiles + "/" + web.Net.FirewallRemote + ")", Col.Green);
+                    f.NL();
+                    f.W("  NETWORK  ", Col.DarkGray); f.W(web.Net.NetworkProfile + (web.Net.PublicNetwork ? " ([F] allows TCP " + web.Port + " on LocalSubnet only)" : ""), web.Net.PublicNetwork ? Col.Yellow : Col.Gray); f.NL();
+                }
+                else if (web.PublicNetwork && !web.LocalhostOnly)
+                {
+                    f.W("  NOTE     ", Col.DarkGray); f.W("active network profile is Public; press [F] to check/add LocalSubnet firewall rule", Col.Yellow); f.NL();
                 }
                 f.W("  SECURITY ", Col.DarkGray); f.W("random 128-bit token for this dashboard run only; closes when you quit", Col.DarkGray); f.NL();
             }
             f.NL();
             f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-            f.W(" ", Col.DarkGray); f.W("[Esc]/[P]/[Q]", Col.Cyan); f.W(" back to dashboard   "); f.W("[W]", Col.Cyan); f.W(" stop web server"); f.NL();
+            f.W(" ", Col.DarkGray); f.W("[F]", Col.Cyan); f.W(" add/fix firewall + ACL   "); f.W("[Esc]/[P]/[Q]", Col.Cyan); f.W(" back   "); f.W("[W]", Col.Cyan); f.W(" stop web"); f.NL();
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
         }
@@ -1076,17 +1223,19 @@ namespace RoomfillDash
         static WebServer web;
         static volatile Ctx latestCtx;
         static SpeakerTestController speakerTest;
+        static RoomProbeController roomProbe;
         static readonly List<Tuple<string, Col>> spkEvents = new List<Tuple<string, Col>>();
         static readonly object spkEvGate = new object();
 
         public static int Main(string[] args)
         {
             Script = Path.Combine(Root, "Roomfill.ps1");
-            bool once = false, self = false;
+            bool once = false, self = false, checkNet = false;
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--once") once = true;
                 else if (args[i] == "--selftest") self = true;
+                else if (args[i] == "--check-net") checkNet = true;
                 else if (args[i] == "--stats") stats = true;
                 else if (args[i] == "--companion") forceWeb = true;
                 else if (args[i] == "--port" && i + 1 < args.Length) { int p; if (int.TryParse(args[++i], out p)) webPort = p; }
@@ -1094,6 +1243,17 @@ namespace RoomfillDash
                 else if (args[i] == "--version" && i + 1 < args.Length) Version = args[++i];
             }
             if (self) return SelfTest.Run();
+            if (checkNet)
+            {
+                var ns = WebNetSetup.Check(webPort);
+                Console.WriteLine("port: " + ns.Port);
+                Console.WriteLine("network: " + ns.NetworkProfile + (ns.PublicNetwork ? " (Public)" : ""));
+                Console.WriteLine("urlacl: " + (ns.UrlAclOk ? "OK (" + ns.UrlAclUser + ")" : "MISSING"));
+                Console.WriteLine("firewall: " + (ns.FirewallExists ? (ns.FirewallEnabled ? "ENABLED" : "DISABLED") + " portOk=" + ns.FirewallPortOk + " profiles=" + ns.FirewallProfiles + " remote=" + ns.FirewallRemote : "MISSING"));
+                Console.WriteLine("okForLan: " + ns.OkForLan);
+                Console.WriteLine("summary: " + ns.Summary);
+                return ns.OkForLan ? 0 : 1;
+            }
             try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
             return once || Console.IsOutputRedirected ? Once() : Live();
         }
@@ -1150,10 +1310,43 @@ namespace RoomfillDash
         {
             if (web == null) web = new WebServer(webPort);
             if (speakerTest != null) web.Router.AttachSpeakerTest(speakerTest);
+            if (roomProbe != null) web.Router.AttachRoomProbe(roomProbe);
             if (web.Running) return "phone web already running: " + web.Url;
             string err;
             if (!web.Start(out err)) return "phone web failed: " + err;
-            return web.LocalhostOnly ? "phone web started (localhost only: missing URL ACL)" : "phone web started on " + web.Host + ":" + web.Port + "  [P] QR";
+            return web.LocalhostOnly ? "phone web started (localhost only: [F] fix firewall/ACL)" : "phone web started on " + web.Host + ":" + web.Port + "  [P] QR";
+        }
+        static string FixFirewallAndAcl()
+        {
+            var before = WebNetSetup.Check(webPort);
+            if (before.OkForLan)
+            {
+                if (web != null) web.SetNetStatus(before);
+                return "LAN access already OK: " + before.Summary;
+            }
+            WebNetStatus after;
+            string summary;
+            bool ok = WebNetSetup.AddAndVerify(webPort, Script, before.PublicNetwork, out after, out summary);
+            if (web != null)
+            {
+                web.SetNetStatus(after);
+                if (ok && web.LocalhostOnly)
+                {
+                    StopWeb();
+                    StartWeb();
+                }
+            }
+            return summary;
+        }
+        static string ToggleRoomCorrection()
+        {
+            string rtPath = RoomTxtStore.PathFor(eq);
+            bool ex, act;
+            RoomTxtStore.Inspect(rtPath, out ex, out act);
+            if (!ex) return "no room.txt yet: run [M] room check first";
+            string err;
+            if (!RoomTxtStore.SetEnabled(rtPath, !act, out err)) return "room.txt toggle failed: " + err;
+            return !act ? "room correction ENABLED (PC PCM only)" : "room correction BYPASSED";
         }
         static void StopWeb()
         {
@@ -1261,10 +1454,11 @@ namespace RoomfillDash
             Console.CursorVisible = false; Console.Clear();
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
-            bool qrView = false, testView = false, pickingWrong = false;
+            bool qrView = false, testView = false, roomView = false, pickingWrong = false;
             int pickIdx = 0;
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data);
+            roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(), Data, delegate { return RoomTxtStore.PathFor(eq); });
             var clock = Stopwatch.StartNew(); int frames = 0;
             if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
             if (forceWeb || string.Equals(Setting("companion", "off"), "on", StringComparison.OrdinalIgnoreCase))
@@ -1278,7 +1472,7 @@ namespace RoomfillDash
                 {
                     int W = 100; try { W = Math.Max(80, Math.Min(118, Console.WindowWidth - 1)); } catch { }
                     if (W != lastW) { Console.Clear(); lastW = W; }
-                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 43 : 42))); } catch { }
+                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 44 : 43))); } catch { }
                     string done = JobDone(); if (done != null) { msg = done; msgUntil = DateTime.Now.AddSeconds(6); }
                     if (job == null && DateTime.Now > msgUntil) msg = "";
                     var c = Gather();
@@ -1289,6 +1483,7 @@ namespace RoomfillDash
                         spkEvents.Clear();
                     }
                     var spkSnap = speakerTest.Snapshot();
+                    var roomSnap = roomProbe.Snapshot();
                     string spkKey = spkSnap.Phase + ":" + spkSnap.Index;
                     if (spkKey != lastSpkKey) { pickingWrong = false; pickIdx = 0; lastSpkKey = spkKey; }
                     if (web != null && web.Running)
@@ -1314,12 +1509,15 @@ namespace RoomfillDash
                             }
                         }
                         bool tgtAct = c.Au != null && c.Au.Target != null && c.Au.Target.Active;
-                        web.Router.UpdateState(Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web, spkSnap), c.Mode, c.AiInstalled, tgtAct);
+                        web.Router.UpdateState(Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web, spkSnap, roomSnap), c.Mode, c.AiInstalled, tgtAct);
                     }
-                    string showMsg = (!testView && !qrView && spkSnap.Active && string.IsNullOrEmpty(msg)) ? "speaker test running  [T] open" : msg;
+                    string showMsg = (!testView && !roomView && !qrView && spkSnap.Active && string.IsNullOrEmpty(msg)) ? "speaker test running  [T] open"
+                                   : (!testView && !roomView && !qrView && roomSnap.Active && string.IsNullOrEmpty(msg)) ? "room probe running  [M] open"
+                                   : msg;
                     bool webRunning = web != null && web.Running;
                     var frame = qrView ? Dashboard.BuildQrModal(c.Web, showMsg, W)
                               : testView ? Dashboard.BuildSpeakerTest(spkSnap, pickingWrong, pickIdx, webRunning, c.Version, showMsg, W)
+                              : roomView ? Dashboard.BuildRoomProbe(roomSnap, webRunning, c.Version, showMsg, W)
                               : dash.Build(c, showMsg, W, maxEv);
                     frames++;
                     if (vt) Screen.Vt(frame, W); else Screen.Plain(frame, W, true, true);
@@ -1331,7 +1529,44 @@ namespace RoomfillDash
                     if (qrView)
                     {
                         if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 'p') { qrView = false; Console.Clear(); continue; }
+                        if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
                         if (ch == 'w') { StopWeb(); qrView = false; msg = "phone web stopped"; msgUntil = DateTime.Now.AddSeconds(6); Console.Clear(); }
+                        continue;
+                    }
+                    if (roomView)
+                    {
+                        msgUntil = DateTime.Now.AddSeconds(6);
+                        if (key.Value.Key == ConsoleKey.Escape)
+                        {
+                            if (roomSnap.Active) { roomProbe.Abort("tui"); msg = "room probe aborted"; }
+                            else { roomView = false; Console.Clear(); }
+                            continue;
+                        }
+                        if (ch == 'q' || ch == 'm') { if (!roomSnap.Active) { roomView = false; Console.Clear(); } continue; }
+                        if (ch == 'p')
+                        {
+                            if (web == null || !web.Running) msg = StartWeb();
+                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
+                            continue;
+                        }
+                        if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
+                        if (ch == 'c') { msg = ToggleRoomCorrection(); continue; }
+                        if (ch == 'y' && roomSnap.Phase == "review")
+                        {
+                            string err; int code;
+                            msg = roomProbe.ApplyProposed("tui", out err, out code) ? "room.txt applied (backup saved)" : err;
+                            continue;
+                        }
+                        if (ch == 'n' && roomSnap.Phase == "review")
+                        {
+                            roomProbe.Discard("tui"); msg = "proposed room.txt discarded"; continue;
+                        }
+                        if (key.Value.Key == ConsoleKey.Enter && roomSnap.Seats.Count > 0 && !roomSnap.Active)
+                        {
+                            string err; int code;
+                            msg = roomProbe.RunAnalyze(out err, out code) ? "analysis ready: review and press [Y] to apply" : err;
+                            continue;
+                        }
                         continue;
                     }
                     if (testView)
@@ -1436,6 +1671,9 @@ namespace RoomfillDash
                         case ' ': RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
                         case 'a': if (!c.AiInstalled) msg = "the AI is not installed"; else RunScript(c.Mode == "ai" ? "dsp" : "ai", ref msg); break;
                         case 't': testView = true; pickingWrong = false; pickIdx = 0; Console.Clear(); break;
+                        case 'm': roomView = true; Console.Clear(); break;
+                        case 'c': msg = ToggleRoomCorrection(); break;
+                        case 'f': msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); break;
                         case 'l': RunScript(c.Layout == "stereo" ? "surround" : "stereo", ref msg); break;
                         case 'o':
                             if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "the TV is off: nothing to switch to";
@@ -1460,6 +1698,7 @@ namespace RoomfillDash
             }
             finally
             {
+                if (roomProbe != null) roomProbe.AbortAndWait();
                 if (speakerTest != null) speakerTest.AbortAndWait();
                 StopWeb();
                 Console.CursorVisible = true;
@@ -1553,8 +1792,18 @@ namespace RoomfillDash
                      + Dashboard.BuildSpeakerTest(spDone, false, 0, true, "test", "", 104).Count(l => Fb.Len(l) > 104);
             Console.WriteLine((wSpk == 0 ? "PASS  " : "FAIL  ") + "speaker test TUI views fit 104 cols");
             if (wSpk != 0) fail++;
+            // room probe TUI view width checks
+            var rpIdle = new RoomProbeSnapshot { Phase = "idle", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true };
+            var rpPlay = new RoomProbeSnapshot { Phase = "playing", Playing = true, LayoutCh = 6, MaskHex = "0x60F", CurrentSeat = 1, ActiveChannel = "FR", ProgressPct = 42, PreflightOk = true };
+            var rpRev = new RoomProbeSnapshot { Phase = "review", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true, Analysis = new RoomAnalysis { Ok = true, SafetyOk = true, Summary = "room check: 3 seat(s), max delay 5.2 ms, level spread 4.5 dB", Channels = new List<RoomChannelSummary> { new RoomChannelSummary { Name = "FL", ArrivalMs = 0.0, DelayMs = 5.2, LevelDb = -2.0, TrimDb = -4.0, SeatsValid = 3, SnrDb = 38.0 } }, Notes = new List<string> { "channel level spread is 4.5 dB (> 4 dB): adjust soundbar trims first if possible." } } };
+            int wRp = Dashboard.BuildRoomProbe(rpIdle, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
+                    + Dashboard.BuildRoomProbe(rpPlay, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
+                    + Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Count(l => Fb.Len(l) > 104);
+            Console.WriteLine((wRp == 0 ? "PASS  " : "FAIL  ") + "room probe TUI views fit 104 cols");
+            if (wRp != 0) fail++;
             fail += QrSelfTest.Run();
             fail += SpeakerTestSelfTest.Run();
+            fail += RoomProbeSelfTest.Run();
             fail += WebSelfTest.Run();
             Console.WriteLine();
             Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s)");

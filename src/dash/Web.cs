@@ -24,6 +24,181 @@ namespace RoomfillDash
         public string SetCookie;
     }
 
+    public class WebNetStatus
+    {
+        public bool Checked;
+        public int Port = 47621;
+        public bool UrlAclOk;
+        public string UrlAclUser = "";
+        public bool FirewallExists;
+        public bool FirewallEnabled;
+        public bool FirewallPortOk;
+        public string FirewallProfiles = "";
+        public string FirewallRemote = "";
+        public string NetworkProfile = "Unknown";
+        public bool PublicNetwork;
+        public bool ProfileCovered;
+        public bool OkForLan;
+        public string Summary = "";
+        public List<string> Issues = new List<string>();
+        public string CheckedAt = "";
+    }
+
+    public static class WebNetSetup
+    {
+        public const string RuleName = "Roomfill Companion";
+
+        public static void ParseUrlAcl(string text, int port, out bool ok, out string user)
+        {
+            ok = false;
+            user = "";
+            if (string.IsNullOrEmpty(text)) return;
+            string needle = "http://+:" + port + "/";
+            int idx = text.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return;
+            ok = true;
+            string tail = text.Substring(idx);
+            var m = Regex.Match(tail, @"User:\s*(.+)", RegexOptions.IgnoreCase);
+            if (m.Success) user = m.Groups[1].Value.Trim();
+        }
+
+        public static bool ProfileMatches(string ruleProfiles, string activeProfile)
+        {
+            if (string.IsNullOrEmpty(ruleProfiles)) return false;
+            string rp = ruleProfiles.Trim();
+            if (rp.Equals("Any", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.IsNullOrEmpty(activeProfile) || activeProfile.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
+                return rp.IndexOf("Private", StringComparison.OrdinalIgnoreCase) >= 0;
+            var tokens = rp.Split(new[] { ',', ' ', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string t in tokens)
+            {
+                if (activeProfile.StartsWith("Domain", StringComparison.OrdinalIgnoreCase) && t.Equals("Domain", StringComparison.OrdinalIgnoreCase)) return true;
+                if (t.Equals(activeProfile, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        public static WebNetStatus ParseCheckOutput(string output, int port)
+        {
+            var st = new WebNetStatus { Checked = true, Port = port, CheckedAt = DateTime.Now.ToString("HH:mm:ss") };
+            string aclBuf = "";
+            bool inAcl = false;
+            string[] lines = (output ?? "").Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
+            foreach (string raw in lines)
+            {
+                string line = raw.Trim();
+                if (line == "---ACL---") { inAcl = true; continue; }
+                if (line == "---ENDACL---") { inAcl = false; continue; }
+                if (inAcl) { aclBuf += raw + "\n"; continue; }
+                if (line.StartsWith("NET="))
+                {
+                    string v = line.Substring(4).Trim();
+                    if (v.Length > 0) st.NetworkProfile = v;
+                }
+                else if (line.StartsWith("FW_EXISTS=")) st.FirewallExists = line.Substring(10).Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
+                else if (line.StartsWith("FW_ENABLED=")) st.FirewallEnabled = line.Substring(11).Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
+                else if (line.StartsWith("FW_PORT="))
+                {
+                    string v = line.Substring(8).Trim();
+                    st.FirewallPortOk = v == port.ToString(CultureInfo.InvariantCulture) || v.Split(',').Any(p => p.Trim() == port.ToString(CultureInfo.InvariantCulture));
+                }
+                else if (line.StartsWith("FW_PROFILES=")) st.FirewallProfiles = line.Substring(12).Trim();
+                else if (line.StartsWith("FW_REMOTE=")) st.FirewallRemote = line.Substring(10).Trim();
+            }
+
+            bool aclOk; string aclUser;
+            ParseUrlAcl(aclBuf, port, out aclOk, out aclUser);
+            st.UrlAclOk = aclOk;
+            st.UrlAclUser = aclUser;
+            st.PublicNetwork = st.NetworkProfile.IndexOf("Public", StringComparison.OrdinalIgnoreCase) >= 0;
+            st.ProfileCovered = st.FirewallExists && ProfileMatches(st.FirewallProfiles, st.NetworkProfile);
+
+            if (!st.UrlAclOk) st.Issues.Add("missing URL ACL for http://+:" + port + "/");
+            if (!st.FirewallExists) st.Issues.Add("missing firewall rule '" + RuleName + "' (TCP " + port + ")");
+            else
+            {
+                if (!st.FirewallEnabled) st.Issues.Add("firewall rule '" + RuleName + "' is disabled");
+                if (!st.FirewallPortOk) st.Issues.Add("firewall rule '" + RuleName + "' does not allow TCP " + port);
+                if (!st.ProfileCovered)
+                    st.Issues.Add("network is " + st.NetworkProfile + " but firewall rule allows " + (st.FirewallProfiles.Length > 0 ? st.FirewallProfiles : "none") + " only");
+            }
+
+            st.OkForLan = st.UrlAclOk && st.FirewallExists && st.FirewallEnabled && st.FirewallPortOk && st.ProfileCovered;
+            if (st.OkForLan)
+                st.Summary = "LAN ready (ACL ok, firewall TCP " + port + " on " + st.FirewallProfiles + "/" + (st.FirewallRemote.Length > 0 ? st.FirewallRemote : "LocalSubnet") + ")";
+            else
+                st.Summary = string.Join("; ", st.Issues.ToArray());
+            return st;
+        }
+
+        public static WebNetStatus Check(int port)
+        {
+            try
+            {
+                string ps =
+                    "$np = (Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty NetworkCategory); " +
+                    "if ($null -ne $np) { 'NET=' + $np } else { 'NET=Unknown' }; " +
+                    "'---ACL---'; netsh http show urlacl url=http://+:" + port + "/ 2>&1; '---ENDACL---'; " +
+                    "$r = Get-NetFirewallRule -DisplayName '" + RuleName + "' -ErrorAction SilentlyContinue | Select-Object -First 1; " +
+                    "if ($r) { " +
+                    "  $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; " +
+                    "  $af = $r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue; " +
+                    "  'FW_EXISTS=True'; " +
+                    "  'FW_ENABLED=' + ($r.Enabled -eq 'True' -or $r.Enabled -eq $true); " +
+                    "  'FW_PORT=' + ($pf.LocalPort -join ','); " +
+                    "  'FW_PROFILES=' + ($r.Profile -join ','); " +
+                    "  'FW_REMOTE=' + ($af.RemoteAddress -join ',') " +
+                    "} else { 'FW_EXISTS=False' }";
+                var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
+                    "-NoProfile -NonInteractive -Command \"" + ps + "\"")
+                { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+                using (var p = System.Diagnostics.Process.Start(psi))
+                {
+                    if (!p.WaitForExit(6000)) { try { p.Kill(); } catch { } return new WebNetStatus { Checked = false, Port = port, Summary = "network check timed out" }; }
+                    return ParseCheckOutput(p.StandardOutput.ReadToEnd(), port);
+                }
+            }
+            catch (Exception ex)
+            {
+                return new WebNetStatus { Checked = false, Port = port, Summary = "check failed: " + ex.Message };
+            }
+        }
+
+        public static bool AddAndVerify(int port, string scriptPath, bool allowPublicLocalSubnet, out WebNetStatus after, out string message)
+        {
+            after = null;
+            message = "";
+            if (string.IsNullOrEmpty(scriptPath) || !File.Exists(scriptPath))
+            {
+                message = "Roomfill.ps1 not found for elevated setup";
+                after = Check(port);
+                return false;
+            }
+            try
+            {
+                string args = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\" setup-companion -Port " + port;
+                if (allowPublicLocalSubnet) args += " -AllowPublicLocalSubnet";
+                var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe", args)
+                { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Normal };
+                using (var p = System.Diagnostics.Process.Start(psi))
+                {
+                    if (p == null) { message = "could not launch elevated setup"; after = Check(port); return false; }
+                    if (!p.WaitForExit(30000)) { message = "setup still running (check admin window)"; after = Check(port); return false; }
+                    after = Check(port);
+                    if (after.OkForLan) { message = "firewall + URL ACL verified: " + after.Summary; return true; }
+                    message = "setup finished (code " + p.ExitCode + "), still needs: " + after.Summary;
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                after = Check(port);
+                message = "cancelled or failed: " + ex.Message;
+                return false;
+            }
+        }
+    }
+
     public class WebInfo
     {
         public bool Running;
@@ -36,6 +211,7 @@ namespace RoomfillDash
         public int ConnectedPhones;
         public int LastSeenSec = -1;
         public bool PublicNetwork;
+        public WebNetStatus Net;
     }
 
     public class WebRouter
@@ -52,6 +228,7 @@ namespace RoomfillDash
         string mode = "off";
         bool targetActive;
         SpeakerTestController speakerTest;
+        RoomProbeController roomProbe;
 
         static readonly string[] AllowedCmds = { "ai", "dsp", "off", "toggle", "surround", "stereo", "output_tv" };
 
@@ -64,6 +241,11 @@ namespace RoomfillDash
         public void AttachSpeakerTest(SpeakerTestController ctrl)
         {
             lock (gate) speakerTest = ctrl;
+        }
+
+        public void AttachRoomProbe(RoomProbeController ctrl)
+        {
+            lock (gate) roomProbe = ctrl;
         }
 
         public void UpdateState(string json, string currentMode, bool hasAi, bool hasTarget)
@@ -214,6 +396,105 @@ namespace RoomfillDash
             return null;
         }
 
+        static double? ParseJsonDouble(string body, string key)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            var mj = Regex.Match(body, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)");
+            if (mj.Success) { double v; if (double.TryParse(mj.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out v)) return v; }
+            return null;
+        }
+
+        static bool? ParseJsonBool(string body, string key)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            var mj = Regex.Match(body, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+            if (mj.Success) return mj.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+            return null;
+        }
+
+        WebResponse HandleRoomProbe(string method, string p, string query, string body, byte[] rawBody, string setCookie, DateTime now)
+        {
+            RoomProbeController rp;
+            lock (gate) rp = roomProbe;
+            if (rp == null)
+                return new WebResponse { Status = 503, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"room probe unavailable\"}", SetCookie = setCookie };
+
+            if (method == "GET" && p == "/api/room/state")
+                return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = RoomProbeJson.ToJson(rp.Snapshot()), SetCookie = setCookie };
+
+            if (method == "POST" && p == "/api/room/stop")
+            {
+                rp.Abort("phone");
+                return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = RoomProbeJson.ToJson(rp.Snapshot()), SetCookie = setCookie };
+            }
+
+            if (method == "POST" && p == "/api/room/upload")
+            {
+                if (rawBody == null || rawBody.Length == 0)
+                    return new WebResponse { Status = 400, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"empty upload body\"}", SetCookie = setCookie };
+                int seat = 0; long offset = 0, total = rawBody.Length;
+                int.TryParse(QueryParam(query, "seat") ?? "0", out seat);
+                long.TryParse(QueryParam(query, "offset") ?? "0", out offset);
+                long.TryParse(QueryParam(query, "total") ?? rawBody.Length.ToString(CultureInfo.InvariantCulture), out total);
+                bool done = (QueryParam(query, "done") ?? "0") == "1";
+                string err; int code;
+                bool ok = rp.HandleUploadChunk(seat, offset, total, done, rawBody, out err, out code);
+                if (ok)
+                    return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = RoomProbeJson.ToJson(rp.Snapshot()), SetCookie = setCookie };
+                return new WebResponse { Status = code, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":" + Json.Esc(err) + "}", SetCookie = setCookie };
+            }
+
+            if (method == "POST" && p == "/api/room/mic")
+            {
+                bool secure = ParseJsonBool(body, "secure") ?? false;
+                bool micOk = ParseJsonBool(body, "micOk") ?? false;
+                int sr = ParseJsonInt(body, "sampleRate") ?? 0;
+                bool procOff = ParseJsonBool(body, "processingOff") ?? false;
+                string badFlags = ParseJsonStr(body, "badFlags") ?? "";
+                double rmsDb = ParseJsonDouble(body, "rmsDb") ?? -120.0;
+                bool clip = ParseJsonBool(body, "clipping") ?? false;
+                rp.UpdateMic(secure, micOk, sr, procOff, badFlags, rmsDb, clip);
+                return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":true}", SetCookie = setCookie };
+            }
+
+            if (method == "POST" && p == "/api/room/probe/result")
+            {
+                double noiseDb = ParseJsonDouble(body, "noiseDb") ?? -120.0;
+                double probeDb = ParseJsonDouble(body, "probeDb") ?? -120.0;
+                double snrDb = ParseJsonDouble(body, "snrDb") ?? 0.0;
+                rp.RecordProbeResult(noiseDb, probeDb, snrDb);
+                return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = RoomProbeJson.ToJson(rp.Snapshot()), SetCookie = setCookie };
+            }
+
+            if (method == "POST" && (p == "/api/room/probe" || p == "/api/room/play" || p == "/api/room/analyze" || p == "/api/room/apply" || p == "/api/room/discard"))
+            {
+                if (!AllowCommand(now))
+                    return new WebResponse { Status = 429, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"rate limited\"}", SetCookie = setCookie };
+                string err = ""; int code = 200; bool ok = true;
+                if (p == "/api/room/probe")
+                    ok = rp.StartLevelProbe(ParseJsonDouble(body, "levelDb"), "phone", out err, out code);
+                else if (p == "/api/room/play")
+                {
+                    int seat = ParseJsonInt(body, "seat") ?? 1;
+                    bool quick = ParseJsonBool(body, "quick") ?? false;
+                    ok = rp.StartSeatPlay(seat, quick, "phone", out err, out code);
+                }
+                else if (p == "/api/room/analyze")
+                    ok = rp.RunAnalyze(out err, out code);
+                else if (p == "/api/room/apply")
+                    ok = rp.ApplyProposed("phone", out err, out code);
+                else if (p == "/api/room/discard")
+                    rp.Discard("phone");
+
+                string state = RoomProbeJson.ToJson(rp.Snapshot());
+                if (ok)
+                    return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = state, SetCookie = setCookie };
+                return new WebResponse { Status = code, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":" + Json.Esc(err) + ",\"state\":" + state + "}", SetCookie = setCookie };
+            }
+
+            return new WebResponse { Status = 404, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"not found\"}", SetCookie = setCookie };
+        }
+
         WebResponse HandleSpeakerTest(string method, string p, string body, string setCookie, DateTime now)
         {
             SpeakerTestController st;
@@ -264,6 +545,11 @@ namespace RoomfillDash
 
         public WebResponse Handle(string method, string path, string query, string cookieHeader, string headerToken, string body, string remoteIp, DateTime now)
         {
+            return HandleBytes(method, path, query, cookieHeader, headerToken, body, null, remoteIp, now);
+        }
+
+        public WebResponse HandleBytes(string method, string path, string query, string cookieHeader, string headerToken, string body, byte[] rawBody, string remoteIp, DateTime now)
+        {
             bool fromQuery;
             if (!CheckToken(query, cookieHeader, headerToken, out fromQuery))
             {
@@ -312,7 +598,9 @@ namespace RoomfillDash
             }
             if (p.StartsWith("/api/test/"))
                 return HandleSpeakerTest(method, p, body, setCookie, now);
-            if (p.StartsWith("/api/ab/") || p.StartsWith("/api/room/") || p == "/api/dialogue")
+            if (p.StartsWith("/api/room/"))
+                return HandleRoomProbe(method, p, query, body, rawBody, setCookie, now);
+            if (p.StartsWith("/api/ab/") || p == "/api/dialogue")
                 return new WebResponse { Status = 501, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"not implemented yet\"}", SetCookie = setCookie };
             return new WebResponse
             {
@@ -377,10 +665,15 @@ namespace RoomfillDash
 
         public static string BuildState(Ctx c, Diag d, List<Tuple<string, string, Col>> events, WebInfo web)
         {
-            return BuildState(c, d, events, web, null);
+            return BuildState(c, d, events, web, null, null);
         }
 
         public static string BuildState(Ctx c, Diag d, List<Tuple<string, string, Col>> events, WebInfo web, SpeakerTestSnapshot test)
+        {
+            return BuildState(c, d, events, web, test, null);
+        }
+
+        public static string BuildState(Ctx c, Diag d, List<Tuple<string, string, Col>> events, WebInfo web, SpeakerTestSnapshot test, RoomProbeSnapshot room)
         {
             var sb = new StringBuilder(4096);
             var shm = c.Shm;
@@ -557,6 +850,9 @@ namespace RoomfillDash
             sb.Append(",\"testActive\":").Append(test != null && test.Active ? "true" : "false")
               .Append(",\"testPhase\":").Append(Esc(test != null ? test.Phase : "idle"));
 
+            sb.Append(",\"roomActive\":").Append(room != null && room.Active ? "true" : "false")
+              .Append(",\"roomPhase\":").Append(Esc(room != null ? room.Phase : "idle"));
+
             sb.Append('}');
             return sb.ToString();
         }
@@ -573,6 +869,7 @@ namespace RoomfillDash
         public string Url { get; private set; }
         public string Warning { get; private set; }
         public bool PublicNetwork { get; private set; }
+        public WebNetStatus NetStatus { get; private set; }
 
         HttpListener listener;
         Thread loopThread;
@@ -657,7 +954,7 @@ namespace RoomfillDash
             {
                 LocalhostOnly = false;
                 Url = "http://" + Host + ":" + Port + "/?t=" + Token;
-                ThreadPool.QueueUserWorkItem(delegate { PublicNetwork = DetectPublicNetwork(); });
+                RefreshNetStatusAsync();
             }
             else if (error.IndexOf("denied", StringComparison.OrdinalIgnoreCase) >= 0 || error.IndexOf("Access", StringComparison.OrdinalIgnoreCase) >= 0)
             {
@@ -667,8 +964,9 @@ namespace RoomfillDash
                     LocalhostOnly = true;
                     Host = "localhost";
                     Url = "http://localhost:" + Port + "/?t=" + Token;
-                    Warning = "localhost only (missing URL ACL: [R] repair)";
+                    Warning = "localhost only (missing URL ACL: [F] fix firewall/ACL)";
                     error = "";
+                    RefreshNetStatusAsync();
                 }
                 else
                 {
@@ -713,6 +1011,22 @@ namespace RoomfillDash
             }
         }
 
+        public void RefreshNetStatusAsync()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                var ns = WebNetSetup.Check(Port);
+                NetStatus = ns;
+                PublicNetwork = ns.PublicNetwork;
+            });
+        }
+
+        public void SetNetStatus(WebNetStatus ns)
+        {
+            NetStatus = ns;
+            if (ns != null) PublicNetwork = ns.PublicNetwork;
+        }
+
         public WebInfo Info()
         {
             int count, lastSec;
@@ -728,7 +1042,8 @@ namespace RoomfillDash
                 Warning = Warning ?? "",
                 ConnectedPhones = count,
                 LastSeenSec = lastSec,
-                PublicNetwork = PublicNetwork
+                PublicNetwork = PublicNetwork,
+                Net = NetStatus
             };
         }
 
@@ -748,35 +1063,61 @@ namespace RoomfillDash
             try
             {
                 var req = ctx.Request;
+                string absPath = req.Url.AbsolutePath;
+                bool isUpload = req.HttpMethod == "POST" && absPath == "/api/room/upload";
                 string body = "";
+                byte[] rawBody = null;
                 if (req.HasEntityBody)
                 {
-                    if (req.ContentLength64 > 4096)
+                    long maxBytes = isUpload ? (2 * 1024 * 1024) : 4096;
+                    if (req.ContentLength64 > maxBytes)
                     {
                         Write(ctx.Response, new WebResponse { Status = 413, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"body too large\"}" });
                         return;
                     }
-                    using (var sr = new StreamReader(req.InputStream, Encoding.UTF8))
+                    if (isUpload)
                     {
-                        char[] buf = new char[4097];
-                        int total = 0, read;
-                        while (total < buf.Length && (read = sr.Read(buf, total, buf.Length - total)) > 0) total += read;
-                        if (total > 4096)
+                        using (var ms = new MemoryStream())
                         {
-                            Write(ctx.Response, new WebResponse { Status = 413, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"body too large\"}" });
-                            return;
+                            byte[] buf = new byte[65536];
+                            int read;
+                            while ((read = req.InputStream.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                if (ms.Length + read > maxBytes)
+                                {
+                                    Write(ctx.Response, new WebResponse { Status = 413, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"chunk too large\"}" });
+                                    return;
+                                }
+                                ms.Write(buf, 0, read);
+                            }
+                            rawBody = ms.ToArray();
                         }
-                        body = new string(buf, 0, total);
+                    }
+                    else
+                    {
+                        using (var sr = new StreamReader(req.InputStream, Encoding.UTF8))
+                        {
+                            char[] buf = new char[4097];
+                            int total = 0, read;
+                            while (total < buf.Length && (read = sr.Read(buf, total, buf.Length - total)) > 0) total += read;
+                            if (total > 4096)
+                            {
+                                Write(ctx.Response, new WebResponse { Status = 413, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"body too large\"}" });
+                                return;
+                            }
+                            body = new string(buf, 0, total);
+                        }
                     }
                 }
                 string ip = req.RemoteEndPoint != null ? req.RemoteEndPoint.Address.ToString() : "";
-                var res = Router.Handle(
+                var res = Router.HandleBytes(
                     req.HttpMethod,
-                    req.Url.AbsolutePath,
+                    absPath,
                     req.Url.Query,
                     req.Headers["Cookie"],
                     req.Headers["X-Roomfill-Token"],
                     body,
+                    rawBody,
                     ip,
                     DateTime.Now);
                 Write(ctx.Response, res);
@@ -879,6 +1220,11 @@ namespace RoomfillDash
             ".fix{font-size:13px;color:var(--yellow);padding:4px 0;border-top:1px solid #20262e}.fix:first-child{border-top:0}" +
             ".pf{font-size:13px;padding:4px 0}.pf.err{color:var(--red)}.pf.ok{color:var(--green)}" +
             ".mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all}" +
+            "pre.code{background:#0f1318;border:1px solid var(--line);border-radius:8px;padding:10px;overflow-x:auto;font:12px/1.35 ui-monospace,Consolas,monospace;color:var(--fg);margin:8px 0}" +
+            ".rtbl{width:100%;border-collapse:collapse;font:12px/1.4 ui-monospace,Consolas,monospace;margin:8px 0}" +
+            ".rtbl th,.rtbl td{text-align:right;padding:4px 6px;border-bottom:1px solid #20262e}.rtbl th:first-child,.rtbl td:first-child{text-align:left;color:var(--fg);font-weight:700}.rtbl th{color:var(--dim);font-weight:600}" +
+            ".chk{display:flex;align-items:center;gap:6px;font-size:13px;margin:8px 0;color:var(--dim)}" +
+            ".stepbox{background:#0f1318;border:1px solid var(--line);border-radius:10px;padding:10px;margin:8px 0}" +
             "</style></head><body>" +
             "<header><div class='top'><div class='brand'>ROOMFILL <span id='ver' class='muted'></span></div>" +
             "<div id='sev' class='pill'><span class='dot'></span><span id='sevTxt'>CONNECTING</span></div></div>" +
@@ -892,6 +1238,7 @@ namespace RoomfillDash
             "</nav></header><main>" +
             "<div id='conn' class='card hide'><div class='head c-red'>Disconnected from RoomfillDash</div><div class='muted'>Retrying automatically. Keep Roomfill open on the PC.</div></div>" +
             "<div id='tban' class='banner hide' onclick=\"openTab('test')\"><span><b>Speaker test running</b></span><span class='c-cyan'>Open &gt;</span></div>" +
+            "<div id='rban' class='banner hide' onclick=\"openTab('room')\"><span><b>Room sound probe running</b></span><span class='c-cyan'>Open &gt;</span></div>" +
             "<section id='t-status'>" +
             "<div class='card'><div class='h'><span>SIGNAL PATH</span><span id='ts'></span></div>" +
             "<div id='head' class='head'>Loading...</div><div id='notes'></div><div id='stages' class='stages'></div></div>" +
@@ -921,16 +1268,22 @@ namespace RoomfillDash
             "<div id='t-msg' class='msg'></div></div>" +
             "</section>" +
             "<section id='t-ab' class='hide'><div class='card'><div class='h'>BLIND A/B</div><p class='muted'>Not built yet (backlog R5). Level-matched blind listening test voting will live here.</p></div></section>" +
-            "<section id='t-room' class='hide'><div class='card'><div class='h'>ROOM CHECK</div><p class='muted'>Not built yet (backlog R1). Phone mic capture for level/delay alignment will live here.</p></div></section>" +
+            "<section id='t-room' class='hide'>" +
+            "<div class='card'><div class='h'><span>ROOM CHECK (SOUND PROBE)</span><span id='r-tag'></span></div>" +
+            "<div id='r-sec' class='hide'></div>" +
+            "<div id='r-mic' class='stepbox'></div>" +
+            "<div id='r-body'><div class='muted'>Loading room check state...</div></div>" +
+            "<div id='r-msg' class='msg'></div></div>" +
+            "</section>" +
             "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>Not built yet (backlog R3). Live AI dialogue-mask spectrogram will live here.</p></div></section>" +
             "</main><script>" +
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
             "var $=function(id){return document.getElementById(id)};" +
             "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],stop:['STOPPED','stop'],idle:['READY','']};" +
-            "var curTab='status',testState=null,picking=false,lastPickKey='';" +
-            "function openTab(t){curTab=t;var tabs=document.querySelectorAll('#tabs button');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j].getAttribute('data-t')===t?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';if(t==='test')pollTest();updateBanner();}" +
+            "var curTab='status',testState=null,picking=false,lastPickKey='',roomState=null,micCtx=null,micStream=null,micNode=null,micOk=false,micProcOff=false,micBad='',micSr=0,micRmsDb=-120,micClip=false,recActive=false,recChunks=[],recLen=0,roomQuick=false,uploadPct=0,uploadingNow=false;" +
+            "function openTab(t){curTab=t;var tabs=document.querySelectorAll('#tabs button');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j].getAttribute('data-t')===t?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';if(t==='test')pollTest();if(t==='room'){renderMicBox();pollRoom();}updateBanner();}" +
             "var tabs=document.querySelectorAll('#tabs button');for(var i=0;i<tabs.length;i++){tabs[i].onclick=function(){openTab(this.getAttribute('data-t'));};}" +
-            "function updateBanner(){var on=testState&&testState.active&&curTab!=='test';$('tban').className=on?'banner':'banner hide';}" +
+            "function updateBanner(){var on=testState&&testState.active&&curTab!=='test';$('tban').className=on?'banner':'banner hide';var ron=roomState&&roomState.active&&curTab!=='room';$('rban').className=ron?'banner':'banner hide';}" +
             "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
             "function meter(lbl,db,cls){var p=Math.max(0,Math.min(100,(db+60)/60*100));var c=cls||(db>-6?'r':db>-18?'y':'');var t=db<=-90?'-inf':db.toFixed(1)+' dB';return \"<div class='row'><div class='lbl'>\"+esc(lbl)+\"</div><div class='bar'><div class='fill \"+c+\"' style='width:\"+p+\"%'></div></div><div class='val'>\"+t+\"</div></div>\";}" +
             "function frac(lbl,v,cls){var p=Math.max(0,Math.min(100,v*100));return \"<div class='row'><div class='lbl'>\"+esc(lbl)+\"</div><div class='bar'><div class='fill \"+cls+\"' style='width:\"+p+\"%'></div></div><div class='val'>\"+Math.round(p)+\"%</div></div>\";}" +
@@ -957,6 +1310,7 @@ namespace RoomfillDash
             "$('b-sur').className='btn'+(d.layout!=='stereo'?' on':'');$('b-ste').className='btn'+(d.layout==='stereo'?' on':'');" +
             "$('b-tv').disabled=!(d.target&&d.target.active);" +
             "if(d.testActive&&curTab!=='test'){$('tban').className='banner';}else if(!d.testActive){$('tban').className='banner hide';}" +
+            "if(d.roomActive&&curTab!=='room'){$('rban').className='banner';}else if(!d.roomActive){$('rban').className='banner hide';}" +
             "}" +
             "function spkNode(name,st){var res='',i;for(i=0;i<(st.results||[]).length;i++)if(st.results[i].expected===name)res=st.results[i].result;var cls='spk';if(st.active&&st.current===name)cls+=' cur'+(st.playing?' play':'');else if(res)cls+=' '+res;return \"<div class='\"+cls+\"'>\"+esc(name)+\"</div>\";}" +
             "function roomHtml(st){var is71=st.layoutCh===8;var h=\"<div class='room'>\";" +
@@ -1007,10 +1361,94 @@ namespace RoomfillDash
             "function testStop(){testPost('/api/test/stop',{});}" +
             "function testAnswer(ans,heard){if(!testState)return;testPost('/api/test/answer',{answer:ans,heardAt:heard,step:testState.index});}" +
             "var tBusy=false;function pollTest(){if(tBusy||document.hidden)return;tBusy=true;fetch('/api/test/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderTest).catch(function(){}).then(function(){tBusy=false;});}" +
+            "function hasMicApi(){return !!(window.isSecureContext&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);}" +
+            "function copyTxt(s){if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(s);}" +
+            "function renderMicBox(){" +
+            "var sec=$('r-sec'),mb=$('r-mic');if(!sec||!mb)return;" +
+            "if(!hasMicApi()){sec.className='stepbox';sec.innerHTML=\"<div class='pf err'>Microphone blocked: Chrome requires a secure origin for raw mic capture.</div><div class='muted' style='margin:4px 0'>On Pixel Chrome, open:</div><div class='mono'>chrome://flags/#unsafely-treat-insecure-origin-as-secure</div><div class='muted' style='margin:4px 0'>Add this origin, set Enabled, and relaunch Chrome:</div><div class='mono' style='color:#4fd1e8'>\"+esc(location.origin)+\"</div><div class='btns' style='margin-top:8px'><button class='btn wide' onclick=\\\"copyTxt('\"+esc(location.origin)+\"')\\\">Copy origin</button></div>\";}" +
+            "else{sec.className='hide';}" +
+            "var h=\"<div class='h'><span>1. PHONE MICROPHONE</span><span>\"+(micOk?(micProcOff?'RAW READY':'BLOCKED'):'OFF')+\"</span></div>\";" +
+            "if(!micOk){h+=\"<div class='muted'>Requests raw mono PCM (48 kHz) with echo cancellation, noise suppression, and AGC disabled.</div><div class='btns' style='margin-top:8px'><button class='btn wide okbtn' onclick='enableMic()'\"+(hasMicApi()?'':' disabled')+\">Enable mic &amp; check</button></div>\";}" +
+            "else if(!micProcOff){h+=\"<div class='pf err'>Refused: browser kept audio processing ON: \"+esc(micBad)+\". Disable processing or try Chrome on Android.</div><div class='btns' style='margin-top:8px'><button class='btn wide' onclick='disableMic()'>Release mic</button></div>\";}" +
+            "else{h+=meter('mic',micRmsDb,micClip?'r':(micRmsDb>-12?'y':''));h+=\"<div class='pf ok'>Raw mic active (\"+micSr+\" Hz, EC/NS/AGC off)\"+(micClip?' - CLIPPING!':'')+\"</div>\";}" +
+            "mb.innerHTML=h;}" +
+            "function postMic(){fetch('/api/room/mic',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secure:hasMicApi(),micOk:micOk,sampleRate:micSr,processingOff:micProcOff,badFlags:micBad,rmsDb:Math.round(micRmsDb*10)/10,clipping:micClip})}).catch(function(){});}" +
+            "function disableMic(){if(micStream){var tr=micStream.getTracks();for(var i=0;i<tr.length;i++)tr[i].stop();micStream=null;}if(micNode){try{micNode.disconnect();}catch(e){}micNode=null;}if(micCtx){try{micCtx.close();}catch(e){}micCtx=null;}micOk=false;micProcOff=false;micBad='';micRmsDb=-120;renderMicBox();postMic();}" +
+            "function enableMic(){$('r-msg').textContent='';if(!hasMicApi()){renderMicBox();return;}navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1,sampleRate:48000}}).then(function(stream){" +
+            "micStream=stream;var tr=stream.getAudioTracks()[0],ts=tr&&tr.getSettings?tr.getSettings():{};var bad=[];" +
+            "if(ts.echoCancellation===true)bad.push('echoCancellation');if(ts.noiseSuppression===true)bad.push('noiseSuppression');if(ts.autoGainControl===true)bad.push('autoGainControl');" +
+            "micOk=true;micBad=bad.join(', ');micProcOff=bad.length===0;micSr=ts.sampleRate||48000;" +
+            "if(!micProcOff){renderMicBox();postMic();return;}" +
+            "var AC=window.AudioContext||window.webkitAudioContext;micCtx=new AC({sampleRate:48000});micSr=micCtx.sampleRate;" +
+            "var code=\"class PcmCap extends AudioWorkletProcessor{process(ins){var x=ins[0];if(x&&x[0]&&x[0].length)this.port.postMessage(x[0].slice(0));return true;}}registerProcessor('pcm-cap',PcmCap);\";" +
+            "var url=URL.createObjectURL(new Blob([code],{type:'application/javascript'}));" +
+            "return micCtx.audioWorklet.addModule(url).then(function(){URL.revokeObjectURL(url);var src=micCtx.createMediaStreamSource(stream);micNode=new AudioWorkletNode(micCtx,'pcm-cap');" +
+            "micNode.port.onmessage=function(ev){var a=ev.data,sq=0,pk=0;for(var i=0;i<a.length;i++){var v=a[i];sq+=v*v;var av=v<0?-v:v;if(av>pk)pk=av;}var rms=Math.sqrt(sq/Math.max(1,a.length));micRmsDb=rms<=1e-6?-120:20*Math.log(rms)/Math.LN10;micClip=pk>=0.98;if(recActive){recChunks.push(a);recLen+=a.length;}};" +
+            "src.connect(micNode);renderMicBox();postMic();});" +
+            "}).catch(function(e){$('r-msg').textContent='Mic error: '+(e&&e.message?e.message:e);renderMicBox();});}" +
+            "function startCap(){recChunks=[];recLen=0;recActive=true;}" +
+            "function stopCap(){recActive=false;var out=new Float32Array(recLen),off=0;for(var i=0;i<recChunks.length;i++){out.set(recChunks[i],off);off+=recChunks[i].length;}recChunks=[];recLen=0;return out;}" +
+            "function capRmsDb(arr){if(!arr||!arr.length)return -120;var sq=0;for(var i=0;i<arr.length;i++)sq+=arr[i]*arr[i];var rms=Math.sqrt(sq/arr.length);return rms<=1e-6?-120:20*Math.log(rms)/Math.LN10;}" +
+            "function buildWavFloat32(samples,sr){var dataLen=samples.length*4,buf=new ArrayBuffer(44+dataLen),dv=new DataView(buf);" +
+            "function ws(o,s){for(var i=0;i<s.length;i++)dv.setUint8(o+i,s.charCodeAt(i));}" +
+            "ws(0,'RIFF');dv.setUint32(4,36+dataLen,true);ws(8,'WAVE');ws(12,'fmt ');dv.setUint32(16,16,true);dv.setUint16(20,3,true);dv.setUint16(22,1,true);dv.setUint32(24,sr,true);dv.setUint32(28,sr*4,true);dv.setUint16(32,4,true);dv.setUint16(34,32,true);ws(36,'data');dv.setUint32(40,dataLen,true);" +
+            "var f32=new Float32Array(buf,44);f32.set(samples);return new Uint8Array(buf);}" +
+            "function uploadWav(seat,bytes){uploadingNow=true;uploadPct=0;var chunk=524288,off=0,total=bytes.length;" +
+            "function next(){var end=Math.min(total,off+chunk),done=end>=total?1:0,slice=bytes.slice(off,end);" +
+            "return fetch('/api/room/upload?seat='+seat+'&offset='+off+'&total='+total+'&done='+done,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:slice}).then(function(r){return r.json();}).then(function(j){" +
+            "if(!j.ok)throw new Error(j.error||'upload failed');off=end;uploadPct=Math.round(off*100/Math.max(1,total));renderRoom(j);if(done){uploadingNow=false;$('r-msg').textContent='Seat '+seat+' uploaded.';return;}return next();});}" +
+            "return next().catch(function(e){uploadingNow=false;$('r-msg').textContent='Upload error: '+e.message;});}" +
+            "function runLevelProbe(levelDb){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
+            "$('r-msg').textContent='Measuring room noise floor (1 s)...';startCap();" +
+            "setTimeout(function(){var noiseArr=stopCap(),nDb=capRmsDb(noiseArr);$('r-msg').textContent='Playing level probe at '+levelDb+' dBFS...';startCap();" +
+            "fetch('/api/room/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({levelDb:levelDb})}).then(function(r){return r.json();}).then(function(j){" +
+            "if(!j.ok){stopCap();$('r-msg').textContent='Error: '+(j.error||'probe failed');if(j.state)renderRoom(j.state);return;}" +
+            "renderRoom(j);setTimeout(function(){var pArr=stopCap(),pDb=capRmsDb(pArr),snr=pDb-nDb;" +
+            "fetch('/api/room/probe/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({noiseDb:Math.round(nDb*10)/10,probeDb:Math.round(pDb*10)/10,snrDb:Math.round(snr*10)/10})}).then(function(r){return r.json();}).then(function(st){renderRoom(st);$('r-msg').textContent='Probe SNR: '+snr.toFixed(1)+' dB';});},2200);" +
+            "}).catch(function(){stopCap();$('r-msg').textContent='Probe request failed';});},1000);}" +
+            "function runSeatSweep(seat){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
+            "$('r-msg').textContent='Starting seat '+seat+' sweep - keep phone still...';startCap();" +
+            "fetch('/api/room/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seat:seat,quick:roomQuick})}).then(function(r){return r.json();}).then(function(j){" +
+            "if(!j.ok){stopCap();$('r-msg').textContent='Error: '+(j.error||'play failed');if(j.state)renderRoom(j.state);return;}" +
+            "renderRoom(j);var waitTimer=setInterval(function(){fetch('/api/room/state',{cache:'no-store'}).then(function(r){return r.json();}).then(function(st){renderRoom(st);" +
+            "if(st.phase==='aborted'||st.phase==='error'){clearInterval(waitTimer);stopCap();$('r-msg').textContent='Stopped: '+(st.error||st.phase);return;}" +
+            "if(!st.playing&&(st.phase==='uploading'||st.phase==='ready')){clearInterval(waitTimer);$('r-msg').textContent='Capturing decay tail...';setTimeout(function(){var raw=stopCap(),wav=buildWavFloat32(raw,micSr);$('r-msg').textContent='Uploading seat '+seat+' ('+Math.round(wav.length/1024)+' KB)...';uploadWav(seat,wav);},600);}" +
+            "});},350);" +
+            "}).catch(function(){stopCap();$('r-msg').textContent='Play request failed';});}" +
+            "function roomPost(url,payload){$('r-msg').textContent='';fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload||{})}).then(function(r){return r.json();}).then(function(j){if(j&&j.phase)renderRoom(j);else if(j&&j.state)renderRoom(j.state);if(!j.ok)$('r-msg').textContent='Error: '+(j.error||'failed');}).catch(function(){$('r-msg').textContent='Request failed';});}" +
+            "function renderRoom(st){roomState=st;updateBanner();$('r-tag').textContent=(st.phase||'idle').toUpperCase();var b=$('r-body'),h='';" +
+            "if(st.error)h+=\"<div class='pf err'>\"+esc(st.error)+\"</div>\";" +
+            "if(!st.preflightOk){for(var i=0;i<(st.preflightIssues||[]).length;i++)h+=\"<div class='pf err'>- \"+esc(st.preflightIssues[i])+\"</div>\";}" +
+            "else{h+=\"<div class='pf ok'>PC ready: \"+st.layoutCh+\" ch (\"+esc(st.mask)+\"), TV default, no active app audio.</div>\";}" +
+            "var nextLvl=Math.min(-12,(st.probeLevelDb||-40)+6);" +
+            "h+=\"<div class='stepbox'><div class='h'><span>2. LEVEL PROBE</span><span>\"+esc(st.probeLevelDb)+' dBFS'+\"</span></div>\";" +
+            "h+=\"<div class='muted'>Put the phone where your head is, screen up, do not hold it.</div>\";" +
+            "if(st.probeResult){h+=\"<div class='pf \"+(st.probeResult.ok?'ok':'err')+\"'>Noise \"+st.probeResult.noiseDb.toFixed(1)+\" dB, probe \"+st.probeResult.probeDb.toFixed(1)+\" dB, SNR \"+st.probeResult.snrDb.toFixed(1)+\" dB \"+(st.probeResult.ok?'(OK >= 30 dB)':'(low - step up +6 dB)')+\"</div>\";}" +
+            "h+=\"<div class='btns' style='margin-top:8px'><button class='btn' onclick='runLevelProbe(\"+(st.probeLevelDb||-40)+\")'\"+((st.preflightOk&&micProcOff&&!st.active)?'':' disabled')+\">Run probe</button>\"+" +
+            "\"<button class='btn warnbtn' onclick='runLevelProbe(\"+nextLvl+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&(st.probeLevelDb||-40)<-12)?'':' disabled')+\">Step +6 dB</button></div></div>\";" +
+            "h+=\"<div class='stepbox'><div class='h'><span>3. SEAT SWEEPS</span><span>\"+(st.seats||[]).length+\" / \"+(st.targetSeats||3)+\" captured</span></div>\";" +
+            "if(st.playing){h+=\"<div class='tbig'>Measuring Seat \"+st.currentSeat+\" (\"+esc(st.activeChannel)+\")</div><div class='bar' style='margin:8px 0'><div class='fill c' style='width:\"+(st.progressPct||0)+\"%'></div></div><div class='btns'><button class='btn wide stopbtn' onclick=\\\"roomPost('/api/room/stop',{})\\\">Stop</button></div>\";}" +
+            "else if(uploadingNow){h+=\"<div class='tsub'>Uploading raw float32 WAV: \"+uploadPct+\"%</div><div class='bar'><div class='fill' style='width:\"+uploadPct+\"%'></div></div>\";}" +
+            "else{h+=\"<label class='chk'><input type='checkbox' \"+(roomQuick?'checked ':'')+\"onchange='roomQuick=this.checked'> Quick sweep (2^17 samples, ~30 s)</label>\"+" +
+            "\"<div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+(st.currentSeat||1)+\")'\"+((st.preflightOk&&micProcOff&&!st.active)?'':' disabled')+\">Start seat \"+(st.currentSeat||1)+\"</button></div>\";}" +
+            "if((st.seats||[]).length){h+=\"<div style='margin-top:8px'>\";for(var i=0;i<st.seats.length;i++){var sr=st.seats[i];h+=\"<div class='ev'><b>\"+esc(sr.label)+\":</b> \"+(sr.error?(\"<span class='c-red'>\"+esc(sr.error)+\"</span>\"):(sr.refsMatched+'/'+sr.refsTotal+' refs, drift '+sr.clockDriftPpm.toFixed(1)+' ppm'))+\"</div>\";}h+=\"</div>\";}" +
+            "h+=\"<div class='btns' style='margin-top:8px'><button class='btn wide' onclick=\\\"roomPost('/api/room/analyze',{})\\\"\"+(((st.seats||[]).length&&!st.active)?'':' disabled')+\">Analyze &amp; review room.txt</button></div></div>\";" +
+            "if(st.analysis&&st.analysis.channels){var a=st.analysis;" +
+            "h+=\"<div class='stepbox'><div class='h'><span>4. REVIEW &amp; APPLY</span><span>\"+(a.safetyOk?'SAFE CUT-ONLY':'CHECK')+\"</span></div>\";" +
+            "h+=\"<div class='tsub'>\"+esc(a.summary)+\"</div>\";" +
+            "h+=\"<table class='rtbl'><tr><th>Ch</th><th>Arr ms</th><th>Del ms</th><th>Lvl dB</th><th>Trim dB</th></tr>\";" +
+            "for(var i=0;i<a.channels.length;i++){var c=a.channels[i];h+=\"<tr><td>\"+esc(c.name)+\"</td><td>\"+c.arrivalMs.toFixed(2)+\"</td><td>\"+(c.isLfe?'-':c.delayMs.toFixed(2))+\"</td><td>\"+c.levelDb.toFixed(1)+\"</td><td>\"+(c.isLfe?'-':c.trimDb.toFixed(2))+\"</td></tr>\";}" +
+            "h+=\"</table>\";" +
+            "for(var i=0;i<(a.notes||[]).length;i++)h+=\"<div class='fix'>\"+esc(a.notes[i])+\"</div>\";" +
+            "h+=\"<pre class='code'>\"+esc(a.proposedRoomTxt)+\"</pre>\";" +
+            "h+=\"<div class='btns'><button class='btn okbtn' onclick=\\\"roomPost('/api/room/apply',{})\\\"\"+(a.safetyOk?'':' disabled')+\">Apply room.txt</button><button class='btn stopbtn' onclick=\\\"roomPost('/api/room/discard',{})\\\">Discard</button></div></div>\";}" +
+            "if(st.phase==='applied'){h+=\"<div class='pf ok'>room.txt applied!\"+(st.backupPath?(' Backup saved.'):'')+\"</div>\";}" +
+            "b.innerHTML=h;}" +
+            "var rBusy=false;function pollRoom(){if(rBusy||document.hidden)return;rBusy=true;fetch('/api/room/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderRoom).catch(function(){}).then(function(){rBusy=false;});}" +
             "function send(cmd){$('msg').textContent='Sending '+cmd+'...';fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json().then(function(j){$('msg').textContent=j.ok?('Sent: '+cmd):('Error: '+(j.error||r.status));poll();});}).catch(function(e){$('msg').textContent='Request failed';});}" +
             "var busy=false;function poll(){if(busy||document.hidden)return;busy=true;fetch('/api/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(render).catch(function(){$('conn').className='card';}).then(function(){busy=false;});}" +
-            "poll();setInterval(poll,500);setInterval(function(){if(curTab==='test'||(testState&&testState.active))pollTest();},250);" +
-            "document.addEventListener('visibilitychange',function(){if(!document.hidden){poll();if(curTab==='test')pollTest();}});" +
+            "poll();setInterval(poll,500);setInterval(function(){if(curTab==='test'||(testState&&testState.active))pollTest();if(curTab==='room'||(roomState&&roomState.active)){if(micOk&&micProcOff){renderMicBox();postMic();}if(!uploadingNow)pollRoom();}},350);" +
+            "document.addEventListener('visibilitychange',function(){if(!document.hidden){poll();if(curTab==='test')pollTest();if(curTab==='room')pollRoom();}});" +
             "</script></body></html>";
     }
 
@@ -1060,13 +1498,43 @@ namespace RoomfillDash
             res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, new string('x', 5000), "10.0.0.20", t0.AddSeconds(2.3));
             Check("web: oversized body -> 413", res.Status == 413, ref fail);
 
-            // 9. Placeholder routes -> 501 (behind auth); unattached /api/test/* -> 503 / 403
+            // 9. Placeholder routes -> 501 (behind auth); unattached /api/test/* & /api/room/* -> 503 / 403
             res = r.Handle("POST", "/api/ab/start", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
             Check("web: placeholder /api/ab/start -> 501", res.Status == 501, ref fail);
             res = r.Handle("POST", "/api/test/start", "", null, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
             Check("web: /api/test/start without token -> 403", res.Status == 403, ref fail);
             res = r.Handle("GET", "/api/test/state", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(2.4));
             Check("web: unattached /api/test/state -> 503", res.Status == 503, ref fail);
+            res = r.Handle("GET", "/api/room/state", "", null, null, "", "10.0.0.20", t0.AddSeconds(2.4));
+            Check("web: /api/room/state without token -> 403", res.Status == 403, ref fail);
+            res = r.Handle("GET", "/api/room/state", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(2.4));
+            Check("web: unattached /api/room/state -> 503", res.Status == 503, ref fail);
+
+            // 9c. Attached room probe endpoints
+            var rpTv = new Endpoint { Id = "tv", Name = "INSIGNIA-TV", Desc = "INSIGNIA-TV", FormFactor = 9, Active = true };
+            var rpAu = new Snap { Default = rpTv, Target = rpTv, TargetCount = 1 };
+            var rpCtx = new Ctx { Au = rpAu, K = new KeeperInfo { Format = "5.1 (0x60F) 48000 Hz", Present = true, Hooked = true, HookKnown = true }, Mode = "off" };
+            var rpCtrl = new RoomProbeController(delegate { return rpCtx; }, delegate(string m) { return true; }, null, new NullSpeakerPlayer(), "", delegate { return ""; });
+            r.AttachRoomProbe(rpCtrl);
+            res = r.Handle("GET", "/api/room/state", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(2.45));
+            Check("web: /api/room/state returns idle json", res.Status == 200 && res.Body.Contains("\"phase\":\"idle\"") && res.Body.Contains("\"preflightOk\":true"), ref fail);
+            res = r.Handle("POST", "/api/room/mic", "", "rf_token=" + r.Token, null, "{\"secure\":true,\"micOk\":true,\"sampleRate\":48000,\"processingOff\":true,\"rmsDb\":-48.5,\"clipping\":false}", "10.0.0.20", t0.AddSeconds(2.46));
+            Check("web: /api/room/mic accepts status", res.Status == 200 && rpCtrl.Snapshot().Mic.ProcessingOff, ref fail);
+            res = r.Handle("POST", "/api/room/stop", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(2.47));
+            Check("web: /api/room/stop responds 200", res.Status == 200, ref fail);
+            r.AttachRoomProbe(null);
+
+            // 9d. WebNetSetup parser & evaluator checks
+            var nsOk = WebNetSetup.ParseCheckOutput("NET=Private\n---ACL---\nReserved URL : http://+:47621/\nUser: DESKTOP\\user\n---ENDACL---\nFW_EXISTS=True\nFW_ENABLED=True\nFW_PORT=47621\nFW_PROFILES=Private\nFW_REMOTE=LocalSubnet\n", 47621);
+            Check("net: Private + ACL + rule -> OkForLan", nsOk.OkForLan && nsOk.UrlAclOk && nsOk.ProfileCovered, ref fail);
+            var nsPubBlocked = WebNetSetup.ParseCheckOutput("NET=Public\n---ACL---\nReserved URL : http://+:47621/\nUser: DESKTOP\\user\n---ENDACL---\nFW_EXISTS=True\nFW_ENABLED=True\nFW_PORT=47621\nFW_PROFILES=Private\nFW_REMOTE=LocalSubnet\n", 47621);
+            Check("net: Public + Private-only rule -> blocked", !nsPubBlocked.OkForLan && nsPubBlocked.PublicNetwork && !nsPubBlocked.ProfileCovered, ref fail);
+            var nsPubOk = WebNetSetup.ParseCheckOutput("NET=Public\n---ACL---\nReserved URL : http://+:47621/\nUser: DESKTOP\\user\n---ENDACL---\nFW_EXISTS=True\nFW_ENABLED=True\nFW_PORT=47621\nFW_PROFILES=Private,Public\nFW_REMOTE=LocalSubnet\n", 47621);
+            Check("net: Public + Private,Public rule -> OkForLan", nsPubOk.OkForLan && nsPubOk.ProfileCovered, ref fail);
+            var nsMissing = WebNetSetup.ParseCheckOutput("NET=Private\n---ACL---\nURL Reservations:\n---ENDACL---\nFW_EXISTS=False\n", 47621);
+            Check("net: missing ACL + rule -> issues listed", !nsMissing.OkForLan && !nsMissing.UrlAclOk && !nsMissing.FirewallExists && nsMissing.Issues.Count == 2, ref fail);
+            var nsWrongPort = WebNetSetup.ParseCheckOutput("NET=Private\n---ACL---\nReserved URL : http://+:47621/\nUser: DESKTOP\\user\n---ENDACL---\nFW_EXISTS=True\nFW_ENABLED=True\nFW_PORT=12345\nFW_PROFILES=Private\nFW_REMOTE=LocalSubnet\n", 47621);
+            Check("net: wrong port -> blocked", !nsWrongPort.OkForLan && !nsWrongPort.FirewallPortOk, ref fail);
 
             // 9b. Attached speaker test endpoints
             var tv = new Endpoint { Id = "tv", Name = "INSIGNIA-TV", Desc = "INSIGNIA-TV", FormFactor = 9, Active = true };

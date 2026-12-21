@@ -21,11 +21,13 @@ https://github.com/VladislavEkimtcov/roomfill  (MIT)
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "uninstall")]
+    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "setup-companion", "uninstall")]
     [string]$Command = "",
     [string]$Device = "",
     [ValidateSet("auto", "7.1", "5.1")][string]$Layout = "auto",
     [ValidateSet("ai", "dsp", "off", "")][string]$Mode = "",
+    [int]$Port = 47621,
+    [switch]$AllowPublicLocalSubnet,
     [switch]$NoAI,
     [switch]$Atmos,
     [switch]$NoDesktop,
@@ -168,7 +170,7 @@ $Marker1 = "# <<< roomfill"
 function Set-EqConfig([string]$name) {
     $cfg = Join-Path $EqDir "config\config.txt"
     $text = if (Test-Path $cfg) { [IO.File]::ReadAllText($cfg) } else { "" }
-    $block = "$Marker0`r`nDevice: $name`r`nInclude: roomfill.txt`r`nDevice: all`r`n$Marker1`r`n"
+    $block = "$Marker0`r`nDevice: $name`r`nInclude: roomfill.txt`r`nInclude: room.txt`r`nDevice: all`r`n$Marker1`r`n"
     if ($text.Contains($Marker0)) {
         $i = $text.IndexOf($Marker0); $j = $text.IndexOf($Marker1, $i); $j = $text.IndexOf("`n", $j) + 1
         $new = $text.Substring(0, $i) + $block + $text.Substring($j)
@@ -180,6 +182,9 @@ function Set-EqConfig([string]$name) {
     $inc = Join-Path $EqDir "config\roomfill.txt"
     if (-not (Test-Path $inc)) { [IO.File]::WriteAllText($inc, "# mode=off`r`n", [Text.Encoding]::ASCII) }
     & icacls $inc /grant "*S-1-5-32-545:(M)" | Out-Null      # Users: the toggle runs unelevated
+    $rinc = Join-Path $EqDir "config\room.txt"
+    if (-not (Test-Path $rinc)) { [IO.File]::WriteAllText($rinc, "# roomfill-room-enabled=0`r`n", [Text.Encoding]::ASCII) }
+    & icacls $rinc /grant "*S-1-5-32-545:(M)" | Out-Null     # Users: [C] and Room Check apply run unelevated
 }
 
 function Get-Tuning {
@@ -302,6 +307,9 @@ $WebCs = @'
 $SpeakerTestCs = @'
 @@SPEAKERTEST@@
 '@
+$RoomProbeCs = @'
+@@ROOMPROBE@@
+'@
 function Show-Dashboard {
     $exe = Join-Path $Root "RoomfillDash.exe"
     if (-not (Test-Path $exe)) { Warn "the dashboard is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
@@ -328,6 +336,38 @@ if (-not (Test-Admin)) {
     Say "Asking for administrator rights..."
     $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
     exit $p.ExitCode
+}
+
+# ------------------------------------------------------------------------------------------ companion setup (admin)
+if ($Command -eq "setup-companion") {
+    Step "Setting up Roomfill companion LAN access (port $Port)"
+    if ($Port -lt 1 -or $Port -gt 65535) { throw "invalid port: $Port" }
+    $url = "http://+:$Port/"
+    $userName = $null
+    try { $userName = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName } catch { }
+    if (-not $userName) { $userName = [Security.Principal.WindowsIdentity]::GetCurrent().Name }
+    & netsh http delete urlacl "url=$url" 2>&1 | Out-Null
+    $ur = Invoke-Native "netsh" @("http", "add", "urlacl", "url=$url", "user=$userName")
+    if ($ur.Code -eq 0) { Ok "URL ACL added ($url for $userName)" } else { Warn "URL ACL failed: $($ur.Out | Select-Object -Last 1)" }
+    $profiles = if ($AllowPublicLocalSubnet) { @("Private", "Public") } else { @("Private") }
+    Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile $profiles -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
+    Ok ("firewall rule added (TCP $Port, " + ($profiles -join ",") + " / LocalSubnet)")
+    # Verify live state
+    $aclCheck = (& netsh http show urlacl "url=$url" 2>&1 | Out-String)
+    $aclOk = $aclCheck -match [regex]::Escape($url)
+    $fwRule = Get-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $fwOk = $false
+    if ($fwRule -and ($fwRule.Enabled -eq "True" -or $fwRule.Enabled -eq $true)) {
+        $pf = $fwRule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+        $fwOk = ($pf -and "$($pf.LocalPort)" -eq "$Port")
+    }
+    if ($aclOk -and $fwOk) {
+        Ok "verified: URL ACL and firewall rule active"
+        exit 0
+    }
+    Warn "verification failed (aclOk=$aclOk, fwOk=$fwOk)"
+    exit 1
 }
 
 # ------------------------------------------------------------------------------------------ uninstall
@@ -440,13 +480,14 @@ if (Test-Path "$pdll.new") {
 }
 Start-ScheduledTask -TaskName "Roomfill Keeper"
 Ok "keeper running as SYSTEM"
-$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $sts = Join-Path $Root "SpeakerTest.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
+$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $sts = Join-Path $Root "SpeakerTest.cs"; $rps = Join-Path $Root "RoomProbe.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
 [IO.File]::WriteAllText($ds, $DashCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($qs, $QrCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($ws, $WebCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($sts, $SpeakerTestCs, [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText($rps, $RoomProbeCs, [Text.Encoding]::UTF8)
 Get-Process RoomfillDash -ErrorAction SilentlyContinue | Stop-Process -Force
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds, $qs, $ws, $sts)
+$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds, $qs, $ws, $sts, $rps)
 if ($r.Code -eq 0) { Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
 $wp = Get-ConfValue "webport" "47621"; if ($wp -notmatch '^\d+$') { $wp = "47621" }
 $url = "http://+:$wp/"
