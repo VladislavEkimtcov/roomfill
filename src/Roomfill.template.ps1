@@ -154,7 +154,7 @@ function Select-Device {
 function Write-Conf([hashtable]$set) {
     $kv = [ordered]@{ device = ""; layout = "auto"; sidemask = "0x60F"; hook = "1" }
     if (Test-Path $Conf) {
-        foreach ($l in Get-Content $Conf) { if ($l -match '^\s*([a-z]+)\s*=\s*(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }
+        foreach ($l in Get-Content $Conf) { if ($l -match '^\s*([a-z_]+)\s*=\s*(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }
     }
     foreach ($k in $set.Keys) { $kv[$k] = $set[$k] }
     $body = "# Roomfill keeper (RoomfillKeeper.exe re-reads this on change)`r`n# layout: auto (7.1 if the sink takes it, else 5.1) | 7.1 | 5.1 | stereo`r`n"
@@ -293,6 +293,12 @@ function Set-Layout([string]$l) {
 $DashCs = @'
 @@DASH@@
 '@
+$QrCs = @'
+@@QR@@
+'@
+$WebCs = @'
+@@WEB@@
+'@
 function Show-Dashboard {
     $exe = Join-Path $Root "RoomfillDash.exe"
     if (-not (Test-Path $exe)) { Warn "the dashboard is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
@@ -339,6 +345,9 @@ if ($Command -eq "uninstall") {
         Remove-Item (Join-Path $EqDir "VSTPlugins\Roomfill") -Recurse -Force -ErrorAction SilentlyContinue
         if ($RemoveEqualizerAPO) { $u = Join-Path $EqDir "Uninstall.exe"; if (Test-Path $u) { Start-Process $u -ArgumentList "/S" -Wait } }
     }
+    Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
+    $wp = Get-ConfValue "webport" "47621"
+    if ($wp -match '^\d+$') { & netsh http delete urlacl "url=http://+:$wp/" 2>&1 | Out-Null }
     Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $Data -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $Desktop "Roomfill*.cmd") -Force -ErrorAction SilentlyContinue
@@ -428,11 +437,28 @@ if (Test-Path "$pdll.new") {
 }
 Start-ScheduledTask -TaskName "Roomfill Keeper"
 Ok "keeper running as SYSTEM"
-$ds = Join-Path $Root "Dash.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
+$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
 [IO.File]::WriteAllText($ds, $DashCs, [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText($qs, $QrCs, [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText($ws, $WebCs, [Text.Encoding]::UTF8)
 Get-Process RoomfillDash -ErrorAction SilentlyContinue | Stop-Process -Force
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds)
+$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds, $qs, $ws)
 if ($r.Code -eq 0) { Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
+$wp = Get-ConfValue "webport" "47621"; if ($wp -notmatch '^\d+$') { $wp = "47621" }
+$url = "http://+:$wp/"
+$userName = $null
+try { $userName = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName } catch { }
+if (-not $userName) { $userName = [Security.Principal.WindowsIdentity]::GetCurrent().Name }
+& netsh http delete urlacl "url=$url" 2>&1 | Out-Null
+$ur = Invoke-Native "netsh" @("http", "add", "urlacl", "url=$url", "user=$userName")
+if ($ur.Code -eq 0) { Ok "companion URL ACL added ($url for $userName)" } else { Warn "companion URL ACL failed: $($ur.Out | Select-Object -Last 1)" }
+Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
+try {
+    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort ([int]$wp) -Action Allow -Profile Private -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
+    Ok "companion firewall rule added (TCP $wp, Private/LocalSubnet)"
+} catch { Warn "companion firewall rule failed: $_" }
+$pubNets = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq "Public" })
+if ($pubNets.Count -gt 0) { Warn "network profile is Public ($($pubNets[0].Name)): firewall rule only allows Private networks" }
 
 Step "5/7 AI (DeepFilterNet3 dialogue + YAMNet scenes, DirectML)"
 $aiOk = $false

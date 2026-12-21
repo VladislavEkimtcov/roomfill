@@ -355,7 +355,7 @@ namespace RoomfillDash
     }
 
     // ======================================================================== frame building
-    public enum Col { DarkGray, Gray, White, Red, Green, DarkGreen, Yellow, DarkYellow, Cyan, DarkCyan, Blue, DarkBlue, Magenta, DarkMagenta, UpOn }
+    public enum Col { DarkGray, Gray, White, Red, Green, DarkGreen, Yellow, DarkYellow, Cyan, DarkCyan, Blue, DarkBlue, Magenta, DarkMagenta, UpOn, Qr }
     public struct Seg { public string T; public Col C; public Seg(string t, Col c) { T = t; C = c; } }
 
     public class Fb
@@ -384,7 +384,7 @@ namespace RoomfillDash
     /// <summary>Everything one frame needs; filled from the machine (Gather) or by the self-test.</summary>
     public class Ctx
     {
-        public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo();
+        public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo(); public WebInfo Web;
         public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
         public bool AiInstalled;
     }
@@ -402,15 +402,19 @@ namespace RoomfillDash
             h.Add(v); while (h.Count > n) h.RemoveAt(0);
             return h.ToArray();
         }
+        public void AddEvent(string text, Col c)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            Events.Insert(0, Tuple.Create(DateTime.Now.ToString("HH:mm:ss"), text, c));
+            while (Events.Count > 5) Events.RemoveAt(5);
+        }
         void Note(string key, string value, string text, Col c)
         {
             string old;
             if (!seen.TryGetValue(key, out old)) { seen[key] = value; return; }
             if (old == value) return;
             seen[key] = value;
-            if (string.IsNullOrEmpty(text)) return;
-            Events.Insert(0, Tuple.Create(DateTime.Now.ToString("HH:mm:ss"), text, c));
-            while (Events.Count > 5) Events.RemoveAt(5);
+            AddEvent(text, c);
         }
 
         static string Who(List<Session> s) { return string.Join(", ", s.Take(2).Select(x => x.Process).ToArray()); }
@@ -707,6 +711,23 @@ namespace RoomfillDash
                 f.W("  AI process  ", Col.DarkGray); f.W(c.Mode == "ai" ? "not reporting (it reports once the plugin has run)" : "not used in this mode", Col.DarkGray);
                 f.W("      audio engine CPU " + c.Audiodg, Col.DarkGray); f.NL();
             }
+            if (c.Web != null && c.Web.Running)
+            {
+                f.W("  companion   ", Col.DarkGray);
+                if (c.Web.LocalhostOnly)
+                {
+                    f.W(Glyph.Warn + " localhost:" + c.Web.Port + " only (missing URL ACL: [R] repair)", Col.Yellow);
+                }
+                else
+                {
+                    f.W("web ", Col.DarkGray); f.W(Glyph.On + " on ", Col.Green); f.W(c.Web.Host + ":" + c.Web.Port, Col.White);
+                    if (c.Web.ConnectedPhones > 0)
+                        f.W("  " + c.Web.ConnectedPhones + " phone" + (c.Web.ConnectedPhones == 1 ? "" : "s") + " connected (last " + c.Web.LastSeenSec + " s ago)", Col.Cyan);
+                    else
+                        f.W("  no phone connected  [P] QR", Col.DarkGray);
+                }
+                f.NL();
+            }
             if (maxEvents > 0)
             {
                 f.NL();
@@ -721,8 +742,50 @@ namespace RoomfillDash
             foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "   "); }
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "output surround" : "output stereo" }, new[] { "O", "send Windows to TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "   "); }
+            bool webOn = c.Web != null && c.Web.Running;
+            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "to TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
+            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
+            return f.Lines;
+        }
+
+        public static List<List<Seg>> BuildQrModal(WebInfo web, string msg, int W)
+        {
+            var f = new Fb();
+            string title = " PHONE COMPANION ";
+            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
+            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length)), Col.DarkGray); f.W(Glyph.TR, Col.DarkGray); f.NL();
+            f.NL();
+            if (web == null || !web.Running || string.IsNullOrEmpty(web.Url))
+            {
+                f.W("  Web companion is not running.", Col.Yellow); f.NL();
+            }
+            else
+            {
+                var qr = QrCode.Encode(web.Url);
+                string[] lines = qr.RenderHalfBlocks(2);
+                int pad = Math.Max(2, (W - lines[0].Length) / 2);
+                foreach (string ln in lines)
+                {
+                    f.Pad(pad);
+                    f.W(ln, Col.Qr);
+                    f.NL();
+                }
+                f.NL();
+                f.W("  URL      ", Col.DarkGray); f.W(web.Url, Col.White); f.NL();
+                f.W("  STATUS   ", Col.DarkGray);
+                if (web.LocalhostOnly) f.W(Glyph.Warn + " localhost only (missing URL ACL: [R] repair)", Col.Yellow);
+                else { f.W(Glyph.On + " listening on LAN", Col.Green); f.W(web.ConnectedPhones > 0 ? "  (" + web.ConnectedPhones + " phone" + (web.ConnectedPhones == 1 ? "" : "s") + ", last " + web.LastSeenSec + " s ago)" : "  (waiting for phone to scan)", Col.Gray); }
+                f.NL();
+                if (web.PublicNetwork && !web.LocalhostOnly)
+                {
+                    f.W("  NOTE     ", Col.DarkGray); f.W("active network profile is Public; firewall rule allows Private networks only", Col.Yellow); f.NL();
+                }
+                f.W("  SECURITY ", Col.DarkGray); f.W("random 128-bit token for this dashboard run only; closes when you quit", Col.DarkGray); f.NL();
+            }
+            f.NL();
+            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
+            f.W(" ", Col.DarkGray); f.W("[Esc]/[P]/[Q]", Col.Cyan); f.W(" back to dashboard   "); f.W("[W]", Col.Cyan); f.W(" stop web server"); f.NL();
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
         }
@@ -733,7 +796,7 @@ namespace RoomfillDash
     {
         static readonly Dictionary<Col, string> sgr = new Dictionary<Col, string> {
             { Col.DarkGray, "90" }, { Col.Gray, "37" }, { Col.White, "97" }, { Col.Red, "91" }, { Col.Green, "92" }, { Col.DarkGreen, "32" }, { Col.Yellow, "93" },
-            { Col.DarkYellow, "33" }, { Col.Cyan, "96" }, { Col.DarkCyan, "36" }, { Col.Blue, "94" }, { Col.DarkBlue, "34" }, { Col.Magenta, "95" }, { Col.DarkMagenta, "35" }, { Col.UpOn, "30;102" } };
+            { Col.DarkYellow, "33" }, { Col.Cyan, "96" }, { Col.DarkCyan, "36" }, { Col.Blue, "94" }, { Col.DarkBlue, "34" }, { Col.Magenta, "95" }, { Col.DarkMagenta, "35" }, { Col.UpOn, "30;102" }, { Col.Qr, "30;107" } };
 
         public static void Vt(List<List<Seg>> frame, int W)
         {
@@ -767,6 +830,7 @@ namespace RoomfillDash
                     if (color)
                     {
                         if (s.C == Col.UpOn) { Console.ForegroundColor = ConsoleColor.Black; Console.BackgroundColor = ConsoleColor.Green; }
+                        else if (s.C == Col.Qr) { Console.ForegroundColor = ConsoleColor.Black; Console.BackgroundColor = ConsoleColor.White; }
                         else { Console.ForegroundColor = (ConsoleColor)Enum.Parse(typeof(ConsoleColor), s.C.ToString()); Console.BackgroundColor = bg; }
                     }
                     Console.Write(t); len += t.Length;
@@ -783,7 +847,9 @@ namespace RoomfillDash
         static string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Roomfill");
         static string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Roomfill");
         static string Script, Version = "";
-        static bool stats;
+        static bool stats, forceWeb;
+        static int webPort = 47621;
+        static WebServer web;
 
         public static int Main(string[] args)
         {
@@ -794,6 +860,8 @@ namespace RoomfillDash
                 if (args[i] == "--once") once = true;
                 else if (args[i] == "--selftest") self = true;
                 else if (args[i] == "--stats") stats = true;
+                else if (args[i] == "--companion") forceWeb = true;
+                else if (args[i] == "--port" && i + 1 < args.Length) { int p; if (int.TryParse(args[++i], out p)) webPort = p; }
                 else if (args[i] == "--script" && i + 1 < args.Length) Script = args[++i];
                 else if (args[i] == "--version" && i + 1 < args.Length) Version = args[++i];
             }
@@ -826,11 +894,12 @@ namespace RoomfillDash
             }
             catch { return "off"; }
         }
-        static string Conf(string key, string def)
+        static string ConfFile(string path, string key, string def)
         {
             try
             {
-                foreach (string l in File.ReadAllLines(Path.Combine(Data, "keeper.conf")))
+                if (!File.Exists(path)) return def;
+                foreach (string l in File.ReadAllLines(path))
                 {
                     var m = Regex.Match(l, @"^\s*" + key + @"\s*=\s*(.*)$");
                     if (m.Success) return m.Groups[1].Value.Trim();
@@ -838,6 +907,28 @@ namespace RoomfillDash
             }
             catch { }
             return def;
+        }
+        static string Conf(string key, string def)
+        {
+            return ConfFile(Path.Combine(Data, "keeper.conf"), key, def);
+        }
+        static string Setting(string key, string def)
+        {
+            string v = ConfFile(Path.Combine(Data, "keeper.conf"), key, null);
+            if (v != null) return v;
+            return ConfFile(Path.Combine(Data, "tuning.txt"), key, def);
+        }
+        static string StartWeb()
+        {
+            if (web == null) web = new WebServer(webPort);
+            if (web.Running) return "phone web already running: " + web.Url;
+            string err;
+            if (!web.Start(out err)) return "phone web failed: " + err;
+            return web.LocalhostOnly ? "phone web started (localhost only: missing URL ACL)" : "phone web started on " + web.Host + ":" + web.Port + "  [P] QR";
+        }
+        static void StopWeb()
+        {
+            if (web != null) { web.Stop(); web = null; }
         }
 
         static double dgCpu = -1, dgAt; static string dgText = "-"; static DateTime dgNext = DateTime.MinValue;
@@ -862,7 +953,7 @@ namespace RoomfillDash
         static string device, eq;
         static Ctx Gather()
         {
-            var c = new Ctx { K = keeper, Version = Version, Audiodg = Audiodg() };
+            var c = new Ctx { K = keeper, Version = Version, Audiodg = Audiodg(), Web = web != null ? web.Info() : null };
             keeper.Poll();
             c.Shm = ShmView.Read();
             try { c.Au = Audio.Take(device); } catch { c.Au = null; }
@@ -922,24 +1013,62 @@ namespace RoomfillDash
             Console.CursorVisible = false; Console.Clear();
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
+            bool qrView = false;
             var clock = Stopwatch.StartNew(); int frames = 0;
+            if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
+            if (forceWeb || string.Equals(Setting("companion", "off"), "on", StringComparison.OrdinalIgnoreCase))
+            {
+                msg = StartWeb();
+                msgUntil = DateTime.Now.AddSeconds(6);
+            }
             try
             {
                 while (true)
                 {
                     int W = 100; try { W = Math.Max(80, Math.Min(118, Console.WindowWidth - 1)); } catch { }
                     if (W != lastW) { Console.Clear(); lastW = W; }
-                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - 42)); } catch { }
+                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 43 : 42))); } catch { }
                     string done = JobDone(); if (done != null) { msg = done; msgUntil = DateTime.Now.AddSeconds(6); }
                     if (job == null && DateTime.Now > msgUntil) msg = "";
                     var c = Gather();
-                    var frame = dash.Build(c, msg, W, maxEv); frames++;
+                    if (web != null && web.Running)
+                    {
+                        Tuple<string, Col> ev;
+                        while ((ev = web.Router.DequeueEvent()) != null) dash.AddEvent(ev.Item1, ev.Item2);
+                        Tuple<string, string> cmd;
+                        while ((cmd = web.Router.DequeueCommand()) != null)
+                        {
+                            msgUntil = DateTime.Now.AddSeconds(6);
+                            switch (cmd.Item1)
+                            {
+                                case "ai": if (c.AiInstalled) RunScript("ai", ref msg); else msg = "phone: AI not installed"; break;
+                                case "dsp": RunScript("dsp", ref msg); break;
+                                case "off": RunScript("off", ref msg); break;
+                                case "toggle": RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
+                                case "surround": RunScript("surround", ref msg); break;
+                                case "stereo": RunScript("stereo", ref msg); break;
+                                case "output_tv":
+                                    if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "phone: TV is off";
+                                    else { int hr = Audio.SetDefault(c.Au.Target.Id); msg = hr == 0 ? "phone: Windows output -> " + c.Au.Target.Name : "could not switch (0x" + hr.ToString("X8") + ")"; }
+                                    break;
+                            }
+                        }
+                        bool tgtAct = c.Au != null && c.Au.Target != null && c.Au.Target.Active;
+                        web.Router.UpdateState(Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web), c.Mode, c.AiInstalled, tgtAct);
+                    }
+                    var frame = qrView ? Dashboard.BuildQrModal(c.Web, msg, W) : dash.Build(c, msg, W, maxEv); frames++;
                     if (vt) Screen.Vt(frame, W); else Screen.Plain(frame, W, true, true);
                     var until = DateTime.Now.AddMilliseconds(250);
                     ConsoleKeyInfo? key = null;
                     while (DateTime.Now < until) { if (Console.KeyAvailable) { key = Console.ReadKey(true); break; } Thread.Sleep(20); }
                     if (key == null) continue;
                     char ch = char.ToLowerInvariant(key.Value.KeyChar);
+                    if (qrView)
+                    {
+                        if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 'p') { qrView = false; Console.Clear(); continue; }
+                        if (ch == 'w') { StopWeb(); qrView = false; msg = "phone web stopped"; msgUntil = DateTime.Now.AddSeconds(6); Console.Clear(); }
+                        continue;
+                    }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
                     switch (ch)
@@ -953,6 +1082,14 @@ namespace RoomfillDash
                             if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "the TV is off: nothing to switch to";
                             else { int hr = Audio.SetDefault(c.Au.Target.Id); msg = hr == 0 ? "Windows output -> " + c.Au.Target.Name : "could not switch (0x" + hr.ToString("X8") + ")"; }
                             break;
+                        case 'w':
+                            if (web != null && web.Running) { StopWeb(); msg = "phone web stopped"; }
+                            else msg = StartWeb();
+                            break;
+                        case 'p':
+                            if (web == null || !web.Running) msg = StartWeb();
+                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
+                            break;
                         case 'e': try { Process.Start("notepad.exe", "\"" + Path.Combine(Data, "tuning.txt") + "\""); msg = "tuning.txt opened: changes apply on the next mode switch"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
                         case 'g': try { Process.Start("explorer.exe", "\"" + Path.Combine(Data, "logs") + "\""); msg = "log folder opened"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
                         case 'r':
@@ -964,6 +1101,7 @@ namespace RoomfillDash
             }
             finally
             {
+                StopWeb();
                 Console.CursorVisible = true;
                 if (vt) Console.Out.Write("\x1b[0m");
                 Console.WriteLine();
@@ -1035,8 +1173,19 @@ namespace RoomfillDash
             var dash = new Dashboard(); var sw = Stopwatch.StartNew();
             for (int i = 0; i < 200; i++) dash.Build(cc, "", 104, 5);
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "frame build: {0:0.00} ms", sw.Elapsed.TotalMilliseconds / 200));
+            // companion rendering width checks
+            var wi = new WebInfo { Running = true, Host = "10.0.0.15", Port = 47621, Url = "http://10.0.0.15:47621/?t=0123456789abcdef0123456789abcdef", ConnectedPhones = 1, LastSeenSec = 2, PublicNetwork = true };
+            cc.Web = wi;
+            int wDash = new Dashboard().Build(cc, "", 104, 5).Count(l => Fb.Len(l) > 104);
+            int wQr = Dashboard.BuildQrModal(wi, "", 104).Count(l => Fb.Len(l) > 104);
+            Console.WriteLine((wDash == 0 ? "PASS  " : "FAIL  ") + "companion line fits 104 cols");
+            Console.WriteLine((wQr == 0 ? "PASS  " : "FAIL  ") + "QR modal fits 104 cols");
+            if (wDash != 0) fail++;
+            if (wQr != 0) fail++;
+            fail += QrSelfTest.Run();
+            fail += WebSelfTest.Run();
             Console.WriteLine();
-            Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s) of " + cases.Count);
+            Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s)");
             return fail;
         }
     }

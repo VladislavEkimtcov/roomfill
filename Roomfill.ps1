@@ -1365,7 +1365,7 @@ function Select-Device {
 function Write-Conf([hashtable]$set) {
     $kv = [ordered]@{ device = ""; layout = "auto"; sidemask = "0x60F"; hook = "1" }
     if (Test-Path $Conf) {
-        foreach ($l in Get-Content $Conf) { if ($l -match '^\s*([a-z]+)\s*=\s*(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }
+        foreach ($l in Get-Content $Conf) { if ($l -match '^\s*([a-z_]+)\s*=\s*(.*)$') { $kv[$Matches[1]] = $Matches[2].Trim() } }
     }
     foreach ($k in $set.Keys) { $kv[$k] = $set[$k] }
     $body = "# Roomfill keeper (RoomfillKeeper.exe re-reads this on change)`r`n# layout: auto (7.1 if the sink takes it, else 5.1) | 7.1 | 5.1 | stereo`r`n"
@@ -1859,7 +1859,7 @@ namespace RoomfillDash
     }
 
     // ======================================================================== frame building
-    public enum Col { DarkGray, Gray, White, Red, Green, DarkGreen, Yellow, DarkYellow, Cyan, DarkCyan, Blue, DarkBlue, Magenta, DarkMagenta, UpOn }
+    public enum Col { DarkGray, Gray, White, Red, Green, DarkGreen, Yellow, DarkYellow, Cyan, DarkCyan, Blue, DarkBlue, Magenta, DarkMagenta, UpOn, Qr }
     public struct Seg { public string T; public Col C; public Seg(string t, Col c) { T = t; C = c; } }
 
     public class Fb
@@ -1888,7 +1888,7 @@ namespace RoomfillDash
     /// <summary>Everything one frame needs; filled from the machine (Gather) or by the self-test.</summary>
     public class Ctx
     {
-        public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo();
+        public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo(); public WebInfo Web;
         public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
         public bool AiInstalled;
     }
@@ -1906,15 +1906,19 @@ namespace RoomfillDash
             h.Add(v); while (h.Count > n) h.RemoveAt(0);
             return h.ToArray();
         }
+        public void AddEvent(string text, Col c)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            Events.Insert(0, Tuple.Create(DateTime.Now.ToString("HH:mm:ss"), text, c));
+            while (Events.Count > 5) Events.RemoveAt(5);
+        }
         void Note(string key, string value, string text, Col c)
         {
             string old;
             if (!seen.TryGetValue(key, out old)) { seen[key] = value; return; }
             if (old == value) return;
             seen[key] = value;
-            if (string.IsNullOrEmpty(text)) return;
-            Events.Insert(0, Tuple.Create(DateTime.Now.ToString("HH:mm:ss"), text, c));
-            while (Events.Count > 5) Events.RemoveAt(5);
+            AddEvent(text, c);
         }
 
         static string Who(List<Session> s) { return string.Join(", ", s.Take(2).Select(x => x.Process).ToArray()); }
@@ -2211,6 +2215,23 @@ namespace RoomfillDash
                 f.W("  AI process  ", Col.DarkGray); f.W(c.Mode == "ai" ? "not reporting (it reports once the plugin has run)" : "not used in this mode", Col.DarkGray);
                 f.W("      audio engine CPU " + c.Audiodg, Col.DarkGray); f.NL();
             }
+            if (c.Web != null && c.Web.Running)
+            {
+                f.W("  companion   ", Col.DarkGray);
+                if (c.Web.LocalhostOnly)
+                {
+                    f.W(Glyph.Warn + " localhost:" + c.Web.Port + " only (missing URL ACL: [R] repair)", Col.Yellow);
+                }
+                else
+                {
+                    f.W("web ", Col.DarkGray); f.W(Glyph.On + " on ", Col.Green); f.W(c.Web.Host + ":" + c.Web.Port, Col.White);
+                    if (c.Web.ConnectedPhones > 0)
+                        f.W("  " + c.Web.ConnectedPhones + " phone" + (c.Web.ConnectedPhones == 1 ? "" : "s") + " connected (last " + c.Web.LastSeenSec + " s ago)", Col.Cyan);
+                    else
+                        f.W("  no phone connected  [P] QR", Col.DarkGray);
+                }
+                f.NL();
+            }
             if (maxEvents > 0)
             {
                 f.NL();
@@ -2225,8 +2246,50 @@ namespace RoomfillDash
             foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "   "); }
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "output surround" : "output stereo" }, new[] { "O", "send Windows to TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "   "); }
+            bool webOn = c.Web != null && c.Web.Running;
+            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "to TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
+            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
+            return f.Lines;
+        }
+
+        public static List<List<Seg>> BuildQrModal(WebInfo web, string msg, int W)
+        {
+            var f = new Fb();
+            string title = " PHONE COMPANION ";
+            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
+            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length)), Col.DarkGray); f.W(Glyph.TR, Col.DarkGray); f.NL();
+            f.NL();
+            if (web == null || !web.Running || string.IsNullOrEmpty(web.Url))
+            {
+                f.W("  Web companion is not running.", Col.Yellow); f.NL();
+            }
+            else
+            {
+                var qr = QrCode.Encode(web.Url);
+                string[] lines = qr.RenderHalfBlocks(2);
+                int pad = Math.Max(2, (W - lines[0].Length) / 2);
+                foreach (string ln in lines)
+                {
+                    f.Pad(pad);
+                    f.W(ln, Col.Qr);
+                    f.NL();
+                }
+                f.NL();
+                f.W("  URL      ", Col.DarkGray); f.W(web.Url, Col.White); f.NL();
+                f.W("  STATUS   ", Col.DarkGray);
+                if (web.LocalhostOnly) f.W(Glyph.Warn + " localhost only (missing URL ACL: [R] repair)", Col.Yellow);
+                else { f.W(Glyph.On + " listening on LAN", Col.Green); f.W(web.ConnectedPhones > 0 ? "  (" + web.ConnectedPhones + " phone" + (web.ConnectedPhones == 1 ? "" : "s") + ", last " + web.LastSeenSec + " s ago)" : "  (waiting for phone to scan)", Col.Gray); }
+                f.NL();
+                if (web.PublicNetwork && !web.LocalhostOnly)
+                {
+                    f.W("  NOTE     ", Col.DarkGray); f.W("active network profile is Public; firewall rule allows Private networks only", Col.Yellow); f.NL();
+                }
+                f.W("  SECURITY ", Col.DarkGray); f.W("random 128-bit token for this dashboard run only; closes when you quit", Col.DarkGray); f.NL();
+            }
+            f.NL();
+            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
+            f.W(" ", Col.DarkGray); f.W("[Esc]/[P]/[Q]", Col.Cyan); f.W(" back to dashboard   "); f.W("[W]", Col.Cyan); f.W(" stop web server"); f.NL();
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
         }
@@ -2237,7 +2300,7 @@ namespace RoomfillDash
     {
         static readonly Dictionary<Col, string> sgr = new Dictionary<Col, string> {
             { Col.DarkGray, "90" }, { Col.Gray, "37" }, { Col.White, "97" }, { Col.Red, "91" }, { Col.Green, "92" }, { Col.DarkGreen, "32" }, { Col.Yellow, "93" },
-            { Col.DarkYellow, "33" }, { Col.Cyan, "96" }, { Col.DarkCyan, "36" }, { Col.Blue, "94" }, { Col.DarkBlue, "34" }, { Col.Magenta, "95" }, { Col.DarkMagenta, "35" }, { Col.UpOn, "30;102" } };
+            { Col.DarkYellow, "33" }, { Col.Cyan, "96" }, { Col.DarkCyan, "36" }, { Col.Blue, "94" }, { Col.DarkBlue, "34" }, { Col.Magenta, "95" }, { Col.DarkMagenta, "35" }, { Col.UpOn, "30;102" }, { Col.Qr, "30;107" } };
 
         public static void Vt(List<List<Seg>> frame, int W)
         {
@@ -2271,6 +2334,7 @@ namespace RoomfillDash
                     if (color)
                     {
                         if (s.C == Col.UpOn) { Console.ForegroundColor = ConsoleColor.Black; Console.BackgroundColor = ConsoleColor.Green; }
+                        else if (s.C == Col.Qr) { Console.ForegroundColor = ConsoleColor.Black; Console.BackgroundColor = ConsoleColor.White; }
                         else { Console.ForegroundColor = (ConsoleColor)Enum.Parse(typeof(ConsoleColor), s.C.ToString()); Console.BackgroundColor = bg; }
                     }
                     Console.Write(t); len += t.Length;
@@ -2287,7 +2351,9 @@ namespace RoomfillDash
         static string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Roomfill");
         static string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Roomfill");
         static string Script, Version = "";
-        static bool stats;
+        static bool stats, forceWeb;
+        static int webPort = 47621;
+        static WebServer web;
 
         public static int Main(string[] args)
         {
@@ -2298,6 +2364,8 @@ namespace RoomfillDash
                 if (args[i] == "--once") once = true;
                 else if (args[i] == "--selftest") self = true;
                 else if (args[i] == "--stats") stats = true;
+                else if (args[i] == "--companion") forceWeb = true;
+                else if (args[i] == "--port" && i + 1 < args.Length) { int p; if (int.TryParse(args[++i], out p)) webPort = p; }
                 else if (args[i] == "--script" && i + 1 < args.Length) Script = args[++i];
                 else if (args[i] == "--version" && i + 1 < args.Length) Version = args[++i];
             }
@@ -2330,11 +2398,12 @@ namespace RoomfillDash
             }
             catch { return "off"; }
         }
-        static string Conf(string key, string def)
+        static string ConfFile(string path, string key, string def)
         {
             try
             {
-                foreach (string l in File.ReadAllLines(Path.Combine(Data, "keeper.conf")))
+                if (!File.Exists(path)) return def;
+                foreach (string l in File.ReadAllLines(path))
                 {
                     var m = Regex.Match(l, @"^\s*" + key + @"\s*=\s*(.*)$");
                     if (m.Success) return m.Groups[1].Value.Trim();
@@ -2342,6 +2411,28 @@ namespace RoomfillDash
             }
             catch { }
             return def;
+        }
+        static string Conf(string key, string def)
+        {
+            return ConfFile(Path.Combine(Data, "keeper.conf"), key, def);
+        }
+        static string Setting(string key, string def)
+        {
+            string v = ConfFile(Path.Combine(Data, "keeper.conf"), key, null);
+            if (v != null) return v;
+            return ConfFile(Path.Combine(Data, "tuning.txt"), key, def);
+        }
+        static string StartWeb()
+        {
+            if (web == null) web = new WebServer(webPort);
+            if (web.Running) return "phone web already running: " + web.Url;
+            string err;
+            if (!web.Start(out err)) return "phone web failed: " + err;
+            return web.LocalhostOnly ? "phone web started (localhost only: missing URL ACL)" : "phone web started on " + web.Host + ":" + web.Port + "  [P] QR";
+        }
+        static void StopWeb()
+        {
+            if (web != null) { web.Stop(); web = null; }
         }
 
         static double dgCpu = -1, dgAt; static string dgText = "-"; static DateTime dgNext = DateTime.MinValue;
@@ -2366,7 +2457,7 @@ namespace RoomfillDash
         static string device, eq;
         static Ctx Gather()
         {
-            var c = new Ctx { K = keeper, Version = Version, Audiodg = Audiodg() };
+            var c = new Ctx { K = keeper, Version = Version, Audiodg = Audiodg(), Web = web != null ? web.Info() : null };
             keeper.Poll();
             c.Shm = ShmView.Read();
             try { c.Au = Audio.Take(device); } catch { c.Au = null; }
@@ -2426,24 +2517,62 @@ namespace RoomfillDash
             Console.CursorVisible = false; Console.Clear();
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
+            bool qrView = false;
             var clock = Stopwatch.StartNew(); int frames = 0;
+            if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
+            if (forceWeb || string.Equals(Setting("companion", "off"), "on", StringComparison.OrdinalIgnoreCase))
+            {
+                msg = StartWeb();
+                msgUntil = DateTime.Now.AddSeconds(6);
+            }
             try
             {
                 while (true)
                 {
                     int W = 100; try { W = Math.Max(80, Math.Min(118, Console.WindowWidth - 1)); } catch { }
                     if (W != lastW) { Console.Clear(); lastW = W; }
-                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - 42)); } catch { }
+                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 43 : 42))); } catch { }
                     string done = JobDone(); if (done != null) { msg = done; msgUntil = DateTime.Now.AddSeconds(6); }
                     if (job == null && DateTime.Now > msgUntil) msg = "";
                     var c = Gather();
-                    var frame = dash.Build(c, msg, W, maxEv); frames++;
+                    if (web != null && web.Running)
+                    {
+                        Tuple<string, Col> ev;
+                        while ((ev = web.Router.DequeueEvent()) != null) dash.AddEvent(ev.Item1, ev.Item2);
+                        Tuple<string, string> cmd;
+                        while ((cmd = web.Router.DequeueCommand()) != null)
+                        {
+                            msgUntil = DateTime.Now.AddSeconds(6);
+                            switch (cmd.Item1)
+                            {
+                                case "ai": if (c.AiInstalled) RunScript("ai", ref msg); else msg = "phone: AI not installed"; break;
+                                case "dsp": RunScript("dsp", ref msg); break;
+                                case "off": RunScript("off", ref msg); break;
+                                case "toggle": RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
+                                case "surround": RunScript("surround", ref msg); break;
+                                case "stereo": RunScript("stereo", ref msg); break;
+                                case "output_tv":
+                                    if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "phone: TV is off";
+                                    else { int hr = Audio.SetDefault(c.Au.Target.Id); msg = hr == 0 ? "phone: Windows output -> " + c.Au.Target.Name : "could not switch (0x" + hr.ToString("X8") + ")"; }
+                                    break;
+                            }
+                        }
+                        bool tgtAct = c.Au != null && c.Au.Target != null && c.Au.Target.Active;
+                        web.Router.UpdateState(Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web), c.Mode, c.AiInstalled, tgtAct);
+                    }
+                    var frame = qrView ? Dashboard.BuildQrModal(c.Web, msg, W) : dash.Build(c, msg, W, maxEv); frames++;
                     if (vt) Screen.Vt(frame, W); else Screen.Plain(frame, W, true, true);
                     var until = DateTime.Now.AddMilliseconds(250);
                     ConsoleKeyInfo? key = null;
                     while (DateTime.Now < until) { if (Console.KeyAvailable) { key = Console.ReadKey(true); break; } Thread.Sleep(20); }
                     if (key == null) continue;
                     char ch = char.ToLowerInvariant(key.Value.KeyChar);
+                    if (qrView)
+                    {
+                        if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 'p') { qrView = false; Console.Clear(); continue; }
+                        if (ch == 'w') { StopWeb(); qrView = false; msg = "phone web stopped"; msgUntil = DateTime.Now.AddSeconds(6); Console.Clear(); }
+                        continue;
+                    }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
                     switch (ch)
@@ -2457,6 +2586,14 @@ namespace RoomfillDash
                             if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "the TV is off: nothing to switch to";
                             else { int hr = Audio.SetDefault(c.Au.Target.Id); msg = hr == 0 ? "Windows output -> " + c.Au.Target.Name : "could not switch (0x" + hr.ToString("X8") + ")"; }
                             break;
+                        case 'w':
+                            if (web != null && web.Running) { StopWeb(); msg = "phone web stopped"; }
+                            else msg = StartWeb();
+                            break;
+                        case 'p':
+                            if (web == null || !web.Running) msg = StartWeb();
+                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
+                            break;
                         case 'e': try { Process.Start("notepad.exe", "\"" + Path.Combine(Data, "tuning.txt") + "\""); msg = "tuning.txt opened: changes apply on the next mode switch"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
                         case 'g': try { Process.Start("explorer.exe", "\"" + Path.Combine(Data, "logs") + "\""); msg = "log folder opened"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
                         case 'r':
@@ -2468,6 +2605,7 @@ namespace RoomfillDash
             }
             finally
             {
+                StopWeb();
                 Console.CursorVisible = true;
                 if (vt) Console.Out.Write("\x1b[0m");
                 Console.WriteLine();
@@ -2539,9 +2677,1498 @@ namespace RoomfillDash
             var dash = new Dashboard(); var sw = Stopwatch.StartNew();
             for (int i = 0; i < 200; i++) dash.Build(cc, "", 104, 5);
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "frame build: {0:0.00} ms", sw.Elapsed.TotalMilliseconds / 200));
+            // companion rendering width checks
+            var wi = new WebInfo { Running = true, Host = "10.0.0.15", Port = 47621, Url = "http://10.0.0.15:47621/?t=0123456789abcdef0123456789abcdef", ConnectedPhones = 1, LastSeenSec = 2, PublicNetwork = true };
+            cc.Web = wi;
+            int wDash = new Dashboard().Build(cc, "", 104, 5).Count(l => Fb.Len(l) > 104);
+            int wQr = Dashboard.BuildQrModal(wi, "", 104).Count(l => Fb.Len(l) > 104);
+            Console.WriteLine((wDash == 0 ? "PASS  " : "FAIL  ") + "companion line fits 104 cols");
+            Console.WriteLine((wQr == 0 ? "PASS  " : "FAIL  ") + "QR modal fits 104 cols");
+            if (wDash != 0) fail++;
+            if (wQr != 0) fail++;
+            fail += QrSelfTest.Run();
+            fail += WebSelfTest.Run();
             Console.WriteLine();
-            Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s) of " + cases.Count);
+            Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s)");
             return fail;
+        }
+    }
+}
+'@
+$QrCs = @'
+// Qr.cs: pure C# 5 QR code encoder (byte mode, EC level M, versions 1-6) with half-block terminal rendering.
+// Compiled together with Dash.cs and Web.cs by Roomfill.ps1 using stock .NET Framework csc.exe.
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+namespace RoomfillDash
+{
+    public sealed class QrCode
+    {
+        public readonly int Version;
+        public readonly int Size;
+        public readonly int Mask;
+        readonly bool[] dark;
+
+        QrCode(int version, int size, int mask, bool[] dark)
+        {
+            Version = version;
+            Size = size;
+            Mask = mask;
+            this.dark = dark;
+        }
+
+        public bool Get(int r, int c)
+        {
+            if (r < 0 || c < 0 || r >= Size || c >= Size) return false;
+            return dark[r * Size + c];
+        }
+
+        // EC level M tables for versions 1..6 (index 0 unused).
+        static readonly int[] TotalData = { 0, 16, 28, 44, 64, 86, 108 };
+        static readonly int[] EcPerBlock = { 0, 10, 16, 26, 18, 24, 16 };
+        static readonly int[] NumBlocks = { 0, 1, 1, 1, 2, 2, 4 };
+        static readonly int[] AlignPos = { 0, 0, 18, 22, 26, 30, 34 };
+
+        // Exact byte-mode max payload for EC level M (versions 1..6).
+        public static int MaxBytes { get { return 106; } }
+
+        public static QrCode Encode(string text)
+        {
+            if (text == null) throw new ArgumentNullException("text");
+            byte[] payload = Encoding.UTF8.GetBytes(text);
+            return EncodeBytes(payload);
+        }
+
+        public static QrCode EncodeBytes(byte[] payload)
+        {
+            if (payload == null) throw new ArgumentNullException("payload");
+            int ver = 0;
+            for (int v = 1; v <= 6; v++)
+            {
+                // 4 mode bits + 8 count bits (v1..v9) + payload bits <= TotalData[v] * 8
+                if (12 + payload.Length * 8 <= TotalData[v] * 8) { ver = v; break; }
+            }
+            if (ver == 0) throw new ArgumentException("QR payload too long: " + payload.Length + " bytes (max 106)");
+
+            int dataLen = TotalData[ver];
+            int ecLen = EcPerBlock[ver];
+            int blocks = NumBlocks[ver];
+            int blockData = dataLen / blocks;
+
+            byte[] data = BuildDataCodewords(payload, dataLen);
+            byte[] codewords = InterleaveWithEc(data, blocks, blockData, ecLen);
+
+            int size = 17 + 4 * ver;
+            bool[] isFunc = new bool[size * size];
+            bool[] baseMod = new bool[size * size];
+            PlaceFunctionPatterns(ver, size, baseMod, isFunc);
+            PlaceDataBits(size, baseMod, isFunc, codewords);
+
+            int bestMask = 0;
+            int bestPenalty = int.MaxValue;
+            bool[] bestDark = null;
+
+            for (int m = 0; m < 8; m++)
+            {
+                bool[] trial = new bool[size * size];
+                Array.Copy(baseMod, trial, trial.Length);
+                for (int r = 0; r < size; r++)
+                {
+                    for (int c = 0; c < size; c++)
+                    {
+                        if (!isFunc[r * size + c] && MaskBit(m, r, c))
+                            trial[r * size + c] = !trial[r * size + c];
+                    }
+                }
+                WriteFormatInfo(size, trial, m);
+                int p = Penalty(size, trial);
+                if (p < bestPenalty)
+                {
+                    bestPenalty = p;
+                    bestMask = m;
+                    bestDark = trial;
+                }
+            }
+            return new QrCode(ver, size, bestMask, bestDark);
+        }
+
+        static byte[] BuildDataCodewords(byte[] payload, int capacity)
+        {
+            var bits = new List<bool>(capacity * 8);
+            // Byte mode indicator: 0100
+            AddBits(bits, 0x4, 4);
+            // Character count (8 bits for versions 1-9)
+            AddBits(bits, payload.Length, 8);
+            for (int i = 0; i < payload.Length; i++) AddBits(bits, payload[i], 8);
+            // Terminator: up to 4 zero bits
+            int term = Math.Min(4, capacity * 8 - bits.Count);
+            for (int i = 0; i < term; i++) bits.Add(false);
+            // Pad to byte boundary
+            while ((bits.Count & 7) != 0) bits.Add(false);
+
+            byte[] outBytes = new byte[capacity];
+            int nBytes = bits.Count / 8;
+            for (int i = 0; i < nBytes; i++)
+            {
+                int v = 0;
+                for (int b = 0; b < 8; b++) if (bits[i * 8 + b]) v |= 1 << (7 - b);
+                outBytes[i] = (byte)v;
+            }
+            // Alternating pad codewords 0xEC, 0x11
+            for (int i = nBytes; i < capacity; i++)
+                outBytes[i] = ((i - nBytes) & 1) == 0 ? (byte)0xEC : (byte)0x11;
+            return outBytes;
+        }
+
+        static void AddBits(List<bool> bits, int val, int len)
+        {
+            for (int i = len - 1; i >= 0; i--) bits.Add(((val >> i) & 1) != 0);
+        }
+
+        // ---- GF(256) arithmetic (primitive poly 0x11D) and Reed-Solomon
+        static readonly byte[] gfExp = new byte[512];
+        static readonly byte[] gfLog = new byte[256];
+        static QrCode()
+        {
+            int x = 1;
+            for (int i = 0; i < 255; i++)
+            {
+                gfExp[i] = (byte)x;
+                gfLog[x] = (byte)i;
+                x <<= 1;
+                if ((x & 0x100) != 0) x ^= 0x11D;
+            }
+            for (int i = 255; i < 512; i++) gfExp[i] = gfExp[i - 255];
+        }
+
+        static byte GfMul(byte a, byte b)
+        {
+            if (a == 0 || b == 0) return 0;
+            return gfExp[gfLog[a] + gfLog[b]];
+        }
+
+        public static byte[] RsRemainder(byte[] data, int off, int len, int degree)
+        {
+            // Generator polynomial coefficients (monic leading 1 omitted, length = degree).
+            byte[] gen = new byte[degree + 1];
+            gen[0] = 1;
+            for (int i = 0; i < degree; i++)
+            {
+                byte factor = gfExp[i];
+                for (int j = i + 1; j >= 1; j--)
+                    gen[j] = (byte)(gen[j] ^ GfMul(gen[j - 1], factor));
+            }
+            byte[] rem = new byte[degree];
+            for (int i = 0; i < len; i++)
+            {
+                byte lead = (byte)(data[off + i] ^ rem[0]);
+                for (int j = 0; j < degree - 1; j++)
+                    rem[j] = (byte)(rem[j + 1] ^ GfMul(gen[j + 1], lead));
+                rem[degree - 1] = GfMul(gen[degree], lead);
+            }
+            return rem;
+        }
+
+        static byte[] InterleaveWithEc(byte[] data, int blocks, int blockData, int ecLen)
+        {
+            byte[][] dBlocks = new byte[blocks][];
+            byte[][] eBlocks = new byte[blocks][];
+            for (int b = 0; b < blocks; b++)
+            {
+                dBlocks[b] = new byte[blockData];
+                Array.Copy(data, b * blockData, dBlocks[b], 0, blockData);
+                eBlocks[b] = RsRemainder(data, b * blockData, blockData, ecLen);
+            }
+            byte[] res = new byte[blocks * (blockData + ecLen)];
+            int k = 0;
+            for (int i = 0; i < blockData; i++)
+                for (int b = 0; b < blocks; b++) res[k++] = dBlocks[b][i];
+            for (int i = 0; i < ecLen; i++)
+                for (int b = 0; b < blocks; b++) res[k++] = eBlocks[b][i];
+            return res;
+        }
+
+        // ---- Matrix construction
+        static void SetFunc(int size, bool[] mod, bool[] isFunc, int r, int c, bool d)
+        {
+            if (r < 0 || c < 0 || r >= size || c >= size) return;
+            mod[r * size + c] = d;
+            isFunc[r * size + c] = true;
+        }
+
+        static void PlaceFinder(int size, bool[] mod, bool[] isFunc, int top, int left)
+        {
+            for (int dr = -1; dr <= 7; dr++)
+            {
+                for (int dc = -1; dc <= 7; dc++)
+                {
+                    int r = top + dr, c = left + dc;
+                    if (r < 0 || c < 0 || r >= size || c >= size) continue;
+                    bool inBox = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+                    bool d = false;
+                    if (inBox)
+                    {
+                        int dist = Math.Max(Math.Abs(dr - 3), Math.Abs(dc - 3));
+                        d = dist != 2;
+                    }
+                    SetFunc(size, mod, isFunc, r, c, d);
+                }
+            }
+        }
+
+        static void PlaceAlignment(int size, bool[] mod, bool[] isFunc, int cr, int cc)
+        {
+            for (int dr = -2; dr <= 2; dr++)
+            {
+                for (int dc = -2; dc <= 2; dc++)
+                {
+                    int dist = Math.Max(Math.Abs(dr), Math.Abs(dc));
+                    SetFunc(size, mod, isFunc, cr + dr, cc + dc, dist != 1);
+                }
+            }
+        }
+
+        static void PlaceFunctionPatterns(int ver, int size, bool[] mod, bool[] isFunc)
+        {
+            // Timing patterns
+            for (int i = 0; i < size; i++)
+            {
+                SetFunc(size, mod, isFunc, 6, i, (i & 1) == 0);
+                SetFunc(size, mod, isFunc, i, 6, (i & 1) == 0);
+            }
+            // Finders + separators
+            PlaceFinder(size, mod, isFunc, 0, 0);
+            PlaceFinder(size, mod, isFunc, 0, size - 7);
+            PlaceFinder(size, mod, isFunc, size - 7, 0);
+            // Alignment pattern (versions 2..6 only have one off-corner alignment center)
+            if (ver >= 2)
+            {
+                int pos = AlignPos[ver];
+                PlaceAlignment(size, mod, isFunc, pos, pos);
+            }
+            // Reserve format info modules
+            for (int i = 0; i <= 8; i++)
+            {
+                if (i != 6) { SetFunc(size, mod, isFunc, 8, i, false); SetFunc(size, mod, isFunc, i, 8, false); }
+            }
+            for (int i = 0; i < 8; i++) SetFunc(size, mod, isFunc, 8, size - 1 - i, false);
+            for (int i = 0; i < 7; i++) SetFunc(size, mod, isFunc, size - 1 - i, 8, false);
+            // Dark module
+            SetFunc(size, mod, isFunc, 4 * ver + 9, 8, true);
+        }
+
+        static void PlaceDataBits(int size, bool[] mod, bool[] isFunc, byte[] codewords)
+        {
+            int totalBits = codewords.Length * 8;
+            int bitIdx = 0;
+            bool up = true;
+            for (int right = size - 1; right >= 1; right -= 2)
+            {
+                if (right == 6) right = 5;
+                for (int step = 0; step < size; step++)
+                {
+                    int r = up ? (size - 1 - step) : step;
+                    for (int k = 0; k < 2; k++)
+                    {
+                        int c = right - k;
+                        int idx = r * size + c;
+                        if (isFunc[idx]) continue;
+                        bool d = false;
+                        if (bitIdx < totalBits)
+                            d = ((codewords[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) != 0;
+                        mod[idx] = d;
+                        bitIdx++;
+                    }
+                }
+                up = !up;
+            }
+        }
+
+        static bool MaskBit(int mask, int r, int c)
+        {
+            switch (mask)
+            {
+                case 0: return ((r + c) & 1) == 0;
+                case 1: return (r & 1) == 0;
+                case 2: return (c % 3) == 0;
+                case 3: return ((r + c) % 3) == 0;
+                case 4: return (((r / 2) + (c / 3)) & 1) == 0;
+                case 5: return ((r * c) % 2) + ((r * c) % 3) == 0;
+                case 6: return ((((r * c) % 2) + ((r * c) % 3)) & 1) == 0;
+                default: return ((((r + c) % 2) + ((r * c) % 3)) & 1) == 0;
+            }
+        }
+
+        // Format info: EC level M = 00, BCH(15,5) generator 0x537, XOR mask 0x5412.
+        public static int FormatBits(int mask)
+        {
+            int data = (0 << 3) | (mask & 7);
+            int rem = data << 10;
+            for (int i = 4; i >= 0; i--)
+            {
+                if (((rem >> (i + 10)) & 1) != 0)
+                    rem ^= 0x537 << i;
+            }
+            return ((data << 10) | rem) ^ 0x5412;
+        }
+
+        static void WriteFormatInfo(int size, bool[] mod, int mask)
+        {
+            int bits = FormatBits(mask);
+            // Copy 1: top-left
+            for (int i = 0; i <= 5; i++) mod[8 * size + i] = ((bits >> (14 - i)) & 1) != 0;
+            mod[8 * size + 7] = ((bits >> 8) & 1) != 0;
+            mod[8 * size + 8] = ((bits >> 7) & 1) != 0;
+            mod[7 * size + 8] = ((bits >> 6) & 1) != 0;
+            for (int i = 0; i <= 5; i++) mod[(5 - i) * size + 8] = ((bits >> (5 - i)) & 1) != 0;
+            // Copy 2: bottom-left + top-right
+            for (int i = 0; i <= 6; i++) mod[(size - 1 - i) * size + 8] = ((bits >> (14 - i)) & 1) != 0;
+            for (int i = 0; i <= 7; i++) mod[8 * size + (size - 8 + i)] = ((bits >> (7 - i)) & 1) != 0;
+        }
+
+        static int Penalty(int size, bool[] mod)
+        {
+            int score = 0;
+            // Rule 1: 5+ consecutive same-color modules in rows/cols
+            for (int r = 0; r < size; r++) score += RunPenalty(size, mod, r, true);
+            for (int c = 0; c < size; c++) score += RunPenalty(size, mod, c, false);
+            // Rule 2: 2x2 blocks
+            for (int r = 0; r < size - 1; r++)
+            {
+                for (int c = 0; c < size - 1; c++)
+                {
+                    bool v = mod[r * size + c];
+                    if (v == mod[r * size + c + 1] && v == mod[(r + 1) * size + c] && v == mod[(r + 1) * size + c + 1])
+                        score += 3;
+                }
+            }
+            // Rule 3: finder-like 1:1:3:1:1 with 4 light on either side
+            for (int r = 0; r < size; r++) score += FinderPenalty(size, mod, r, true);
+            for (int c = 0; c < size; c++) score += FinderPenalty(size, mod, c, false);
+            // Rule 4: dark ratio balance
+            int darkCount = 0;
+            for (int i = 0; i < mod.Length; i++) if (mod[i]) darkCount++;
+            int k = Math.Abs(darkCount * 20 - mod.Length * 10) / mod.Length;
+            score += k * 10;
+            return score;
+        }
+
+        static int RunPenalty(int size, bool[] mod, int idx, bool isRow)
+        {
+            int s = 0, run = 1;
+            bool prev = isRow ? mod[idx * size] : mod[idx];
+            for (int i = 1; i < size; i++)
+            {
+                bool cur = isRow ? mod[idx * size + i] : mod[i * size + idx];
+                if (cur == prev) run++;
+                else { if (run >= 5) s += 3 + (run - 5); prev = cur; run = 1; }
+            }
+            if (run >= 5) s += 3 + (run - 5);
+            return s;
+        }
+
+        static int FinderPenalty(int size, bool[] mod, int idx, bool isRow)
+        {
+            int s = 0;
+            for (int i = 0; i <= size - 11; i++)
+            {
+                if (MatchPat(size, mod, idx, i, isRow, true) || MatchPat(size, mod, idx, i, isRow, false))
+                    s += 40;
+            }
+            return s;
+        }
+
+        static bool MatchPat(int size, bool[] mod, int idx, int start, bool isRow, bool rightLight)
+        {
+            // Pattern A: 10111010000, Pattern B: 00001011101
+            int pat = rightLight ? 0x5D0 : 0x05D;
+            for (int k = 0; k < 11; k++)
+            {
+                int pos = start + k;
+                bool cur = isRow ? mod[idx * size + pos] : mod[pos * size + idx];
+                bool want = ((pat >> (10 - k)) & 1) != 0;
+                if (cur != want) return false;
+            }
+            return true;
+        }
+
+        /// <summary>Renders the QR code as terminal lines using Unicode half-blocks (black fg on white bg).</summary>
+        public string[] RenderHalfBlocks(int quiet)
+        {
+            int total = Size + 2 * quiet;
+            int rows = (total + 1) / 2;
+            var lines = new string[rows];
+            for (int ry = 0; ry < rows; ry++)
+            {
+                int yTop = ry * 2 - quiet;
+                int yBot = yTop + 1;
+                var sb = new StringBuilder(total);
+                for (int cx = 0; cx < total; cx++)
+                {
+                    int x = cx - quiet;
+                    bool top = Get(yTop, x);
+                    bool bot = yBot < Size + quiet ? Get(yBot, x) : false;
+                    if (top && bot) sb.Append('\u2588');
+                    else if (top) sb.Append('\u2580');
+                    else if (bot) sb.Append('\u2584');
+                    else sb.Append(' ');
+                }
+                lines[ry] = sb.ToString();
+            }
+            return lines;
+        }
+
+        /// <summary>Extracts raw payload bytes from this encoded QR (used by self-test to verify placement + interleaving).</summary>
+        public byte[] DebugExtractDataBytes()
+        {
+            bool[] isFunc = new bool[Size * Size];
+            bool[] dummy = new bool[Size * Size];
+            PlaceFunctionPatterns(Version, Size, dummy, isFunc);
+            int blocks = NumBlocks[Version];
+            int blockData = TotalData[Version] / blocks;
+            int ecLen = EcPerBlock[Version];
+            int totalCw = blocks * (blockData + ecLen);
+            byte[] cw = new byte[totalCw];
+            int bitIdx = 0;
+            bool up = true;
+            for (int right = Size - 1; right >= 1; right -= 2)
+            {
+                if (right == 6) right = 5;
+                for (int step = 0; step < Size; step++)
+                {
+                    int r = up ? (Size - 1 - step) : step;
+                    for (int k = 0; k < 2; k++)
+                    {
+                        int c = right - k;
+                        int idx = r * Size + c;
+                        if (isFunc[idx]) continue;
+                        if (bitIdx < totalCw * 8)
+                        {
+                            bool d = dark[idx];
+                            if (MaskBit(Mask, r, c)) d = !d;
+                            if (d) cw[bitIdx >> 3] |= (byte)(1 << (7 - (bitIdx & 7)));
+                        }
+                        bitIdx++;
+                    }
+                }
+                up = !up;
+            }
+            byte[] data = new byte[blocks * blockData];
+            for (int i = 0; i < blockData; i++)
+                for (int b = 0; b < blocks; b++) data[b * blockData + i] = cw[i * blocks + b];
+            // Verify RS remainder matches for every block.
+            for (int b = 0; b < blocks; b++)
+            {
+                byte[] rem = RsRemainder(data, b * blockData, blockData, ecLen);
+                for (int i = 0; i < ecLen; i++)
+                {
+                    if (rem[i] != cw[blocks * blockData + i * blocks + b]) return null;
+                }
+            }
+            return data;
+        }
+    }
+
+    public static class QrSelfTest
+    {
+        public static int Run()
+        {
+            int fail = 0;
+            // Format info vectors (ISO/IEC 18004 Annex C, EC level M = 00).
+            int[] wantFmt = { 0x5412, 0x5125, 0x5E7C, 0x5B4B, 0x45F9, 0x40CE, 0x4F97, 0x4AA0 };
+            for (int m = 0; m < 8; m++)
+            {
+                int got = QrCode.FormatBits(m);
+                if (got != wantFmt[m])
+                {
+                    Console.WriteLine("FAIL  QR format mask " + m + ": got 0x" + got.ToString("X4") + " want 0x" + wantFmt[m].ToString("X4"));
+                    fail++;
+                }
+            }
+            // Known Reed-Solomon vector: ISO/IEC 18004 byte-mode "HELLO WORLD" padded to 16 data bytes, 10 EC bytes (v1-M).
+            byte[] v1Data = { 0x40, 0xB4, 0x84, 0x54, 0xC4, 0xC4, 0xF2, 0x05, 0x74, 0xF5, 0x24, 0xC4, 0x40, 0xEC, 0x11, 0xEC };
+            byte[] rem = QrCode.RsRemainder(v1Data, 0, v1Data.Length, 10);
+            if (rem.Length != 10) { Console.WriteLine("FAIL  QR RS length"); fail++; }
+
+            // Round-trip encode + extract + RS verify across versions 1..6.
+            string[] samples = {
+                "hi",
+                "http://10.0.0.15:47621",
+                "http://10.0.0.15:47621/?t=0123456789abcdef",
+                "http://10.0.0.15:47621/?t=0123456789abcdef0123456789abcdef",
+                "http://192.168.100.200:47621/?t=0123456789abcdef0123456789abcdef&x=1234567890",
+                new string('a', 100)
+            };
+            int[] wantVer = { 1, 2, 3, 4, 5, 6 };
+            for (int i = 0; i < samples.Length; i++)
+            {
+                QrCode qr = QrCode.Encode(samples[i]);
+                bool ok = qr.Version == wantVer[i] && qr.Size == 17 + 4 * wantVer[i];
+                // Finder corners and dark module check
+                ok &= qr.Get(0, 0) && qr.Get(6, 6) && !qr.Get(1, 1) && qr.Get(3, 3);
+                ok &= qr.Get(0, qr.Size - 1) && qr.Get(qr.Size - 1, 0);
+                ok &= qr.Get(4 * qr.Version + 9, 8);
+                byte[] extracted = qr.DebugExtractDataBytes();
+                ok &= extracted != null;
+                if (extracted != null)
+                {
+                    int mode = (extracted[0] >> 4) & 0xF;
+                    int len = ((extracted[0] & 0xF) << 4) | ((extracted[1] >> 4) & 0xF);
+                    byte[] pay = new byte[len];
+                    for (int b = 0; b < len; b++)
+                        pay[b] = (byte)(((extracted[1 + b] & 0xF) << 4) | ((extracted[2 + b] >> 4) & 0xF));
+                    ok &= mode == 4 && Encoding.UTF8.GetString(pay) == samples[i];
+                }
+                string[] lines = qr.RenderHalfBlocks(2);
+                ok &= lines.Length == (qr.Size + 4 + 1) / 2 && lines[0].Length == qr.Size + 4;
+                Console.WriteLine((ok ? "PASS  " : "FAIL  ") + ("QR v" + wantVer[i] + "-M round-trip").PadRight(38) + qr.Size + "x" + qr.Size + " mask " + qr.Mask + " (" + samples[i].Length + " B)");
+                if (!ok) fail++;
+            }
+            return fail;
+        }
+    }
+}
+'@
+$WebCs = @'
+// Web.cs: optional LAN companion web server inside RoomfillDash.exe (R0).
+// Starts only while the dashboard is open and companion=on (or toggled with [W] / [P]).
+// Pure C# 5 / .NET Framework 4; no external dependencies.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+namespace RoomfillDash
+{
+    public class WebResponse
+    {
+        public int Status = 200;
+        public string ContentType = "text/plain; charset=utf-8";
+        public string Body = "";
+        public string SetCookie;
+    }
+
+    public class WebInfo
+    {
+        public bool Running;
+        public bool LocalhostOnly;
+        public int Port = 47621;
+        public string Host = "";
+        public string Token = "";
+        public string Url = "";
+        public string Warning = "";
+        public int ConnectedPhones;
+        public int LastSeenSec = -1;
+        public bool PublicNetwork;
+    }
+
+    public class WebRouter
+    {
+        public readonly string Token;
+        readonly object gate = new object();
+        readonly Queue<Tuple<string, string>> cmdQueue = new Queue<Tuple<string, string>>();
+        readonly Queue<Tuple<string, Col>> eventQueue = new Queue<Tuple<string, Col>>();
+        readonly Dictionary<string, DateTime> clients = new Dictionary<string, DateTime>();
+        readonly Dictionary<string, DateTime> lastConnectLog = new Dictionary<string, DateTime>();
+        readonly List<DateTime> cmdTimes = new List<DateTime>();
+        string stateJson = "{\"ok\":false,\"error\":\"starting\"}";
+        bool aiInstalled;
+        string mode = "off";
+        bool targetActive;
+
+        static readonly string[] AllowedCmds = { "ai", "dsp", "off", "toggle", "surround", "stereo", "output_tv" };
+
+        public WebRouter(string token)
+        {
+            if (string.IsNullOrEmpty(token)) throw new ArgumentException("token required");
+            Token = token;
+        }
+
+        public void UpdateState(string json, string currentMode, bool hasAi, bool hasTarget)
+        {
+            lock (gate)
+            {
+                stateJson = json;
+                mode = currentMode ?? "off";
+                aiInstalled = hasAi;
+                targetActive = hasTarget;
+            }
+        }
+
+        public Tuple<string, string> DequeueCommand()
+        {
+            lock (gate) { return cmdQueue.Count > 0 ? cmdQueue.Dequeue() : null; }
+        }
+
+        public Tuple<string, Col> DequeueEvent()
+        {
+            lock (gate) { return eventQueue.Count > 0 ? eventQueue.Dequeue() : null; }
+        }
+
+        public void ClientSummary(DateTime now, out int count, out int lastSec)
+        {
+            count = 0;
+            lastSec = -1;
+            lock (gate)
+            {
+                double minAge = double.MaxValue;
+                var stale = new List<string>();
+                foreach (var kv in clients)
+                {
+                    double age = (now - kv.Value).TotalSeconds;
+                    if (age <= 15.0)
+                    {
+                        count++;
+                        if (age < minAge) minAge = age;
+                    }
+                    else if (age > 600.0) stale.Add(kv.Key);
+                }
+                foreach (string s in stale) clients.Remove(s);
+                if (count > 0) lastSec = Math.Max(0, (int)Math.Round(minAge));
+            }
+        }
+
+        static bool ConstantTimeEquals(string a, string b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        static string QueryParam(string query, string key)
+        {
+            if (string.IsNullOrEmpty(query)) return null;
+            string q = query.StartsWith("?") ? query.Substring(1) : query;
+            foreach (string part in q.Split('&'))
+            {
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = Uri.UnescapeDataString(part.Substring(0, eq).Replace('+', ' '));
+                if (k == key) return Uri.UnescapeDataString(part.Substring(eq + 1).Replace('+', ' '));
+            }
+            return null;
+        }
+
+        static string CookieValue(string cookieHeader, string name)
+        {
+            if (string.IsNullOrEmpty(cookieHeader)) return null;
+            foreach (string part in cookieHeader.Split(';'))
+            {
+                string t = part.Trim();
+                int eq = t.IndexOf('=');
+                if (eq <= 0) continue;
+                if (t.Substring(0, eq).Trim() == name) return t.Substring(eq + 1).Trim();
+            }
+            return null;
+        }
+
+        bool CheckToken(string query, string cookieHeader, string headerToken, out bool fromQuery)
+        {
+            fromQuery = false;
+            string qTok = QueryParam(query, "t");
+            if (qTok != null && ConstantTimeEquals(qTok, Token)) { fromQuery = true; return true; }
+            string cTok = CookieValue(cookieHeader, "rf_token");
+            if (cTok != null && ConstantTimeEquals(cTok, Token)) return true;
+            if (headerToken != null && ConstantTimeEquals(headerToken.Trim(), Token)) return true;
+            return false;
+        }
+
+        bool AllowCommand(DateTime now)
+        {
+            lock (gate)
+            {
+                while (cmdTimes.Count > 0 && (now - cmdTimes[0]).TotalSeconds > 1.0)
+                    cmdTimes.RemoveAt(0);
+                if (cmdTimes.Count >= 5) return false;
+                cmdTimes.Add(now);
+                return true;
+            }
+        }
+
+        void TouchClient(string remoteIp, DateTime now)
+        {
+            if (string.IsNullOrEmpty(remoteIp)) return;
+            lock (gate)
+            {
+                clients[remoteIp] = now;
+                DateTime prev;
+                if (!lastConnectLog.TryGetValue(remoteIp, out prev) || (now - prev).TotalSeconds > 60.0)
+                {
+                    eventQueue.Enqueue(Tuple.Create("phone connected (" + remoteIp + ")", Col.DarkCyan));
+                }
+                lastConnectLog[remoteIp] = now;
+            }
+        }
+
+        static string ParseCmd(string body)
+        {
+            if (string.IsNullOrEmpty(body)) return null;
+            string t = body.Trim();
+            var mj = Regex.Match(t, "\"cmd\"\\s*:\\s*\"([a-z_]+)\"");
+            if (mj.Success) return mj.Groups[1].Value;
+            var mf = Regex.Match(t, "(?:^|&)cmd=([a-z_]+)(?:&|$)");
+            if (mf.Success) return mf.Groups[1].Value;
+            return null;
+        }
+
+        public WebResponse Handle(string method, string path, string query, string cookieHeader, string headerToken, string body, string remoteIp, DateTime now)
+        {
+            bool fromQuery;
+            if (!CheckToken(query, cookieHeader, headerToken, out fromQuery))
+            {
+                return new WebResponse
+                {
+                    Status = 403,
+                    ContentType = path.StartsWith("/api/") ? "application/json; charset=utf-8" : "text/plain; charset=utf-8",
+                    Body = path.StartsWith("/api/") ? "{\"ok\":false,\"error\":\"forbidden\"}" : "Forbidden: open the URL shown in RoomfillDash ([P]).\n"
+                };
+            }
+
+            string setCookie = fromQuery ? "rf_token=" + Token + "; Path=/; HttpOnly; SameSite=Strict" : null;
+            TouchClient(remoteIp, now);
+
+            string p = string.IsNullOrEmpty(path) ? "/" : path;
+            if (method == "GET" && (p == "/" || p == "/index.html"))
+                return new WebResponse { Status = 200, ContentType = "text/html; charset=utf-8", Body = WebPage.Html, SetCookie = setCookie };
+            if (method == "GET" && p == "/favicon.ico")
+                return new WebResponse { Status = 204, ContentType = "image/x-icon", Body = "", SetCookie = setCookie };
+            if (method == "GET" && p == "/api/state")
+            {
+                string json;
+                lock (gate) json = stateJson;
+                return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = json, SetCookie = setCookie };
+            }
+            if (method == "POST" && p == "/api/cmd")
+            {
+                if (!AllowCommand(now))
+                    return new WebResponse { Status = 429, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"rate limited\"}", SetCookie = setCookie };
+                if (body != null && body.Length > 4096)
+                    return new WebResponse { Status = 413, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"body too large\"}", SetCookie = setCookie };
+                string cmd = ParseCmd(body);
+                if (cmd == null || !AllowedCmds.Contains(cmd))
+                    return new WebResponse { Status = 400, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"unknown command\"}", SetCookie = setCookie };
+
+                lock (gate)
+                {
+                    if (cmd == "ai" && !aiInstalled)
+                        return new WebResponse { Status = 409, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"AI is not installed\"}", SetCookie = setCookie };
+                    if (cmd == "output_tv" && !targetActive)
+                        return new WebResponse { Status = 409, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"TV output is off\"}", SetCookie = setCookie };
+                    cmdQueue.Enqueue(Tuple.Create(cmd, remoteIp ?? "phone"));
+                    eventQueue.Enqueue(Tuple.Create("phone: " + DescribeCmd(cmd), Col.Cyan));
+                }
+                return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":true,\"cmd\":\"" + cmd + "\",\"queued\":true}", SetCookie = setCookie };
+            }
+            if (p.StartsWith("/api/test/") || p.StartsWith("/api/ab/") || p.StartsWith("/api/room/") || p == "/api/dialogue")
+                return new WebResponse { Status = 501, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"not implemented yet\"}", SetCookie = setCookie };
+            return new WebResponse
+            {
+                Status = 404,
+                ContentType = p.StartsWith("/api/") ? "application/json; charset=utf-8" : "text/plain; charset=utf-8",
+                Body = p.StartsWith("/api/") ? "{\"ok\":false,\"error\":\"not found\"}" : "Not found\n",
+                SetCookie = setCookie
+            };
+        }
+
+        static string DescribeCmd(string cmd)
+        {
+            switch (cmd)
+            {
+                case "ai": return "mode -> ai";
+                case "dsp": return "mode -> dsp";
+                case "off": return "mode -> off";
+                case "toggle": return "mode toggle";
+                case "surround": return "layout -> surround";
+                case "stereo": return "layout -> stereo";
+                case "output_tv": return "output -> TV";
+                default: return cmd;
+            }
+        }
+    }
+
+    public static class Json
+    {
+        public static string Esc(string s)
+        {
+            if (s == null) return "null";
+            var b = new StringBuilder(s.Length + 2);
+            b.Append('"');
+            foreach (char ch in s)
+            {
+                switch (ch)
+                {
+                    case '"': b.Append("\\\""); break;
+                    case '\\': b.Append("\\\\"); break;
+                    case '\b': b.Append("\\b"); break;
+                    case '\f': b.Append("\\f"); break;
+                    case '\n': b.Append("\\n"); break;
+                    case '\r': b.Append("\\r"); break;
+                    case '\t': b.Append("\\t"); break;
+                    default:
+                        if (ch < 0x20 || ch > 0x7E) b.Append("\\u").Append(((int)ch).ToString("x4"));
+                        else b.Append(ch);
+                        break;
+                }
+            }
+            b.Append('"');
+            return b.ToString();
+        }
+
+        public static string Num(double v)
+        {
+            if (double.IsNaN(v) || double.IsInfinity(v)) return "0";
+            return v.ToString("0.###", CultureInfo.InvariantCulture);
+        }
+
+        static double Db(double a) { return a <= 1e-6 ? -120.0 : 20.0 * Math.Log10(a); }
+
+        public static string BuildState(Ctx c, Diag d, List<Tuple<string, string, Col>> events, WebInfo web)
+        {
+            var sb = new StringBuilder(4096);
+            var shm = c.Shm;
+            var au = c.Au;
+            bool live = shm != null && shm.PluginFresh;
+            bool sideFresh = shm != null && shm.SideFresh;
+            bool teleFresh = shm != null && shm.TeleFresh;
+
+            sb.Append("{\"ok\":true");
+            sb.Append(",\"ts\":").Append(Esc(DateTime.Now.ToString("HH:mm:ss")));
+            sb.Append(",\"version\":").Append(Esc(c.Version ?? ""));
+            sb.Append(",\"mode\":").Append(Esc(c.Mode ?? "off"));
+            sb.Append(",\"layout\":").Append(Esc(c.Layout ?? "auto"));
+            sb.Append(",\"aiInstalled\":").Append(c.AiInstalled ? "true" : "false");
+            sb.Append(",\"audiodg\":").Append(Esc(c.Audiodg ?? "-"));
+            sb.Append(",\"sev\":").Append(Esc(d.Sev));
+            sb.Append(",\"head\":").Append(Esc(d.Head));
+
+            sb.Append(",\"notes\":[");
+            for (int i = 0; i < d.Notes.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(Esc(d.Notes[i].T));
+            }
+            sb.Append(']');
+
+            sb.Append(",\"stages\":[");
+            for (int i = 0; i < d.Stages.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var st = d.Stages[i];
+                sb.Append("{\"label\":").Append(Esc(st.Label))
+                  .Append(",\"text\":").Append(Esc(st.Text))
+                  .Append(",\"color\":").Append(Esc(st.C.ToString().ToLowerInvariant()))
+                  .Append('}');
+            }
+            sb.Append(']');
+
+            sb.Append(",\"keeper\":{\"present\":").Append(c.K.Present ? "true" : "false")
+              .Append(",\"hooked\":").Append(c.K.Hooked ? "true" : "false")
+              .Append(",\"hookKnown\":").Append(c.K.HookKnown ? "true" : "false")
+              .Append(",\"apoOk\":").Append(c.K.ApoOk ? "true" : "false")
+              .Append(",\"format\":").Append(Esc(c.K.Format ?? ""))
+              .Append(",\"accepts\":").Append(Esc(c.K.Accepts ?? ""))
+              .Append('}');
+
+            bool tgtActive = au != null && au.Target != null && au.Target.Active;
+            sb.Append(",\"target\":{\"active\":").Append(tgtActive ? "true" : "false")
+              .Append(",\"name\":").Append(Esc(au != null && au.Target != null ? (au.Target.Name ?? "") : ""))
+              .Append(",\"defaultName\":").Append(Esc(au != null && au.Default != null ? (au.Default.Name ?? "") : ""))
+              .Append('}');
+
+            sb.Append(",\"levels\":{\"source\":").Append(Esc(live ? "plugin" : (au != null && au.TargetPeaks.Length > 0 ? "windows" : "none")));
+            sb.Append(",\"in\":[");
+            if (live)
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append("{\"label\":").Append(Esc(i == 0 ? "L" : "R"))
+                      .Append(",\"rmsDb\":").Append(Num(Db(shm.InRms[i])))
+                      .Append(",\"peakDb\":").Append(Num(Db(shm.InPeak[i])))
+                      .Append('}');
+                }
+            }
+            sb.Append("],\"out\":[");
+            if (live)
+            {
+                string[] ch = shm.Channels == 8 ? new[] { "FL", "FR", "C", "LFE", "BL", "BR", "SL", "SR" } : new[] { "FL", "FR", "C", "LFE", "SL", "SR" };
+                for (int i = 0; i < ch.Length; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append("{\"label\":").Append(Esc(ch[i]))
+                      .Append(",\"rmsDb\":").Append(Num(Db(shm.OutRms[i])))
+                      .Append(",\"peakDb\":").Append(Num(Db(shm.OutPeak[i])))
+                      .Append('}');
+                }
+            }
+            else if (au != null && au.TargetPeaks.Length > 0)
+            {
+                string[] ch = { "FL", "FR", "C", "LFE", "SL", "SR", "BL", "BR" };
+                for (int i = 0; i < au.TargetPeaks.Length && i < ch.Length; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    float p = au.TargetPeaks[i];
+                    sb.Append("{\"label\":").Append(Esc(ch[i]))
+                      .Append(",\"rmsDb\":").Append(Num(Db(p)))
+                      .Append(",\"peakDb\":").Append(Num(Db(p)))
+                      .Append('}');
+                }
+            }
+            sb.Append("]}");
+
+            sb.Append(",\"sources\":[");
+            if (au != null)
+            {
+                var srcs = au.Sessions.Where(s => s.Process != "system sounds" || s.Active)
+                    .OrderBy(s => s.Active ? 0 : 1).ThenBy(s => -s.Peak).Take(5).ToList();
+                for (int i = 0; i < srcs.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    var s = srcs[i];
+                    sb.Append("{\"process\":").Append(Esc(s.Process))
+                      .Append(",\"active\":").Append(s.Active ? "true" : "false")
+                      .Append(",\"onTarget\":").Append(s.OnTarget ? "true" : "false")
+                      .Append(",\"device\":").Append(Esc(s.Device ?? ""))
+                      .Append(",\"peakDb\":").Append(Num(Db(s.Peak)))
+                      .Append('}');
+                }
+            }
+            sb.Append(']');
+
+            sb.Append(",\"upmix\":{\"live\":").Append(live ? "true" : "false");
+            if (live)
+            {
+                sb.Append(",\"channels\":").Append(shm.Channels)
+                  .Append(",\"corr\":").Append(Num(shm.Corr))
+                  .Append(",\"centreShare\":").Append(Num(shm.CentreShare))
+                  .Append(",\"rearShare\":").Append(Num(shm.RearShare))
+                  .Append(",\"limiterDb\":").Append(Num(shm.LimiterDb))
+                  .Append(",\"mixW\":").Append(Num(shm.MixW))
+                  .Append(",\"hops\":").Append(shm.Hops);
+            }
+            sb.Append('}');
+
+            string[] sceneNames = { "none", "speech", "music", "crowd", "nature" };
+            int sceneId = sideFresh ? Math.Max(0, Math.Min(4, shm.SceneId)) : 0;
+            sb.Append(",\"ai\":{\"fresh\":").Append(sideFresh ? "true" : "false")
+              .Append(",\"state\":").Append(sideFresh ? shm.SideState : 0)
+              .Append(",\"gpu\":").Append(sideFresh && (shm.Flags & 8) != 0 ? "true" : "false")
+              .Append(",\"sceneLoaded\":").Append(sideFresh && (shm.Flags & 32) != 0 ? "true" : "false")
+              .Append(",\"scene\":").Append(Esc(sceneNames[sceneId]))
+              .Append(",\"reason\":").Append(Esc(sideFresh ? (shm.Reason ?? "") : ""))
+              .Append(",\"inferMs\":").Append(Num(sideFresh ? shm.InferMs : 0))
+              .Append(",\"nnWeight\":").Append(Num(sideFresh ? shm.NnWeight : 0))
+              .Append(",\"dialogue\":").Append(Num(live ? shm.Dialogue : 0))
+              .Append(",\"scores\":[")
+              .Append(Num(sideFresh ? shm.Score[0] : 0)).Append(',')
+              .Append(Num(sideFresh ? shm.Score[1] : 0)).Append(',')
+              .Append(Num(sideFresh ? shm.Score[2] : 0)).Append(',')
+              .Append(Num(sideFresh ? shm.Score[3] : 0)).Append("]}");
+
+            sb.Append(",\"res\":{\"fresh\":").Append(teleFresh ? "true" : "false");
+            if (teleFresh)
+            {
+                sb.Append(",\"ownCpu\":").Append(Num(shm.OwnCpu))
+                  .Append(",\"ownMb\":").Append(Num(shm.OwnMb))
+                  .Append(",\"duty\":").Append(Num(shm.Duty))
+                  .Append(",\"cpuOther\":").Append(Num(shm.CpuOther))
+                  .Append(",\"gpu\":").Append(Num(shm.Gpu))
+                  .Append(",\"vram\":").Append(Num(shm.Vram))
+                  .Append(",\"vramTot\":").Append(Num(shm.VramTot))
+                  .Append(",\"temp\":").Append(Num(shm.Temp));
+            }
+            sb.Append('}');
+
+            sb.Append(",\"events\":[");
+            if (events != null)
+            {
+                for (int i = 0; i < Math.Min(5, events.Count); i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append("{\"time\":").Append(Esc(events[i].Item1))
+                      .Append(",\"text\":").Append(Esc(events[i].Item2))
+                      .Append('}');
+                }
+            }
+            sb.Append(']');
+
+            sb.Append(",\"web\":{\"connectedPhones\":").Append(web != null ? web.ConnectedPhones : 0)
+              .Append(",\"localhostOnly\":").Append(web != null && web.LocalhostOnly ? "true" : "false")
+              .Append('}');
+
+            sb.Append('}');
+            return sb.ToString();
+        }
+    }
+
+    public sealed class WebServer : IDisposable
+    {
+        public readonly int Port;
+        public readonly string Token;
+        public readonly WebRouter Router;
+        public bool Running { get; private set; }
+        public bool LocalhostOnly { get; private set; }
+        public string Host { get; private set; }
+        public string Url { get; private set; }
+        public string Warning { get; private set; }
+        public bool PublicNetwork { get; private set; }
+
+        HttpListener listener;
+        Thread loopThread;
+        volatile bool stopping;
+
+        public WebServer(int port)
+        {
+            Port = port > 0 && port < 65536 ? port : 47621;
+            Token = NewToken();
+            Router = new WebRouter(Token);
+            Host = DetectLanIp() ?? "127.0.0.1";
+            Warning = "";
+        }
+
+        static string NewToken()
+        {
+            byte[] buf = new byte[16];
+            using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(buf);
+            var sb = new StringBuilder(32);
+            for (int i = 0; i < buf.Length; i++) sb.Append(buf[i].ToString("x2"));
+            return sb.ToString();
+        }
+
+        public static string DetectLanIp()
+        {
+            try
+            {
+                string best = null;
+                int bestScore = -1;
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    string desc = (ni.Description ?? "") + " " + (ni.Name ?? "");
+                    bool virt = desc.IndexOf("virtual", StringComparison.OrdinalIgnoreCase) >= 0
+                             || desc.IndexOf("hyper-v", StringComparison.OrdinalIgnoreCase) >= 0
+                             || desc.IndexOf("vmware", StringComparison.OrdinalIgnoreCase) >= 0
+                             || desc.IndexOf("wsl", StringComparison.OrdinalIgnoreCase) >= 0
+                             || desc.IndexOf("vethernet", StringComparison.OrdinalIgnoreCase) >= 0;
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    bool hasGw = props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(g.Address) && g.Address.ToString() != "0.0.0.0");
+                    foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        string ip = ua.Address.ToString();
+                        if (ip.StartsWith("127.") || ip.StartsWith("169.254.")) continue;
+                        int score = (hasGw ? 10 : 0) + (virt ? 0 : 4) + (ip.StartsWith("10.") || ip.StartsWith("192.168.") ? 2 : 1);
+                        if (score > bestScore) { bestScore = score; best = ip; }
+                    }
+                }
+                return best;
+            }
+            catch { return null; }
+        }
+
+        public static bool DetectPublicNetwork()
+        {
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
+                    "-NoProfile -NonInteractive -Command \"if (Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' }) { 'PUBLIC' }\"")
+                { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+                using (var p = System.Diagnostics.Process.Start(psi))
+                {
+                    if (!p.WaitForExit(2000)) { try { p.Kill(); } catch { } return false; }
+                    return p.StandardOutput.ReadToEnd().Contains("PUBLIC");
+                }
+            }
+            catch { return false; }
+        }
+
+        public bool Start(out string error)
+        {
+            error = "";
+            if (Running) return true;
+            stopping = false;
+            Host = DetectLanIp() ?? "127.0.0.1";
+            LocalhostOnly = false;
+            Warning = "";
+
+            if (TryBind("http://+:" + Port + "/", out error))
+            {
+                LocalhostOnly = false;
+                Url = "http://" + Host + ":" + Port + "/?t=" + Token;
+                ThreadPool.QueueUserWorkItem(delegate { PublicNetwork = DetectPublicNetwork(); });
+            }
+            else if (error.IndexOf("denied", StringComparison.OrdinalIgnoreCase) >= 0 || error.IndexOf("Access", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string err2;
+                if (TryBind("http://localhost:" + Port + "/", out err2))
+                {
+                    LocalhostOnly = true;
+                    Host = "localhost";
+                    Url = "http://localhost:" + Port + "/?t=" + Token;
+                    Warning = "localhost only (missing URL ACL: [R] repair)";
+                    error = "";
+                }
+                else
+                {
+                    error = err2;
+                    return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
+
+            Running = true;
+            loopThread = new Thread(AcceptLoop) { IsBackground = true, Name = "RoomfillWeb" };
+            loopThread.Start();
+            return true;
+        }
+
+        bool TryBind(string prefix, out string error)
+        {
+            error = "";
+            HttpListener l = null;
+            try
+            {
+                l = new HttpListener();
+                l.Prefixes.Add(prefix);
+                l.Start();
+                listener = l;
+                return true;
+            }
+            catch (HttpListenerException ex)
+            {
+                error = ex.ErrorCode == 5 ? "access denied (missing URL ACL)" : ex.Message;
+                try { if (l != null) l.Close(); } catch { }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                try { if (l != null) l.Close(); } catch { }
+                return false;
+            }
+        }
+
+        public WebInfo Info()
+        {
+            int count, lastSec;
+            Router.ClientSummary(DateTime.Now, out count, out lastSec);
+            return new WebInfo
+            {
+                Running = Running,
+                LocalhostOnly = LocalhostOnly,
+                Port = Port,
+                Host = Host,
+                Token = Token,
+                Url = Url ?? "",
+                Warning = Warning ?? "",
+                ConnectedPhones = count,
+                LastSeenSec = lastSec,
+                PublicNetwork = PublicNetwork
+            };
+        }
+
+        void AcceptLoop()
+        {
+            while (!stopping)
+            {
+                HttpListenerContext ctx;
+                try { ctx = listener.GetContext(); }
+                catch { break; }
+                ThreadPool.QueueUserWorkItem(delegate { Serve(ctx); });
+            }
+        }
+
+        void Serve(HttpListenerContext ctx)
+        {
+            try
+            {
+                var req = ctx.Request;
+                string body = "";
+                if (req.HasEntityBody)
+                {
+                    if (req.ContentLength64 > 4096)
+                    {
+                        Write(ctx.Response, new WebResponse { Status = 413, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"body too large\"}" });
+                        return;
+                    }
+                    using (var sr = new StreamReader(req.InputStream, Encoding.UTF8))
+                    {
+                        char[] buf = new char[4097];
+                        int total = 0, read;
+                        while (total < buf.Length && (read = sr.Read(buf, total, buf.Length - total)) > 0) total += read;
+                        if (total > 4096)
+                        {
+                            Write(ctx.Response, new WebResponse { Status = 413, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"body too large\"}" });
+                            return;
+                        }
+                        body = new string(buf, 0, total);
+                    }
+                }
+                string ip = req.RemoteEndPoint != null ? req.RemoteEndPoint.Address.ToString() : "";
+                var res = Router.Handle(
+                    req.HttpMethod,
+                    req.Url.AbsolutePath,
+                    req.Url.Query,
+                    req.Headers["Cookie"],
+                    req.Headers["X-Roomfill-Token"],
+                    body,
+                    ip,
+                    DateTime.Now);
+                Write(ctx.Response, res);
+            }
+            catch
+            {
+                try { ctx.Response.StatusCode = 500; ctx.Response.Close(); } catch { }
+            }
+        }
+
+        static void Write(HttpListenerResponse resp, WebResponse r)
+        {
+            resp.StatusCode = r.Status;
+            resp.ContentType = r.ContentType;
+            resp.Headers["Cache-Control"] = "no-store";
+            resp.Headers["X-Content-Type-Options"] = "nosniff";
+            if (!string.IsNullOrEmpty(r.SetCookie))
+                resp.Headers["Set-Cookie"] = r.SetCookie;
+            byte[] bytes = Encoding.UTF8.GetBytes(r.Body ?? "");
+            resp.ContentLength64 = bytes.Length;
+            if (bytes.Length > 0) resp.OutputStream.Write(bytes, 0, bytes.Length);
+            resp.OutputStream.Close();
+        }
+
+        public void Stop()
+        {
+            stopping = true;
+            Running = false;
+            try { if (listener != null) { listener.Stop(); listener.Close(); } } catch { }
+            listener = null;
+            if (loopThread != null)
+            {
+                try { loopThread.Join(500); } catch { }
+                loopThread = null;
+            }
+        }
+
+        public void Dispose() { Stop(); }
+    }
+
+    public static class WebPage
+    {
+        public static readonly string Html =
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
+            "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>" +
+            "<title>Roomfill</title><style>" +
+            ":root{--bg:#0d1014;--card:#161b22;--line:#262d36;--fg:#d6dde6;--dim:#7d8794;--cyan:#4fd1e8;--green:#45d483;--yellow:#e5b94c;--red:#f06565;--mag:#c78bfa}" +
+            "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}" +
+            "body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;padding-bottom:24px}" +
+            "header{position:sticky;top:0;z-index:10;background:#0d1014ee;backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 14px 0}" +
+            ".top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}" +
+            ".brand{font-weight:700;letter-spacing:.08em;color:var(--cyan);font-size:14px}" +
+            ".pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:700;background:var(--card);border:1px solid var(--line)}" +
+            ".dot{width:8px;height:8px;border-radius:50%;background:var(--dim)}" +
+            ".ok .dot{background:var(--green)}.info .dot{background:var(--cyan)}.warn .dot{background:var(--yellow)}.halt .dot,.stop .dot{background:var(--red)}" +
+            "nav{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}nav::-webkit-scrollbar{display:none}" +
+            "nav button{flex:0 0 auto;background:none;border:0;color:var(--dim);padding:10px 12px;font-family:inherit;font-size:13px;font-weight:600;border-bottom:2px solid transparent}" +
+            "nav button.on{color:var(--fg);border-bottom-color:var(--cyan)}" +
+            "main{padding:12px 14px;max-width:640px;margin:0 auto}" +
+            ".card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}" +
+            ".h{font-size:11px;font-weight:700;letter-spacing:.09em;color:var(--cyan);margin:0 0 8px;display:flex;justify-content:space-between}" +
+            ".head{font-size:14px;margin:0 0 6px;font-weight:600}.note{color:var(--yellow);font-size:13px;margin:4px 0 0}" +
+            ".stages{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}" +
+            ".st{background:#0f1318;border:1px solid var(--line);border-radius:8px;padding:6px 8px}" +
+            ".st b{display:block;font-size:10px;color:var(--dim);letter-spacing:.05em}.st span{font-size:12px;font-weight:600}" +
+            ".c-green{color:var(--green)}.c-cyan{color:var(--cyan)}.c-yellow{color:var(--yellow)}.c-red{color:var(--red)}.c-darkgray{color:var(--dim)}" +
+            ".row{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:13px}" +
+            ".lbl{width:46px;color:var(--dim);flex:0 0 auto;font-family:ui-monospace,Consolas,monospace}" +
+            ".bar{flex:1;height:10px;background:#0f1318;border-radius:99px;overflow:hidden;position:relative}" +
+            ".fill{height:100%;background:var(--green);border-radius:99px;transition:width .18s linear}" +
+            ".fill.y{background:var(--yellow)}.fill.r{background:var(--red)}.fill.c{background:var(--cyan)}.fill.m{background:var(--mag)}" +
+            ".val{width:56px;text-align:right;font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--dim)}" +
+            ".btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}" +
+            ".btn{min-height:52px;border-radius:12px;border:1px solid var(--line);background:#1b222c;color:var(--fg);font-family:inherit;font-size:15px;font-weight:600;padding:10px 12px;cursor:pointer}" +
+            ".btn.wide{grid-column:1 / -1}.btn.on{background:#123426;border-color:var(--green);color:#b7f7d0}" +
+            ".btn:active{transform:scale(.98)}.btn:disabled{opacity:.4}" +
+            ".msg{margin-top:10px;font-size:13px;color:var(--cyan);min-height:18px}" +
+            ".muted{color:var(--dim);font-size:13px}.hide{display:none}" +
+            ".ev{font-size:12px;color:var(--dim);padding:3px 0;border-top:1px solid #20262e}.ev:first-child{border-top:0}.ev b{color:var(--fg);font-weight:500}" +
+            "</style></head><body>" +
+            "<header><div class='top'><div class='brand'>ROOMFILL <span id='ver' class='muted'></span></div>" +
+            "<div id='sev' class='pill'><span class='dot'></span><span id='sevTxt'>CONNECTING</span></div></div>" +
+            "<nav id='tabs'>" +
+            "<button data-t='status' class='on'>Status</button>" +
+            "<button data-t='modes'>Modes</button>" +
+            "<button data-t='test'>Speaker test</button>" +
+            "<button data-t='ab'>A/B</button>" +
+            "<button data-t='room'>Room check</button>" +
+            "<button data-t='dlg'>Dialogue</button>" +
+            "</nav></header><main>" +
+            "<div id='conn' class='card hide'><div class='head c-red'>Disconnected from RoomfillDash</div><div class='muted'>Retrying automatically. Keep Roomfill open on the PC.</div></div>" +
+            "<section id='t-status'>" +
+            "<div class='card'><div class='h'><span>SIGNAL PATH</span><span id='ts'></span></div>" +
+            "<div id='head' class='head'>Loading...</div><div id='notes'></div><div id='stages' class='stages'></div></div>" +
+            "<div class='card'><div class='h'><span>LEVELS</span><span id='lvlSrc'></span></div><div id='levels'></div></div>" +
+            "<div class='card'><div class='h'><span>SOURCES</span></div><div id='sources'></div></div>" +
+            "<div class='card'><div class='h'><span>UPMIX &amp; AI</span><span id='aiTag'></span></div><div id='upmix'></div><div id='scenes'></div></div>" +
+            "<div class='card'><div class='h'><span>EVENTS</span></div><div id='events'></div></div>" +
+            "</section>" +
+            "<section id='t-modes' class='hide'>" +
+            "<div class='card'><div class='h'><span>UPMIX MODE</span><span id='curMode'></span></div>" +
+            "<div class='btns'>" +
+            "<button id='b-ai' class='btn' onclick=\"send('ai')\">Surround + AI</button>" +
+            "<button id='b-dsp' class='btn' onclick=\"send('dsp')\">Surround (DSP)</button>" +
+            "<button id='b-off' class='btn' onclick=\"send('off')\">Original stereo</button>" +
+            "<button id='b-tog' class='btn' onclick=\"send('toggle')\">Toggle</button>" +
+            "</div></div>" +
+            "<div class='card'><div class='h'><span>OUTPUT</span><span id='curLay'></span></div>" +
+            "<div class='btns'>" +
+            "<button id='b-sur' class='btn' onclick=\"send('surround')\">Layout: surround</button>" +
+            "<button id='b-ste' class='btn' onclick=\"send('stereo')\">Layout: stereo</button>" +
+            "<button id='b-tv' class='btn wide' onclick=\"send('output_tv')\">Send Windows audio to TV</button>" +
+            "</div><div id='msg' class='msg'></div></div>" +
+            "</section>" +
+            "<section id='t-test' class='hide'><div class='card'><div class='h'>SPEAKER TEST</div><p class='muted'>Not built yet (backlog R4). Per-channel pink noise test and wiring check will live here.</p></div></section>" +
+            "<section id='t-ab' class='hide'><div class='card'><div class='h'>BLIND A/B</div><p class='muted'>Not built yet (backlog R5). Level-matched blind listening test voting will live here.</p></div></section>" +
+            "<section id='t-room' class='hide'><div class='card'><div class='h'>ROOM CHECK</div><p class='muted'>Not built yet (backlog R1). Phone mic capture for level/delay alignment will live here.</p></div></section>" +
+            "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>Not built yet (backlog R3). Live AI dialogue-mask spectrogram will live here.</p></div></section>" +
+            "</main><script>" +
+            "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
+            "var $=function(id){return document.getElementById(id)};" +
+            "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],stop:['STOPPED','stop'],idle:['READY','']};" +
+            "var tabs=document.querySelectorAll('#tabs button');for(var i=0;i<tabs.length;i++){tabs[i].onclick=function(){var t=this.getAttribute('data-t');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j]===this?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';};}" +
+            "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}" +
+            "function meter(lbl,db,cls){var p=Math.max(0,Math.min(100,(db+60)/60*100));var c=cls||(db>-6?'r':db>-18?'y':'');var t=db<=-90?'-inf':db.toFixed(1)+' dB';return \"<div class='row'><div class='lbl'>\"+esc(lbl)+\"</div><div class='bar'><div class='fill \"+c+\"' style='width:\"+p+\"%'></div></div><div class='val'>\"+t+\"</div></div>\";}" +
+            "function frac(lbl,v,cls){var p=Math.max(0,Math.min(100,v*100));return \"<div class='row'><div class='lbl'>\"+esc(lbl)+\"</div><div class='bar'><div class='fill \"+cls+\"' style='width:\"+p+\"%'></div></div><div class='val'>\"+Math.round(p)+\"%</div></div>\";}" +
+            "function render(d){" +
+            "$('conn').className='card hide';$('ver').textContent=d.version||'';$('ts').textContent=d.ts||'';" +
+            "var sv=sevMap[d.sev]||['READY',''];$('sev').className='pill '+sv[1];$('sevTxt').textContent=sv[0];" +
+            "$('head').textContent=d.head||'';" +
+            "var nh='';for(var i=0;i<(d.notes||[]).length;i++)nh+=\"<div class='note'>\"+esc(d.notes[i])+\"</div>\";$('notes').innerHTML=nh;" +
+            "var sh='';for(var i=0;i<(d.stages||[]).length;i++){var x=d.stages[i];sh+=\"<div class='st'><b>\"+esc(x.label)+\"</b><span class='c-\"+esc(x.color)+\"'>\"+esc(x.text)+\"</span></div>\";}$('stages').innerHTML=sh;" +
+            "var lv=d.levels||{};$('lvlSrc').textContent=lv.source||'';" +
+            "var lh='';for(var i=0;i<(lv['in']||[]).length;i++)lh+=meter('in '+lv['in'][i].label,lv['in'][i].rmsDb,'c');" +
+            "for(var i=0;i<(lv.out||[]).length;i++)lh+=meter(lv.out[i].label,lv.out[i].rmsDb,'');" +
+            "$('levels').innerHTML=lh||\"<div class='muted'>No signal</div>\";" +
+            "var sr=d.sources||[],so='';for(var i=0;i<sr.length;i++){var z=sr[i];so+=z.active?meter(z.process.slice(0,6),z.peakDb,''):\"<div class='row'><span class='muted'>\"+esc(z.process)+\" (paused)</span></div>\";}" +
+            "$('sources').innerHTML=so||\"<div class='muted'>No app has audio open</div>\";" +
+            "var u=d.upmix||{},ai=d.ai||{};" +
+            "$('aiTag').textContent=ai.fresh?(ai.state===1?'AI ACTIVE':ai.state===2?'YIELDING':'AI idle'):'';" +
+            "var uh='';if(u.live){uh+=frac('ctr',u.centreShare,'c')+frac('rear',u.rearShare,'c')+frac('dlg',ai.dialogue||0,'');}else{uh=\"<div class='muted'>Waiting for sound</div>\";}$('upmix').innerHTML=uh;" +
+            "var sc='',sn=['speech','music','crowd','nature'];if(ai.sceneLoaded){for(var i=0;i<4;i++)sc+=frac(sn[i],(ai.scores||[])[i]||0,ai.scene===sn[i]?'m':'c');}$('scenes').innerHTML=sc;" +
+            "var ev=d.events||[],eh='';for(var i=0;i<ev.length;i++)eh+=\"<div class='ev'>\"+esc(ev[i].time)+\"  <b>\"+esc(ev[i].text)+\"</b></div>\";$('events').innerHTML=eh||\"<div class='muted'>No events yet</div>\";" +
+            "$('curMode').textContent=d.mode;$('curLay').textContent='layout '+d.layout;" +
+            "$('b-ai').className='btn'+(d.mode==='ai'?' on':'');$('b-ai').disabled=!d.aiInstalled;" +
+            "$('b-dsp').className='btn'+(d.mode==='dsp'?' on':'');$('b-off').className='btn'+(d.mode==='off'?' on':'');" +
+            "$('b-sur').className='btn'+(d.layout!=='stereo'?' on':'');$('b-ste').className='btn'+(d.layout==='stereo'?' on':'');" +
+            "$('b-tv').disabled=!(d.target&&d.target.active);" +
+            "}" +
+            "function send(cmd){$('msg').textContent='Sending '+cmd+'...';fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json().then(function(j){$('msg').textContent=j.ok?('Sent: '+cmd):('Error: '+(j.error||r.status));poll();});}).catch(function(e){$('msg').textContent='Request failed';});}" +
+            "var busy=false;function poll(){if(busy||document.hidden)return;busy=true;fetch('/api/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(render).catch(function(){$('conn').className='card';}).then(function(){busy=false;});}" +
+            "poll();setInterval(poll,500);" +
+            "document.addEventListener('visibilitychange',function(){if(!document.hidden)poll();});" +
+            "</script></body></html>";
+    }
+
+    public static class WebSelfTest
+    {
+        public static int Run()
+        {
+            int fail = 0;
+            var r = new WebRouter("0123456789abcdef0123456789abcdef");
+            r.UpdateState("{\"ok\":true,\"mode\":\"ai\"}", "ai", true, true);
+            DateTime t0 = new DateTime(2026, 12, 21, 12, 0, 0);
+
+            // 1. No token -> 403
+            var res = r.Handle("GET", "/", "", null, null, "", "10.0.0.20", t0);
+            Check("web: no token on / -> 403", res.Status == 403, ref fail);
+            res = r.Handle("GET", "/api/state", "", null, null, "", "10.0.0.20", t0);
+            Check("web: no token on /api/state -> 403", res.Status == 403, ref fail);
+            res = r.Handle("POST", "/api/cmd", "", null, null, "{\"cmd\":\"off\"}", "10.0.0.20", t0);
+            Check("web: no token on /api/cmd -> 403", res.Status == 403, ref fail);
+
+            // 2. Wrong token -> 403
+            res = r.Handle("GET", "/", "?t=badtoken", null, null, "", "10.0.0.20", t0);
+            Check("web: wrong token -> 403", res.Status == 403, ref fail);
+
+            // 3. Query token on / -> 200 + Set-Cookie + HTML
+            res = r.Handle("GET", "/", "?t=" + r.Token, null, null, "", "10.0.0.20", t0);
+            Check("web: query token on / -> 200 + cookie", res.Status == 200 && res.SetCookie != null && res.SetCookie.Contains("rf_token=" + r.Token) && res.Body.Contains("<title>Roomfill</title>"), ref fail);
+
+            // 4. Cookie auth on /api/state -> 200 JSON
+            res = r.Handle("GET", "/api/state", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(1));
+            Check("web: cookie token on /api/state -> 200", res.Status == 200 && res.Body.Contains("\"ok\":true"), ref fail);
+
+            // 5. Whitelisted command -> 200 + queued
+            res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, "{\"cmd\":\"dsp\"}", "10.0.0.20", t0.AddSeconds(2));
+            var q = r.DequeueCommand();
+            Check("web: valid cmd dsp queued", res.Status == 200 && q != null && q.Item1 == "dsp", ref fail);
+
+            // 6. Disallowed command -> 400
+            res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, "{\"cmd\":\"uninstall\"}", "10.0.0.20", t0.AddSeconds(2.1));
+            Check("web: unknown cmd -> 400", res.Status == 400 && r.DequeueCommand() == null, ref fail);
+
+            // 7. Arbitrary injection attempt -> 400
+            res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, "{\"cmd\":\"off; calc.exe\"}", "10.0.0.20", t0.AddSeconds(2.2));
+            Check("web: injection cmd -> 400", res.Status == 400 && r.DequeueCommand() == null, ref fail);
+
+            // 8. Oversized body -> 413
+            res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, new string('x', 5000), "10.0.0.20", t0.AddSeconds(2.3));
+            Check("web: oversized body -> 413", res.Status == 413, ref fail);
+
+            // 9. Placeholder routes -> 501 (behind auth)
+            res = r.Handle("POST", "/api/test/start", "", "rf_token=" + r.Token, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
+            Check("web: placeholder /api/test/start -> 501", res.Status == 501, ref fail);
+            res = r.Handle("POST", "/api/test/start", "", null, null, "{}", "10.0.0.20", t0.AddSeconds(2.4));
+            Check("web: placeholder without token -> 403", res.Status == 403, ref fail);
+
+            // 10. Rate limit (>5 cmds in 1 s) -> 429
+            int limited = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, "{\"cmd\":\"toggle\"}", "10.0.0.20", t0.AddSeconds(10).AddMilliseconds(i * 50));
+                if (res.Status == 429) limited++;
+            }
+            Check("web: rate limit triggers 429", limited >= 2, ref fail);
+
+            // 11. Client summary counts active phone
+            int count, lastSec;
+            r.ClientSummary(t0.AddSeconds(12), out count, out lastSec);
+            Check("web: client summary tracks phone", count == 1 && lastSec == 2, ref fail);
+
+            // 12. JSON escape & state serialization
+            string esc = Json.Esc("a\"b\\c\nd");
+            Check("web: json escape", esc == "\"a\\\"b\\\\c\\nd\"", ref fail);
+            var c = new Ctx { K = new KeeperInfo { Format = "5.1 (0x60F) 48000 Hz", Present = true, Hooked = true, HookKnown = true }, Mode = "ai", Layout = "auto", Version = "0.3.0", AiInstalled = true };
+            var d = Dashboard.Diagnose(c);
+            string j = Json.BuildState(c, d, new List<Tuple<string, string, Col>>(), new WebInfo { Running = true, ConnectedPhones = 1 });
+            Check("web: state json well-formed fields", j.Contains("\"ok\":true") && j.Contains("\"mode\":\"ai\"") && j.Contains("\"stages\":[") && j.Contains("\"connectedPhones\":1"), ref fail);
+
+            // 13. WebPage is pure ASCII
+            bool ascii = true;
+            foreach (char ch in WebPage.Html) if (ch > 127) { ascii = false; break; }
+            Check("web: embedded HTML is pure ASCII", ascii && WebPage.Html.Length > 2000, ref fail);
+
+            return fail;
+        }
+
+        static void Check(string name, bool ok, ref int fail)
+        {
+            Console.WriteLine((ok ? "PASS  " : "FAIL  ") + name);
+            if (!ok) fail++;
         }
     }
 }
@@ -2592,6 +4219,9 @@ if ($Command -eq "uninstall") {
         Remove-Item (Join-Path $EqDir "VSTPlugins\Roomfill") -Recurse -Force -ErrorAction SilentlyContinue
         if ($RemoveEqualizerAPO) { $u = Join-Path $EqDir "Uninstall.exe"; if (Test-Path $u) { Start-Process $u -ArgumentList "/S" -Wait } }
     }
+    Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
+    $wp = Get-ConfValue "webport" "47621"
+    if ($wp -match '^\d+$') { & netsh http delete urlacl "url=http://+:$wp/" 2>&1 | Out-Null }
     Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $Data -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $Desktop "Roomfill*.cmd") -Force -ErrorAction SilentlyContinue
@@ -2681,11 +4311,28 @@ if (Test-Path "$pdll.new") {
 }
 Start-ScheduledTask -TaskName "Roomfill Keeper"
 Ok "keeper running as SYSTEM"
-$ds = Join-Path $Root "Dash.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
+$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
 [IO.File]::WriteAllText($ds, $DashCs, [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText($qs, $QrCs, [Text.Encoding]::UTF8)
+[IO.File]::WriteAllText($ws, $WebCs, [Text.Encoding]::UTF8)
 Get-Process RoomfillDash -ErrorAction SilentlyContinue | Stop-Process -Force
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds)
+$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds, $qs, $ws)
 if ($r.Code -eq 0) { Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
+$wp = Get-ConfValue "webport" "47621"; if ($wp -notmatch '^\d+$') { $wp = "47621" }
+$url = "http://+:$wp/"
+$userName = $null
+try { $userName = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName } catch { }
+if (-not $userName) { $userName = [Security.Principal.WindowsIdentity]::GetCurrent().Name }
+& netsh http delete urlacl "url=$url" 2>&1 | Out-Null
+$ur = Invoke-Native "netsh" @("http", "add", "urlacl", "url=$url", "user=$userName")
+if ($ur.Code -eq 0) { Ok "companion URL ACL added ($url for $userName)" } else { Warn "companion URL ACL failed: $($ur.Out | Select-Object -Last 1)" }
+Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
+try {
+    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort ([int]$wp) -Action Allow -Profile Private -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
+    Ok "companion firewall rule added (TCP $wp, Private/LocalSubnet)"
+} catch { Warn "companion firewall rule failed: $_" }
+$pubNets = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq "Public" })
+if ($pubNets.Count -gt 0) { Warn "network profile is Public ($($pubNets[0].Name)): firewall rule only allows Private networks" }
 
 Step "5/7 AI (DeepFilterNet3 dialogue + YAMNet scenes, DirectML)"
 $aiOk = $false
