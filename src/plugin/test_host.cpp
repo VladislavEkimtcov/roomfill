@@ -1,0 +1,279 @@
+// Offline tests for Roomfill. Build: build.cmd (produces test_host.exe).
+// Usage: test_host.exe [path\to\Roomfill.dll] [--wav in.wav out.wav]
+#define RF_TEST_HOST
+#include "roomfill.cpp"
+#include <thread>
+#include <random>
+#include <chrono>
+#include <string>
+
+static int failures = 0;
+#define CHECK(cond, ...) do { bool ok_ = (cond); printf("%s  ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); printf("\n"); if (!ok_) failures++; } while (0)
+
+typedef std::vector<std::vector<float>> Buf;   // [ch][n]
+static Buf make(int ch, int n) { return Buf(ch, std::vector<float>(n, 0.f)); }
+
+static Buf run(Roomfill& r, const Buf& in, std::mt19937* rnd = nullptr) {
+    int n = (int)in[0].size();
+    Buf out = make(NCH, n);
+    Buf inn = in; inn.resize(NCH, std::vector<float>(n, 0.f));
+    int i = 0;
+    while (i < n) {
+        int bs = rnd ? 1 + (int)((*rnd)() % 1024) : 480;
+        bs = std::min(bs, n - i);
+        float* ip[NCH]; float* op[NCH];
+        for (int c = 0; c < NCH; c++) { ip[c] = inn[c].data() + i; op[c] = out[c].data() + i; }
+        r.process(ip, op, bs, NCH);
+        i += bs;
+    }
+    return out;
+}
+static double energy(const std::vector<float>& x, int from = 0) { double e = 0; for (size_t i = from; i < x.size(); i++) e += (double)x[i] * x[i]; return e; }
+static double db(double r) { return 10 * log10(r + 1e-30); }
+static double peakOf(const Buf& b) { double p = 0; for (auto& c : b) for (float v : c) p = std::max(p, (double)fabsf(v)); return p; }
+static bool allFinite(const Buf& b) { for (auto& c : b) for (float v : c) if (!std::isfinite(v)) return false; return true; }
+
+static void noise(std::vector<float>& x, std::mt19937& g, float amp) { std::normal_distribution<float> d(0, amp); for (auto& v : x) v = d(g); }
+// cheap pink-ish noise: sum of filtered white
+static void pinkish(std::vector<float>& x, std::mt19937& g, float amp) {
+    std::normal_distribution<float> d(0, 1); float b0 = 0, b1 = 0, b2 = 0;
+    for (auto& v : x) { float w = d(g); b0 = 0.99765f * b0 + w * 0.0990460f; b1 = 0.96300f * b1 + w * 0.2965164f; b2 = 0.57000f * b2 + w * 1.0526913f; v = amp * 0.2f * (b0 + b1 + b2 + w * 0.1848f); }
+}
+
+struct Split { double fl, fr, c, lfe, sl, sr, total, in; };
+static Split split(const Buf& out, const Buf& in, int skip) {
+    Split s{ energy(out[0], skip), energy(out[1], skip), energy(out[2], skip), energy(out[3], skip), energy(out[4], skip), energy(out[5], skip), 0, energy(in[0], skip) + energy(in[1], skip) };
+    s.total = s.fl + s.fr + s.c + s.lfe + s.sl + s.sr; return s;
+}
+static void show(const char* name, const Split& s) {
+    printf("      %-22s FL %6.1f  FR %6.1f  C %6.1f  SL %6.1f  SR %6.1f dB (rel. input)  total %+5.2f dB\n", name,
+        db(s.fl / s.in), db(s.fr / s.in), db(s.c / s.in), db(s.sl / s.in), db(s.sr / s.in), db(s.total / s.in));
+}
+
+// ------------------------------------------------------------------ WAV I/O (float or 16-bit PCM)
+static bool readWav(const char* path, Buf& b, int& sr) {
+    FILE* f = fopen(path, "rb"); if (!f) return false;
+    char id[4]; uint32_t sz; fread(id, 1, 4, f); fread(&sz, 4, 1, f); fread(id, 1, 4, f);
+    uint16_t fmt = 0, ch = 0, bits = 0; uint32_t rate = 0;
+    while (fread(id, 1, 4, f) == 4 && fread(&sz, 4, 1, f) == 1) {
+        if (!memcmp(id, "fmt ", 4)) { std::vector<uint8_t> d(sz); fread(d.data(), 1, sz, f); memcpy(&fmt, &d[0], 2); memcpy(&ch, &d[2], 2); memcpy(&rate, &d[4], 4); memcpy(&bits, &d[14], 2); if (fmt == 0xFFFE) memcpy(&fmt, &d[24], 2); }
+        else if (!memcmp(id, "data", 4)) {
+            int n = sz / (ch * bits / 8); b = make(ch, n);
+            for (int i = 0; i < n; i++) for (int c = 0; c < ch; c++) {
+                if (fmt == 3 && bits == 32) { float v; fread(&v, 4, 1, f); b[c][i] = v; }
+                else if (bits == 16) { int16_t v; fread(&v, 2, 1, f); b[c][i] = v / 32768.f; }
+                else { fclose(f); return false; }
+            }
+            sr = rate; fclose(f); return true;
+        } else fseek(f, sz + (sz & 1), SEEK_CUR);
+    }
+    fclose(f); return false;
+}
+static void writeWav(const char* path, const Buf& b, int sr) {
+    FILE* f = fopen(path, "wb"); int ch = (int)b.size(), n = (int)b[0].size();
+    uint32_t data = n * ch * 4, riff = 4 + (8 + 40) + (8 + data);
+    fwrite("RIFF", 1, 4, f); fwrite(&riff, 4, 1, f); fwrite("WAVE", 1, 4, f);
+    uint32_t fsz = 40; fwrite("fmt ", 1, 4, f); fwrite(&fsz, 4, 1, f);
+    uint16_t tag = 0xFFFE, c16 = (uint16_t)ch, bits = 32, align = (uint16_t)(ch * 4), cb = 22, valid = 32; uint32_t rate = sr, avg = sr * ch * 4, mask = ch == 6 ? 0x60F : 0x3;
+    fwrite(&tag, 2, 1, f); fwrite(&c16, 2, 1, f); fwrite(&rate, 4, 1, f); fwrite(&avg, 4, 1, f); fwrite(&align, 2, 1, f); fwrite(&bits, 2, 1, f);
+    fwrite(&cb, 2, 1, f); fwrite(&valid, 2, 1, f); fwrite(&mask, 4, 1, f);
+    static const uint8_t floatGuid[16] = { 3,0,0,0, 0,0, 0x10,0, 0x80,0,0,0xAA,0,0x38,0x9B,0x71 }; fwrite(floatGuid, 1, 16, f);
+    fwrite("data", 1, 4, f); fwrite(&data, 4, 1, f);
+    for (int i = 0; i < n; i++) for (int c = 0; c < ch; c++) fwrite(&b[c][i], 4, 1, f);
+    fclose(f);
+}
+
+int main(int argc, char** argv) {
+    const int SR = 48000;
+    std::mt19937 g(1234);
+
+    // --wav in out [ai]: process a file (for listening / sidecar end-to-end tests)
+    if (argc >= 4 && std::string(argv[1]) == "--wav") {
+        Buf in; int sr;
+        if (!readWav(argv[2], in, sr)) { printf("cannot read %s\n", argv[2]); return 2; }
+        Roomfill r; r.fs = (float)sr; r.resetState();
+        r.params[P_AI] = (argc >= 5 && std::string(argv[4]) == "ai") ? 1.f : 0.f;
+        bool realtime = r.params[P_AI] > 0.5f;   // pace like a sound card so the sidecar keeps up
+        int n = (int)in[0].size();
+        Buf inn = in; inn.resize(NCH, std::vector<float>(n, 0.f));
+        if (in.size() == 1) inn[1] = inn[0];
+        Buf out = make(NCH, n);
+        auto t0 = std::chrono::steady_clock::now();
+        double nnSum = 0; int hops = 0;
+        for (int i = 0; i + HOP <= n; i += HOP) {
+            float* ip[NCH]; float* op[NCH];
+            for (int c = 0; c < NCH; c++) { ip[c] = inn[c].data() + i; op[c] = out[c].data() + i; }
+            r.process(ip, op, HOP, NCH);
+            nnSum += r.nnW; hops++;
+            if (realtime) std::this_thread::sleep_until(t0 + std::chrono::microseconds((long long)(i + HOP) * 1000000 / sr));
+        }
+        writeWav(argv[3], out, sr);
+        Split s = split(out, inn, N);
+        printf("wrote %s (%d ch, %.1f s), mean AI weight %.2f\n", argv[3], NCH, n / (double)sr, hops ? nnSum / hops : 0.0);
+        show("file", s);
+        return 0;
+    }
+
+    printf("== FFT\n");
+    {
+        Fft f; f.init(N);
+        std::vector<cpx> x(N), X(N), y(N), tmp;
+        std::normal_distribution<float> d(0, 1);
+        for (auto& v : x) v = cpx(d(g), d(g));
+        f.forward(x.data(), X.data());
+        double maxErr = 0;
+        for (int k = 0; k < N; k += 37) {
+            std::complex<double> acc = 0;
+            for (int n = 0; n < N; n++) acc += std::complex<double>(x[n]) * std::polar(1.0, -2 * 3.14159265358979323846 * k * n / N);
+            maxErr = std::max(maxErr, std::abs(acc - std::complex<double>(X[k])));
+        }
+        CHECK(maxErr < 1e-2, "forward FFT vs naive DFT, max abs error %.2e (factors %d)", maxErr, (int)f.fac.size() / 2);
+        f.inverse(X.data(), y.data(), tmp);
+        double rt = 0; for (int i = 0; i < N; i++) rt = std::max(rt, (double)std::abs(y[i] / (float)N - x[i]));
+        CHECK(rt < 1e-5, "inverse round trip, max error %.2e", rt);
+    }
+
+    const int LEN = SR * 4, SKIP = SR;   // 4 s signals, analyse after 1 s settle
+    printf("== passthrough & latency\n");
+    {
+        Buf in = make(NCH, LEN);
+        for (int c = 0; c < NCH; c++) noise(in[c], g, 0.1f);
+        Roomfill r; Buf out = run(r, in);
+        double maxd = 0; for (int c = 0; c < NCH; c++) for (int i = N; i < LEN; i++) maxd = std::max(maxd, (double)fabsf(out[c][i] - in[c][i - N]));
+        CHECK(maxd == 0.0, "discrete 5.1 input passes bit-exact, delayed %d samples (%.0f ms); max diff %.3g", N, N * 1000.0 / SR, maxd);
+        CHECK(r.mode == RF_MODE_DISCRETE, "mode is DISCRETE (%d)", r.mode);
+
+        Buf st = make(2, LEN); pinkish(st[0], g, 0.2f); pinkish(st[1], g, 0.2f);
+        Roomfill off; off.params[P_ENABLE] = 0; Buf o2 = run(off, st);
+        double md = 0; for (int i = N; i < LEN; i++) md = std::max(md, (double)fabsf(o2[0][i] - st[0][i - N]));
+        double ex = energy(o2[2]) + energy(o2[3]) + energy(o2[4]) + energy(o2[5]);
+        CHECK(md == 0.0 && ex == 0.0, "Enable=off: stereo bit-exact on FL/FR, other channels silent");
+
+        Buf z = make(2, LEN); Roomfill rz; Buf oz = run(rz, z);
+        CHECK(peakOf(oz) == 0.0, "silence in -> exact silence out");
+    }
+
+    printf("== upmix behaviour (stereo in, AI off)\n");
+    {
+        // centred mono content
+        Buf in = make(2, LEN); pinkish(in[0], g, 0.15f); in[1] = in[0];
+        Roomfill r; r.params[P_AI] = 0; Split s = split(run(r, in), in, SKIP); show("centre (L=R)", s);
+        CHECK(s.c / s.total > 0.80 && db(s.sl / s.in) < -20, "centred content -> centre channel (C share %.0f%%)", 100 * s.c / s.total);
+        CHECK(fabs(db(s.total / s.in)) < 1.5, "centred: power preserved (%+.2f dB)", db(s.total / s.in));
+
+        // hard left
+        Buf hl = make(2, LEN); pinkish(hl[0], g, 0.15f);
+        Roomfill r2; r2.params[P_AI] = 0; Split s2 = split(run(r2, hl), hl, SKIP); show("hard left", s2);
+        CHECK(s2.fl / s2.total > 0.9 && db(s2.c / s2.in) < -20 && db(s2.fr / s2.in) < -30, "hard-left stays front-left (FL share %.0f%%)", 100 * s2.fl / s2.total);
+
+        // uncorrelated ambience
+        Buf amb = make(2, LEN); pinkish(amb[0], g, 0.15f); pinkish(amb[1], g, 0.15f);
+        Roomfill r3; r3.params[P_AI] = 0; Split s3 = split(run(r3, amb), amb, SKIP); show("uncorrelated L/R", s3);
+        CHECK((s3.sl + s3.sr) / s3.total > 0.25 && s3.c / s3.total < 0.1, "uncorrelated content feeds the surrounds (rear share %.0f%%)", 100 * (s3.sl + s3.sr) / s3.total);
+        CHECK(fabs(db(s3.total / s3.in)) < 1.5, "uncorrelated: power preserved (%+.2f dB)", db(s3.total / s3.in));
+
+        // anti-phase
+        Buf ap = make(2, LEN); pinkish(ap[0], g, 0.15f); for (int i = 0; i < LEN; i++) ap[1][i] = -ap[0][i];
+        Roomfill r4; r4.params[P_AI] = 0; Split s4 = split(run(r4, ap), ap, SKIP); show("anti-phase", s4);
+        CHECK(s4.c / s4.total < 0.05, "anti-phase content does not go to centre (C share %.1f%%)", 100 * s4.c / s4.total);
+    }
+
+    printf("== 7.1 layout\n");
+    {
+        Buf amb = make(2, LEN); pinkish(amb[0], g, 0.15f); pinkish(amb[1], g, 0.15f);
+        Roomfill r; r.params[P_AI] = 0; r.params[P_LAYOUT] = 1; Buf o = run(r, amb);
+        double side = energy(o[6], SKIP) + energy(o[7], SKIP), back = energy(o[4], SKIP) + energy(o[5], SKIP);
+        double tot = 0; for (int c = 0; c < NCH; c++) tot += energy(o[c], SKIP);
+        double in = energy(amb[0], SKIP) + energy(amb[1], SKIP);
+        printf("      uncorrelated, 7.1: sides %.1f%%  backs %.1f%%  total %+.2f dB\n", 100 * side / tot, 100 * back / tot, db(tot / in));
+        CHECK(side > 0 && back > 0 && fabs(side / back - 1.5) < 0.2 && fabs(db(tot / in)) < 1.5, "7.1: ambience split 60/40 sides/backs, power preserved");
+        Buf d = make(NCH, LEN); for (int c = 0; c < NCH; c++) noise(d[c], g, 0.1f);
+        Roomfill r2; r2.params[P_LAYOUT] = 1; Buf o2 = run(r2, d);
+        double md = 0; for (int c = 0; c < NCH; c++) for (int i = N; i < LEN; i++) md = std::max(md, (double)fabsf(o2[c][i] - d[c][i - N]));
+        CHECK(md == 0.0 && r2.mode == RF_MODE_DISCRETE, "discrete 7.1 input passes bit-exact");
+        Buf s51 = make(2, LEN); pinkish(s51[0], g, 0.15f); pinkish(s51[1], g, 0.15f);
+        Roomfill r3; r3.params[P_AI] = 0; Buf o3 = run(r3, s51);
+        CHECK(energy(o3[6]) == 0 && energy(o3[7]) == 0, "5.1 layout leaves channels 7-8 silent");
+    }
+
+    printf("== robustness\n");
+    {
+        Buf in = make(2, LEN); pinkish(in[0], g, 0.2f); pinkish(in[1], g, 0.2f);
+        Roomfill a, b; a.params[P_AI] = b.params[P_AI] = 0;
+        Buf oa = run(a, in), ob = run(b, in, &g);
+        double md = 0; for (int c = 0; c < NCH; c++) for (int i = 0; i < LEN; i++) md = std::max(md, (double)fabsf(oa[c][i] - ob[c][i]));
+        CHECK(md < 1e-6, "random host block sizes (1..1024) give the same output (max diff %.2g)", md);
+
+        Buf sq = make(2, LEN); for (int i = 0; i < LEN; i++) sq[0][i] = sq[1][i] = ((i / 60) & 1) ? 1.f : -1.f;
+        Roomfill c; c.params[P_AI] = 0; Buf oc = run(c, sq);
+        CHECK(peakOf(oc) <= 1.0, "full-scale square wave: output peak %.4f (limiter %.1f dB)", peakOf(oc), 20 * log10(c.limG));
+
+        Buf hot = make(2, LEN); pinkish(hot[0], g, 3.0f); pinkish(hot[1], g, 3.0f);   // +10 dB over full scale
+        Roomfill h; h.params[P_AI] = 0; Buf oh = run(h, hot);
+        CHECK(peakOf(oh) <= 1.0 && allFinite(oh), "input 10 dB over full scale: output peak %.4f", peakOf(oh));
+
+        Buf nanb = make(2, LEN); pinkish(nanb[0], g, 0.2f); pinkish(nanb[1], g, 0.2f);
+        for (int i = SR; i < SR + 100; i++) { nanb[0][i] = NAN; nanb[1][i] = INFINITY; }
+        Roomfill nn; nn.params[P_AI] = 0; Buf on = run(nn, nanb);
+        CHECK(allFinite(on) && peakOf(on) <= 1.0, "NaN/Inf input burst: output finite, peak %.3f", peakOf(on));
+
+        // 20 fresh heap instances (heap reused, dirtied in between) must give bit-identical output:
+        // any uninitialised state would show up here
+        Buf ref; bool same = true; bool firstHopZero = true;
+        for (int k = 0; k < 20; k++) {
+            { std::vector<uint8_t> junk(sizeof(Roomfill) * 2, (uint8_t)(0x5A + k)); }
+            Roomfill* f = new Roomfill(); f->params[P_AI] = 0; Buf o = run(*f, in); delete f;
+            for (int ch = 0; ch < NCH; ch++) for (int i = 0; i < HOP; i++) if (o[ch][i] != 0.f) firstHopZero = false;
+            if (k == 0) ref = o; else for (int ch = 0; ch < NCH; ch++) if (o[ch] != ref[ch]) same = false;
+        }
+        CHECK(same && firstHopZero, "20 fresh instances: bit-identical output, first hop exactly 0 (no uninitialised state)");
+
+        // stereo -> discrete switch: crossfade, no spike
+        Buf mix = make(NCH, LEN); pinkish(mix[0], g, 0.2f); pinkish(mix[1], g, 0.2f);
+        for (int i = 2 * SR; i < LEN; i++) for (int ch = 2; ch < NCH; ch++) mix[ch][i] = mix[0][i] * 0.5f;
+        Roomfill sw; sw.params[P_AI] = 0; Buf os = run(sw, mix);
+        CHECK(peakOf(os) <= 1.0 && sw.mode == RF_MODE_DISCRETE, "stereo -> 5.1 mid-stream switches to passthrough (peak %.3f)", peakOf(os));
+    }
+
+    printf("== CPU\n");
+    {
+        Buf in = make(2, SR * 10); pinkish(in[0], g, 0.2f); pinkish(in[1], g, 0.2f);
+        Roomfill r; r.params[P_AI] = 0;
+        auto t0 = std::chrono::high_resolution_clock::now(); run(r, in); auto t1 = std::chrono::high_resolution_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        CHECK(ms < 1000, "10 s of audio processed in %.0f ms (%.1f%% of one core)", ms, ms / 100.0);
+    }
+
+    if (argc >= 2) {
+        printf("== DLL ABI (%s)\n", argv[1]);
+        HMODULE m = LoadLibraryA(argv[1]);
+        CHECK(m != nullptr, "LoadLibrary");
+        if (m) {
+            auto entry = (AEffect* (*)(audioMasterCallback))GetProcAddress(m, "VSTPluginMain");
+            auto entry2 = GetProcAddress(m, "main");
+            CHECK(entry && entry2, "exports VSTPluginMain and main");
+            if (entry) {
+                AEffect* e = entry([](AEffect*, int32_t op, int32_t, intptr_t, void*, float) -> intptr_t { return op == audioMasterVersion ? 2400 : 0; });
+                CHECK(e && e->magic == kEffectMagic && e->numInputs == 8 && e->numOutputs == 8 && e->numParams == P_COUNT, "AEffect: magic ok, 8 in / 8 out, %d params", e ? e->numParams : -1);
+                char name[64] = {}; std::string names;
+                for (int i = 0; i < e->numParams; i++) { e->dispatcher(e, effGetParamName, i, 0, name, 0); names += name; names += " "; }
+                printf("      params: %s\n", names.c_str());
+                e->dispatcher(e, effOpen, 0, 0, nullptr, 0);
+                e->dispatcher(e, effSetSampleRate, 0, 0, nullptr, 48000.f);
+                e->dispatcher(e, effMainsChanged, 0, 1, nullptr, 0);
+                e->setParameter(e, P_AI, 0.f);
+                Buf in = make(NCH, SR); pinkish(in[0], g, 0.2f); in[1] = in[0];
+                Buf out = make(NCH, SR);
+                for (int i = 0; i < SR; i += 512) {
+                    int bs = std::min(512, SR - i); float* ip[NCH]; float* op[NCH];
+                    for (int c = 0; c < NCH; c++) { ip[c] = in[c].data() + i; op[c] = out[c].data() + i; }
+                    e->processReplacing(e, ip, op, bs);
+                }
+                CHECK(energy(out[2], SR / 2) > 0.5 * (energy(in[0], SR / 2) + energy(in[1], SR / 2)) * 0.8, "DLL processReplacing upmixes centred stereo to C");
+                e->dispatcher(e, effClose, 0, 0, nullptr, 0);
+            }
+        }
+    }
+    printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "ALL PASSED", failures);
+    return failures ? 1 : 0;
+}

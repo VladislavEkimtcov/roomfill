@@ -1,0 +1,26 @@
+"""Builds the single-file Roomfill.ps1 from src/: splices the sidecar and keeper sources into the
+template and fills in the version and plugin hash.
+
+  python3 tools/bundle.py <version> <Roomfill.dll sha256>
+"""
+import hashlib
+import pathlib
+import sys
+
+root = pathlib.Path(__file__).resolve().parent.parent
+version, dll_sha = sys.argv[1], sys.argv[2].upper()
+tpl = (root / "src" / "Roomfill.template.ps1").read_text(encoding="utf-8")
+side = (root / "src" / "sidecar" / "roomfill_ai.py").read_text(encoding="utf-8")
+keep = (root / "src" / "keeper" / "Keeper.cs").read_text(encoding="utf-8")
+for name, body in (("sidecar", side), ("keeper", keep)):
+    if any(line.startswith("'@") for line in body.splitlines()):
+        sys.exit(f"{name} contains a line starting with '@ (would end the here-string)")
+out = (tpl.replace("@@SIDECAR@@", side.rstrip("\n"))
+          .replace("@@KEEPER@@", keep.rstrip("\n"))
+          .replace("@@VERSION@@", version)
+          .replace("@@DLL_SHA@@", dll_sha))
+assert not any(k in out for k in ("@@SIDECAR@@", "@@KEEPER@@", "@@VERSION@@", "@@DLL_SHA@@")), "unfilled placeholder"
+dst = root / "Roomfill.ps1"
+# UTF-8 with BOM: Windows PowerShell 5.1 reads BOM-less files as ANSI
+dst.write_bytes(b"\xef\xbb\xbf" + out.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
+print(f"{dst} {dst.stat().st_size} bytes, sha256 {hashlib.sha256(dst.read_bytes()).hexdigest()}")

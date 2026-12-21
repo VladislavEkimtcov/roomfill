@@ -1,0 +1,27 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  plugin:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build plugin and test host
+        shell: cmd
+        run: call src\plugin\build.cmd
+      - name: Offline plugin tests
+        shell: cmd
+        run: src\plugin\build\test_host.exe src\plugin\build\Roomfill.dll
+      - name: Keeper compiles with the stock .NET Framework compiler
+        shell: cmd
+        run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:exe /out:RoomfillKeeper.exe /r:System.ServiceProcess.dll src\keeper\Keeper.cs
+      - name: Bundled script matches the sources and parses
+        shell: pwsh
+        run: |
+          $sha = (Select-String -Path Roomfill.ps1 -Pattern 'Plugin\s+= @\{.*Sha = "([0-9A-F]{64})"').Matches[0].Groups[1].Value
+          $ver = (Select-String -Path Roomfill.ps1 -Pattern '^\$Version = "(.+)"').Matches[0].Groups[1].Value
+          Copy-Item Roomfill.ps1 committed.ps1
+          python tools/bundle.py $ver $sha
+          if ((Get-FileHash Roomfill.ps1).Hash -ne (Get-FileHash committed.ps1).Hash) { throw "Roomfill.ps1 is stale: run tools/bundle.py" }
+          $tokens = $null; $errs = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\Roomfill.ps1", [ref]$tokens, [ref]$errs)
+          if ($errs) { $errs; throw "parse errors" }

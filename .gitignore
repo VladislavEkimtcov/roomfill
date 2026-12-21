@@ -1,0 +1,4 @@
+src/plugin/build/
+__pycache__/
+*.npz
+*.wav
