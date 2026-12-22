@@ -19,7 +19,10 @@ jobs:
         run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:winexe /out:RoomfillDesk.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll src\desk\Desk.cs && start /wait RoomfillDesk.exe --selftest desk.txt && type desk.txt && findstr /c:"ALL PASSED" desk.txt
       - name: Dashboard compiles with the stock compiler and passes its self-test
         shell: cmd
-        run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:exe /out:RoomfillDash.exe /r:System.Core.dll src\dash\Dash.cs src\dash\Qr.cs src\dash\Web.cs src\dash\SpeakerTest.cs src\dash\RoomProbe.cs src\dash\Dialogue.cs src\dash\AbTest.cs && RoomfillDash.exe --selftest
+        run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:exe /out:RoomfillDash.exe /r:System.Core.dll src\dash\Dash.cs src\dash\Qr.cs src\dash\Web.cs src\dash\SpeakerTest.cs src\dash\RoomProbe.cs src\dash\Dialogue.cs src\dash\AbTest.cs src\dash\Mouse.cs && RoomfillDash.exe --selftest
+      - name: Updates and healing (no installation needed)
+        shell: powershell
+        run: .\tests\care.ps1
       - name: Bundled script matches the sources and parses
         shell: pwsh
         run: |

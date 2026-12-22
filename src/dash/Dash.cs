@@ -191,8 +191,8 @@ namespace RoomfillDash
         }
 
         /// <summary>Windows' quick edit off: a click in the window would start selecting text, and the program stands still
-        /// until Esc. Marking still works from the window's menu (Edit, Mark).</summary>
-        public static int NoSelect(int mode) { return (mode & ~0x40) | 0x80; }
+        /// until Esc. Marking still works from the window's menu (Edit, Mark). 0x10: mouse events, for the buttons.</summary>
+        public static int NoSelect(int mode) { return (mode & ~0x40) | 0x90; }
         /// <summary>Applies it to this console. Returns the old mode for RestoreInput, or -1.</summary>
         public static int StopSelecting()
         {
@@ -330,14 +330,15 @@ namespace RoomfillDash
         public string Format = "", Accepts = "";
         public bool Hooked, HookKnown, Present, ApoOk = true;
         /// <summary>The background keeper is gone (it runs as SYSTEM in session 0; our own --status runs don't count).</summary>
-        public bool Down; DateTime nextLook = DateTime.MinValue; int missed; public int Looks;
+        public bool Down; public double DownFor; DateTime downSince; DateTime nextLook = DateTime.MinValue; int missed; public int Looks;
         void Look()
         {
             if (DateTime.Now < nextLook) return;
             nextLook = DateTime.Now.AddSeconds(3);
             bool found = false; int own = -1; try { if (proc != null) own = proc.Id; } catch { }
             foreach (var p in Process.GetProcessesByName("RoomfillKeeper")) { try { if (p.SessionId == 0 && p.Id != own) found = true; } catch { found = true; } finally { p.Dispose(); } }
-            Looks++; missed = found ? 0 : missed + 1; Down = missed >= 2;
+            Looks++; if (found || missed == 0) downSince = DateTime.Now;
+            missed = found ? 0 : missed + 1; Down = missed >= 2; DownFor = (DateTime.Now - downSince).TotalSeconds;
         }
         Process proc; DateTime next = DateTime.MinValue;
         public string Exe;
@@ -412,6 +413,30 @@ namespace RoomfillDash
     }
 
     public class Stage { public string Label, Text; public Col C; public Stage(string l, string t, Col c) { Label = l; Text = t; C = c; } }
+    /// <summary>What the care task last wrote about updates (update\state.txt).</summary>
+    public class UpdateInfo
+    {
+        public string State = "", Version = "";
+        public bool Ready { get { return State == "ready"; } }
+        public static UpdateInfo Parse(string text)
+        {
+            var u = new UpdateInfo();
+            foreach (string l in (text ?? "").Split('\n')) { int i = l.IndexOf('='); if (i <= 0) continue; string k = l.Substring(0, i).Trim(), v = l.Substring(i + 1).Trim(); if (k == "state") u.State = v; else if (k == "version") u.Version = v; }
+            return u;
+        }
+        public Seg Text(string installed)
+        {
+            switch (State)
+            {
+                case "ready": return new Seg(Version + " installs when nothing plays", Col.Green);
+                case "applying": return new Seg("installing " + Version + "...", Col.Yellow);
+                case "failed": return new Seg(Version + " didn't work here, " + installed + " kept", Col.Yellow);
+                case "off": return new Seg("updates off", Col.DarkGray);
+                case "current": return new Seg("up to date", Col.DarkGray);
+                default: return new Seg("", Col.DarkGray);
+            }
+        }
+    }
     public class Diag { public string Sev = "ok", Head = ""; public List<Seg> Notes = new List<Seg>(); public List<Stage> Stages = new List<Stage>(); }
 
     /// <summary>Everything one frame needs; filled from the machine (Gather) or by the self-test.</summary>
@@ -420,6 +445,8 @@ namespace RoomfillDash
         public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo(); public WebInfo Web;
         public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
         public bool AiInstalled;
+        public bool Suspended;          // Roomfill.ps1 suspend: everything is off on purpose
+        public UpdateInfo Update = new UpdateInfo();
         public double Night, Boost;     // tuning.txt, 0..1
         /// <summary>The running plugin was told about night mode / dialogue boost (an older one ignores them).</summary>
         public bool ExtrasReached { get { return Shm == null || !Shm.PluginFresh || (Math.Abs(Shm.Params[10] - Boost) < 0.02 && Math.Abs(Shm.Params[11] - Night) < 0.02); } }
@@ -497,6 +524,7 @@ namespace RoomfillDash
             Stage tv = tgtOn ? (paused ? new Stage("TV / BAR", "not in use", Col.DarkGray) : defElsewhere ? new Stage("TV / BAR", "not default", Col.Yellow) : new Stage("TV / BAR", "on", Col.Green)) : new Stage("TV / BAR", "off", Col.Red);
             d.Stages.AddRange(new[] { apps, mix, apo, rf, ai, tv });
 
+            if (c.Suspended) { d.Sev = "info"; d.Head = "SUSPENDED  Roomfill is switched off on purpose: Windows plays everything as it is.  [R] resume"; return d; }
             if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. " + (k.Down ? "" : "The keeper waits and restores surround when it is back."); }
             else if (paused) { d.Sev = "pause"; d.Head = "PAUSED   Windows plays to \"" + def.Name + "\", which Roomfill leaves alone. It carries on when the TV is the output again.  [O] switch back"; }
             else if (k.HookKnown && !k.Hooked) { d.Sev = "halt"; d.Head = "HALTED   the TV output is not hooked into the audio engine.  [R] repair"; }
@@ -518,7 +546,8 @@ namespace RoomfillDash
             else { d.Sev = "idle"; d.Head = "READY    nothing playing. " + (aiOn ? "Roomfill and the AI start" : "Roomfill starts") + " with the next sound."; }
             if ((c.Night > 0 || c.Boost > 0) && c.Mode != "off" && c.Mode != "hidden" && !c.ExtrasReached) d.Notes.Add(new Seg("night mode / voices are set but the plugin isn't using them: press the key again; if that doesn't help, [R] repair updates the plugin", Col.Yellow));
             if (live && pm == 1 && aiOn && (shm.Rate < 44000 || shm.Rate > 48100)) d.Notes.Add(new Seg("the TV output runs at " + shm.Rate + " Hz: the AI only works at 48000. Set 48000 Hz in Windows' sound settings", Col.Yellow));
-            if (k.Down) d.Notes.Add(new Seg("the keeper is not running: surround won't come back by itself after the TV was off.  [R] repair", Col.Yellow));
+            if (k.Down) d.Notes.Add(k.DownFor < 150 ? new Seg("the keeper stopped: Windows restarts it within a minute", Col.Yellow)
+                                                    : new Seg("the keeper is not running and didn't restart: surround won't come back by itself.  [R] repair", Col.Yellow));
             if (elsewhere.Count > 0 && !paused) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
             if (live && shm.LimiterDb < -3) d.Notes.Add(new Seg(string.Format(CultureInfo.InvariantCulture, "limiter working hard ({0:0.0} dB): turn the source down a little", shm.LimiterDb), Col.Yellow));
             return d;
@@ -800,7 +829,13 @@ namespace RoomfillDash
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
             bool webOn = c.Web != null && c.Web.Running;
-            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            f.NL();
+            f.W(" CARE   ", Col.DarkGray);
+            f.W("[R]", Col.Cyan); f.W(c.Suspended ? " resume  " : " repair  ");
+            if (!c.Suspended) { f.W("[S]", Col.Cyan); f.W(" suspend  "); }
+            if (c.Update.Ready) { f.W("[U]", Col.Cyan); f.W(" update now  "); }
+            var ut = c.Update.Text(c.Installed); f.W(ut.T, ut.C);
             f.NL();
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
@@ -1485,6 +1520,8 @@ namespace RoomfillDash
             try { c.Au = Audio.Take(device); } catch { c.Au = null; }
             c.Night = Tuning("Night"); c.Boost = Tuning("Boost");
             c.Mode = ModeNow(eq); c.Layout = Conf("layout", "auto");
+            c.Suspended = Conf("suspended", "0") == "1";
+            try { c.Update = UpdateInfo.Parse(File.ReadAllText(Path.Combine(Root, @"update\state.txt"))); } catch { }
             c.AiInstalled = File.Exists(Path.Combine(Data, @"venv\Scripts\pythonw.exe"));
             try { c.Installed = File.ReadAllText(Path.Combine(Data, "version.txt")).Trim(); } catch { }
             if (c.Version.Length == 0) c.Version = c.Installed;      // started from the desktop shortcut
@@ -1526,6 +1563,26 @@ namespace RoomfillDash
         static CtrlHandler onClose;                     // kept here so it isn't collected
         [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(CtrlHandler h, bool add);
 
+        /// <summary>Draws the frame with the button under the pointer lit. top: the buffer row of its first line.</summary>
+        static Hit Draw(List<List<Seg>> frame, int W, bool vt, List<Hit> hits, ConsoleInput input, out int top)
+        {
+            top = 0; if (vt) try { top = drawnTop >= 0 ? drawnTop : Console.WindowTop; } catch { }
+            Hit h = Hits.At(hits, input.X, input.Y - top); var f = Hits.Light(frame, h);
+            if (vt) Screen.Vt(f, W); else Screen.Plain(f, W, true, true);
+            if (vt) try { top = drawnTop = Console.CursorTop - frame.Count; } catch { }       // where it really went: a small window scrolls
+            return h;
+        }
+        static int drawnTop = -1;
+
+        static DateTime Built(string exe) { try { var i = new FileInfo(exe); return i.Exists && i.Length > 0 ? i.LastWriteTimeUtc : DateTime.MinValue; } catch { return DateTime.MinValue; } }
+
+        /// <summary>repair, suspend, resume and update change scheduled tasks, so Windows asks for an administrator.</summary>
+        static string Elevated(string cmd, string what)
+        {
+            try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" " + cmd) { UseShellExecute = true, Verb = "runas" }); return what + " started in an admin window"; }
+            catch (Exception e) { return what + " not started: " + e.Message; }
+        }
+
         static int Live()
         {
             keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
@@ -1534,7 +1591,7 @@ namespace RoomfillDash
             try { Console.Title = "Roomfill"; } catch { }
             try
             {
-                int ww = Math.Min(108, Console.LargestWindowWidth), wh = Math.Min(46, Console.LargestWindowHeight);
+                int ww = Math.Min(108, Console.LargestWindowWidth), wh = Math.Min(47, Console.LargestWindowHeight);
                 if (Console.WindowWidth < ww || Console.WindowHeight < wh)
                 {
                     Console.SetBufferSize(Math.Max(Console.BufferWidth, ww), Math.Max(Console.BufferHeight, wh));
@@ -1546,7 +1603,8 @@ namespace RoomfillDash
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
             bool qrView = false, testView = false, roomView = false, dlgView = false, abView = false, pickingWrong = false;
-            var tap = new DialogueTap();
+            var tap = new DialogueTap(); var input = new ConsoleInput(); bool restart = false; DateTime seen = DateTime.MinValue;
+            string self = System.Reflection.Assembly.GetExecutingAssembly().Location; DateTime built = Built(self), look = DateTime.MinValue;
             int pickIdx = 0;
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data);
@@ -1571,8 +1629,15 @@ namespace RoomfillDash
                 while (true)
                 {
                     int W = 100; try { W = Math.Max(80, Math.Min(118, Console.WindowWidth - 1)); } catch { }
-                    if (W != lastW) { Console.Clear(); lastW = W; }
-                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 44 : 43))); } catch { }
+                    if (DateTime.Now > look)
+                    {
+                        // an update or repair put a new dashboard in this one's place: carry on as that one
+                        look = DateTime.Now.AddSeconds(3); DateTime b = Built(self);
+                        if (b != DateTime.MinValue && b == seen && b != built && job == null && TestLock().Length == 0) { restart = true; if (web != null && web.Running) forceWeb = true; return 0; }
+                        seen = b;
+                    }
+                    if (W != lastW) { drawnTop = -1; Console.Clear(); lastW = W; }
+                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 45 : 44))); } catch { }
                     string done = JobDone(); if (done != null) { msg = done; msgUntil = DateTime.Now.AddSeconds(6); }
                     if (job == null && DateTime.Now > msgUntil) msg = "";
                     var c = Gather();
@@ -1597,7 +1662,7 @@ namespace RoomfillDash
                         while ((cmd = web.Router.DequeueCommand()) != null)
                         {
                             msgUntil = DateTime.Now.AddSeconds(6);
-                            string heldCmd = TestLock();
+                            string heldCmd = c.Suspended && cmd.Item1 != "output_tv" ? "phone: Roomfill is suspended" : TestLock();
                             if (heldCmd.Length > 0) { msg = heldCmd; continue; }
                             switch (cmd.Item1)
                             {
@@ -1633,10 +1698,18 @@ namespace RoomfillDash
                               : dlgView ? DialogueView.Build(c, tap.Snapshot(DialogueView.Columns(W)), vt, showMsg, W)
                               : dash.Build(c, showMsg, W, maxEv);
                     frames++;
-                    if (vt) Screen.Vt(frame, W); else Screen.Plain(frame, W, true, true);
+                    var hits = Hits.Find(frame, W, testView && !qrView ? "C" : "");
+                    int top; Hit over = Draw(frame, W, vt, hits, input, out top);
                     var until = DateTime.Now.AddMilliseconds(dlgView && !qrView ? 100 : 250);
                     ConsoleKeyInfo? key = null;
-                    while (DateTime.Now < until) { if (Console.KeyAvailable) { key = Console.ReadKey(true); break; } Thread.Sleep(20); }
+                    while (DateTime.Now < until)
+                    {
+                        if (!input.Read()) { Thread.Sleep(20); continue; }
+                        if (input.Key != null) { key = input.Key; break; }
+                        Hit now = Hits.At(hits, input.X, input.Y - top);
+                        if (input.Click && now != null) { key = now.Key; break; }
+                        if (now != over) over = Draw(frame, W, vt, hits, input, out top);
+                    }
                     if (key == null) continue;
                     char ch = char.ToLowerInvariant(key.Value.KeyChar);
                     if (qrView)
@@ -1804,8 +1877,9 @@ namespace RoomfillDash
                     }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
-                    if ("12 alorcnv".IndexOf(ch) >= 0)
+                    if ("12 alorcnvsu".IndexOf(ch) >= 0)
                     {
+                        if (c.Suspended && "12 alnv".IndexOf(ch) >= 0) { msg = "Roomfill is suspended: [R] resume"; continue; }
                         string held = TestLock();
                         if (held.Length > 0) { msg = held; continue; }
                     }
@@ -1839,9 +1913,10 @@ namespace RoomfillDash
                         case 'e': try { Process.Start("notepad.exe", "\"" + Path.Combine(Data, "tuning.txt") + "\""); msg = "tuning.txt opened: changes apply on the next mode switch"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
                         case 'g': try { Process.Start("explorer.exe", "\"" + Path.Combine(Data, "logs") + "\""); msg = "log folder opened"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
                         case 'r':
-                            try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" repair") { UseShellExecute = true, Verb = "runas" }); msg = "repair started in an admin window"; }
-                            catch (Exception e) { msg = "repair not started: " + e.Message; }
+                            msg = c.Suspended ? Elevated("resume", "resume") : Elevated("repair", "repair");
                             break;
+                        case 's': msg = c.Suspended ? "already suspended: [R] resume" : Elevated("suspend", "suspend"); break;
+                        case 'u': msg = c.Update.Ready ? Elevated("update -Now", "update") : "no update waiting"; break;
                     }
                 }
             }
@@ -1854,6 +1929,12 @@ namespace RoomfillDash
                 StopWeb();
                 Console.CursorVisible = true; Audio.RestoreInput(oldInput);
                 if (vt) Console.Out.Write("\x1b[0m");
+                if (restart)
+                {
+                    Console.Clear();
+                    try { Process.Start(new ProcessStartInfo(self, "--script \"" + Script + "\"" + (forceWeb ? " --companion" : "")) { UseShellExecute = false }); }
+                    catch (Exception e) { Console.WriteLine("Roomfill was updated; please open it again (" + e.Message + ")"); }
+                }
                 Console.WriteLine();
                 if (stats) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "dashboard: {0} frames in {1:0.0} s, CPU {2:0.00} s ({3:0.0}% of one core)",
                     frames, clock.Elapsed.TotalSeconds, Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds, 100 * Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds / clock.Elapsed.TotalSeconds));
@@ -1880,7 +1961,7 @@ namespace RoomfillDash
         static Session S(string p, bool active = true, bool onTarget = true, string dev = "INSIGNIA-TV") { return new Session { Process = p, Pid = p.Length, Active = active, Peak = .3f, Device = dev, OnTarget = onTarget }; }
         static KeeperInfo K(string format = "5.1 (0x60F) 48000 Hz", bool present = true, bool hooked = true) { return new KeeperInfo { Format = format, Accepts = "5.1", Present = present, Hooked = hooked, HookKnown = true }; }
 
-        class Case { public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
+        class Case { public bool Suspended; public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
 
         public static int Run()
         {
@@ -1888,7 +1969,9 @@ namespace RoomfillDash
             var hot = Shm(); hot.LimiterDb = -6.5f;
             var cases = new List<Case> {
                 new Case { N = "TV off", K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^STOPPED", StageLabel = "TV / BAR", StageText = "off" },
-                new Case { N = "TV off, keeper dead", K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true }, Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = @"^STOPPED .*unplugged\. *$", Note = "keeper is not running", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "TV off, keeper dead", K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true, DownFor = 200 }, Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = @"^STOPPED .*unplugged\. *$", Note = "keeper is not running", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "keeper just stopped", K = new KeeperInfo { HookKnown = true, Hooked = true, Present = true, Format = "5.1 (0x60F) 48000 Hz", Down = true, DownFor = 20 }, Shm = Shm(3, 3), Au = Au(Tv, Tv), Head = "^READY", Note = "restarts it within a minute", StageLabel = "TV / BAR", StageText = "on" },
+                new Case { N = "suspended on purpose", Suspended = true, K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true, DownFor = 9999 }, Mode = "off", Au = Au(Tv, Tv, S("vlc")), Head = @"^SUSPENDED .*\[R\] resume$", StageLabel = "TV / BAR", StageText = "on" },
                 new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^PAUSED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not in use", Shows = @"PAUSED  \d" },
                 new Case { N = "headphones default, vlc still on the TV", K = K(), Shm = Shm(1, 1), Au = Au(Ep("bt", "Headphones"), Tv, S("vlc"), S("chrome", true, false, "Headphones")), Head = "^UPMIXING +stereo from vlc", Note = "chrome -> Headphones", StageLabel = "TV / BAR", StageText = "not default" },
                 new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
@@ -1914,7 +1997,7 @@ namespace RoomfillDash
             int fail = 0;
             foreach (var t in cases)
             {
-                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
+                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Suspended = t.Suspended, Update = new UpdateInfo { State = "ready", Version = "10.20.30" }, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
                 var d = Dashboard.Diagnose(c);
                 bool ok = Regex.IsMatch(d.Head, t.Head);
                 var st = d.Stages.FirstOrDefault(s => s.Label == t.StageLabel);
@@ -1964,7 +2047,7 @@ namespace RoomfillDash
             cc.Web = wi;
             int wDash = new Dashboard().Build(cc, "", 104, 5).Count(l => Fb.Len(l) > 104);
             int wQr = Dashboard.BuildQrModal(wi, "", 104).Count(l => Fb.Len(l) > 104);
-            bool qe = Audio.NoSelect(0x1F7) == 0x1B7 && Audio.NoSelect(0) == 0x80 && Audio.NoSelect(0x1B7) == 0x1B7;
+            bool qe = Audio.NoSelect(0x1F7) == 0x1B7 && Audio.NoSelect(0) == 0x90 && Audio.NoSelect(0x1B7) == 0x1B7;
             Console.WriteLine((qe ? "PASS  " : "FAIL  ") + "a click in the window can't freeze it (quick edit off)"); if (!qe) fail++;
             Console.WriteLine((wDash == 0 ? "PASS  " : "FAIL  ") + "companion line fits 104 cols");
             Console.WriteLine((wQr == 0 ? "PASS  " : "FAIL  ") + "QR modal fits 104 cols");
@@ -1997,8 +2080,8 @@ namespace RoomfillDash
             fail += DialogueSelfTest.Run();
             fail += AbSelfTest.Run();
             // every screen, at three widths: nothing too wide, and only characters the default console font has
-            var glyphs = new HashSet<char>(); int abWide = 0;
-            Action<List<List<Seg>>> look = delegate(List<List<Seg>> fr) { foreach (var l in fr) foreach (var g in l) foreach (char x in g.T) if (x > 126) glyphs.Add(x); };
+            var shown = new List<List<List<Seg>>>(); var glyphs = new HashSet<char>(); int abWide = 0;
+            Action<List<List<Seg>>> look = delegate(List<List<Seg>> fr) { foreach (var l in fr) foreach (var g in l) foreach (char x in g.T) if (x > 126) glyphs.Add(x); if (shown != null) shown.Add(fr); };
             foreach (int w in new[] { 80, 104, 118 }) foreach (var s in AbSelfTest.Samples()) { var fr = AbView.Build(s, "", w); look(fr); if (w > 80) abWide += fr.Count(l => Fb.Len(l) > w); }
             Console.WriteLine((abWide == 0 ? "PASS  " : "FAIL  ") + "blind A/B views fit"); if (abWide != 0) fail++;
             foreach (var t in cases) for (int k = 0; k < 3; k++) look(dash.Build(new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, AiInstalled = true, Web = wi, Night = t.Night, Boost = t.Boost }, "", 104, 5));
@@ -2008,6 +2091,9 @@ namespace RoomfillDash
             string odd = new string(glyphs.Where(x => Glyph.InConsolas.IndexOf(x) < 0).ToArray());
             Console.WriteLine((odd.Length == 0 && glyphs.Count > 10 ? "PASS  " : "FAIL  ") + "all screens use characters Consolas has (" + glyphs.Count + " kinds)" + string.Concat(odd.Select(x => " U+" + ((int)x).ToString("X4")).ToArray()));
             if (odd.Length != 0 || glyphs.Count <= 10) fail++;
+            fail += MouseSelfTest.Run(shown);
+            var ui = UpdateInfo.Parse("state=ready\r\nversion=1.2.3\r\n"); bool uk = ui.Ready && ui.Version == "1.2.3" && !UpdateInfo.Parse("").Ready && UpdateInfo.Parse(null).State == "" && UpdateInfo.Parse("state=failed\nversion=2").Text("1").T.Contains("1 kept");
+            Console.WriteLine((uk ? "PASS  " : "FAIL  ") + "update state is read"); if (!uk) fail++;
             // dialogue view: what it says in each situation, and that it fits
             var dlOff = Shm(1, 3); var dlDead = Shm(1, 1); dlDead.SideFresh = false;
             var dlMask = new DialogueSnapshot { AnyMask = true };

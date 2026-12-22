@@ -9,7 +9,7 @@ Roomfill: one script that gives a Windows PC proper surround on an HDMI soundbar
   * A small keeper service hooks the output and puts it back into the best layout the soundbar accepts
     whenever it powers on (7.1, else 5.1); while the bar is off it waits. Nothing has to stay powered.
 
-Run it again at any time: it repairs whatever is missing. Every download is pinned by SHA-256.
+Run it again at any time: it repairs whatever is missing and keeps your mode and layout. Every download is pinned by SHA-256.
 
   .\Roomfill.ps1                      live dashboard once installed (signal path, meters, AI, mode keys); otherwise install
   .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos      install or repair (asks for admin)
@@ -17,6 +17,9 @@ Run it again at any time: it repairs whatever is missing. Every download is pinn
   .\Roomfill.ps1 night on | off         night mode: loud effects come down, dialogue stays
   .\Roomfill.ps1 boost 0 | 3 | 6        dialogue boost: voices up to 6 dB clearer over the rest
   .\Roomfill.ps1 wakefix on | off      redraw the wallpaper and restore the taskbar width when the TV reconnects (off by default)
+  .\Roomfill.ps1 suspend | resume     everything off on purpose, and back; healing leaves a suspended Roomfill alone
+  .\Roomfill.ps1 update [-Now]        look for a new release; it installs when nothing is playing, or at once
+  .\Roomfill.ps1 updates on | off     look for releases by itself (on by default)
   .\Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
 
 https://github.com/VladislavEkimtcov/roomfill  (MIT)
@@ -24,9 +27,9 @@ https://github.com/VladislavEkimtcov/roomfill  (MIT)
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "night", "boost", "wakefix", "setup-companion", "uninstall")]
+    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "night", "boost", "wakefix", "suspend", "resume", "update", "updates", "maintain", "setup-companion", "uninstall")]
     [string]$Command = "",
-    [Parameter(Position = 1)][string]$Value = "",      # night on|off, boost 0..6 (dB), wakefix on|off
+    [Parameter(Position = 1)][string]$Value = "",      # night on|off, boost 0..6 (dB), wakefix on|off, updates on|off
     [string]$Device = "",
     [ValidateSet("auto", "7.1", "5.1")][string]$Layout = "auto",
     [ValidateSet("ai", "dsp", "off", "")][string]$Mode = "",
@@ -38,6 +41,7 @@ param(
     [switch]$WakeFix,
     [switch]$RemoveEqualizerAPO,
     [switch]$Once,                # dashboard: print one frame and exit
+    [switch]$Now,                 # update: install at once, don't wait for silence
     [switch]$Quiet,               # mode/layout commands: print only the result line (used by the dashboard)
     [string]$Source = ""          # local folder with release assets (offline install / testing)
 )
@@ -260,13 +264,14 @@ function Set-RoomfillMode([string]$m) {
 Add-Type -Namespace Rf -Name K32 -MemberDefinition '[DllImport("kernel32.dll")] public static extern ulong GetTickCount64();' -ErrorAction SilentlyContinue
 function Show-Status {
     Step "Roomfill $Version status"
-    Say ("mode          : " + (Get-RoomfillMode))
+    Say ("mode          : " + (Get-RoomfillMode) + $(if (Test-Suspended) { "  (SUSPENDED: Roomfill.ps1 resume)" }))
     $keeper = Join-Path $Root "RoomfillKeeper.exe"
     if (Test-Path $keeper) { & $keeper --status | ForEach-Object { Say ("keeper        : " + $_) } } else { Say "keeper        : not installed" }
-    foreach ($t in "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") {
+    foreach ($t in "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop", "Roomfill Care") {
         $task = Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
         Say ("{0,-14}: {1}" -f $t.Replace("Roomfill ", "task "), $(if ($task) { $task.State } elseif ($t -eq "Roomfill Desktop") { "off (Roomfill.ps1 wakefix on)" } else { "not installed" }))
     }
+    $u = Get-UpdateState; if ($u.state) { Say ("updates       : $($u.state) $($u.version), looked $($u.checked)") }
     try {
         $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v3", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
         $v = $mmf.CreateViewAccessor(0, 256, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
@@ -285,6 +290,7 @@ function Show-Status {
 
 # ------------------------------------------------------------------------------------------ mode / layout switches (no admin)
 function Switch-Mode([string]$new) {
+    if ((Test-Suspended) -and $new -ne "off") { throw "Roomfill is suspended: Roomfill.ps1 resume" }
     $cur = Get-RoomfillMode
     if ($new -eq "toggle") { $new = if ($cur -eq "off") { "ai" } else { "off" } }
     if ($new -eq "ai" -and -not (Test-Path (Join-Path $Data "venv\Scripts\pythonw.exe"))) { $new = "dsp" }
@@ -326,6 +332,206 @@ function Set-Layout([string]$l) {
     "layout -> $l (the keeper applies it within a few seconds)"
 }
 
+# ------------------------------------------------------------------------------------------ suspend, healing, updates (admin; the task "Roomfill Care" runs "maintain" as SYSTEM)
+$Tasks = "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop"
+$UpDir = Join-Path $Root "update"                         # under Program Files: what is staged here runs as SYSTEM, so only administrators may write it
+$Repo = "https://github.com/VladislavEkimtcov/roomfill/releases"
+function Test-Suspended { (Get-ConfValue "suspended" "0") -eq "1" }
+function Stop-Parts {
+    foreach ($t in $Tasks) { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue }
+    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+function Set-Suspended([bool]$on) {
+    if (-not (Test-Path $Conf)) { throw "not installed" }
+    if ($on) {
+        if (-not (Test-Suspended)) { Write-Conf @{ suspended = "1"; resume_mode = (Get-RoomfillMode) } }     # first, so nothing heals what is being switched off
+        $null = Set-RoomfillMode "off"
+        foreach ($t in $Tasks) { Disable-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null }
+        Stop-Parts
+        return "suspended (Roomfill.ps1 resume brings it back)"
+    }
+    $m = Get-ConfValue "resume_mode" "ai"
+    Write-Conf @{ suspended = "0" }
+    foreach ($t in $Tasks) { Enable-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null; Start-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue }
+    if ($m -notin "ai", "dsp", "off") { $m = "dsp" }
+    "resumed: " + (Switch-Mode $m)
+}
+
+function Write-Care([string]$s) {
+    New-Item -ItemType Directory -Force $UpDir | Out-Null
+    $l = Join-Path $UpDir "care.log"
+    if ((Test-Path $l) -and (Get-Item $l).Length -gt 256KB) { Move-Item $l "$l.1" -Force }
+    [IO.File]::AppendAllText($l, "$(Get-Date -Format s) $s`r`n")
+    if (-not $Quiet) { Say "  $s" }
+}
+function Get-UpdateState {
+    $h = @{ state = ""; version = ""; checked = ""; bad = "" }; $f = Join-Path $UpDir "state.txt"
+    if (Test-Path $f) { foreach ($l in Get-Content $f) { if ($l -match '^([a-z]+)=(.*)$') { $h[$Matches[1]] = $Matches[2] } } }
+    $h
+}
+function Set-UpdateState([hashtable]$set) {
+    New-Item -ItemType Directory -Force $UpDir | Out-Null
+    $h = Get-UpdateState; foreach ($k in $set.Keys) { $h[$k] = $set[$k] }
+    [IO.File]::WriteAllLines((Join-Path $UpDir "state.txt"), [string[]]($h.Keys | Sort-Object | ForEach-Object { "$_=$($h[$_])" }))
+}
+function ConvertTo-Version([string]$tag) { $v = $null; if ([Version]::TryParse(($tag.Trim() -replace '^v', ''), [ref]$v)) { $v } }
+function Test-Newer([string]$a, [string]$b) { $x = ConvertTo-Version $a; $y = ConvertTo-Version $b; [bool]($x -and $y -and $x -gt $y) }
+
+# The latest release's page redirects to its tag, so there is no API, no key and no rate limit.
+function Get-LatestTag {
+    $q = [Net.HttpWebRequest]::Create("$Repo/latest"); $q.Method = "HEAD"; $q.AllowAutoRedirect = $false; $q.UserAgent = "Roomfill"; $q.Timeout = 15000
+    $a = $q.GetResponse(); try { $to = $a.Headers["Location"] } finally { $a.Close() }
+    if ($to -match '/tag/(v?[0-9.]+)/?$') { $Matches[1] }
+}
+# A whole Roomfill.ps1 of exactly that version, not half a download or an error page. It pins everything else by SHA-256.
+function Test-Script([string]$file, [string]$ver) {
+    if (-not (Test-Path $file) -or (Get-Item $file).Length -lt 100KB) { return $false }
+    $tokens = $null; $errs = $null; $null = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errs)
+    if ($errs) { return $false }
+    [bool](Select-String -Path $file -Pattern ('^\$Version = "' + [regex]::Escape($ver) + '"') -Quiet)
+}
+function Find-Update {
+    $st = Get-UpdateState; $staged = Join-Path $UpDir "Roomfill.ps1"
+    $tag = if ($Source) { "v" + (Select-String -Path (Join-Path $Source "Roomfill.ps1") -Pattern '^\$Version = "([0-9.]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value } else { Get-LatestTag }
+    $at = Get-Date -Format s      # not $now: that is -Now, PowerShell ignores case
+    if (-not $tag) { return $false }
+    $ver = $tag -replace '^v', ''
+    if (-not (Test-Newer $ver $Version) -or ($ver -eq $st.bad -and -not $Now)) {
+        Remove-Item $staged -Force -ErrorAction SilentlyContinue
+        Set-UpdateState @{ checked = $at; state = $(if ($ver -eq $st.bad) { "failed" } else { "current" }); version = $ver }; return $false
+    }
+    if (-not (Test-Script $staged $ver)) {
+        $part = "$staged.download.ps1"; New-Item -ItemType Directory -Force $UpDir | Out-Null
+        try {
+            if ($Source) { Copy-Item (Join-Path $Source "Roomfill.ps1") $part -Force } else { Invoke-WebRequest -UseBasicParsing -UserAgent "Roomfill" -Uri "$Repo/download/$tag/Roomfill.ps1" -OutFile $part }
+            if (-not (Test-Script $part $ver)) { Write-Care "version ${ver}: the download is not a whole Roomfill.ps1, ignored"; return $false }
+            Move-Item $part $staged -Force
+        } finally { Remove-Item $part -Force -ErrorAction SilentlyContinue }
+        Write-Care "version $ver is ready (this is $Version)"
+    }
+    Set-UpdateState @{ checked = $at; state = "ready"; version = $ver }
+    $true
+}
+# Nothing audible for 10 s. An update can restart Windows Audio, and that must not hit a film.
+function Test-Silent {
+    for ($i = 0; $i -lt 6; $i++) {
+        try {
+            $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v3", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+            $v = $mmf.CreateViewAccessor(0, 256, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+            $busy = ([Rf.K32]::GetTickCount64() - $v.ReadUInt64(40)) -lt 2000 -and $v.ReadUInt32(28) -ne 3
+            $v.Dispose(); $mmf.Dispose()
+            if ($busy) { return $false }
+        } catch { return $true }                            # the plugin isn't loaded, so nothing needs a restart
+        Start-Sleep 2
+    }
+    $true
+}
+function Test-Healthy([string]$ver) {
+    if ((Get-Content (Join-Path $Data "version.txt") -ErrorAction SilentlyContinue | Select-Object -First 1) -ne $ver) { return "version.txt does not say $ver" }
+    foreach ($f in "RoomfillKeeper.exe", "RoomfillDash.exe") { if (-not (Test-Path (Join-Path $Root $f))) { return "$f is missing" } }
+    if (-not (Test-Suspended)) {
+        for ($i = 0; $i -lt 10 -and (Get-ScheduledTask -TaskName "Roomfill Keeper" -ErrorAction SilentlyContinue).State -ne "Running"; $i++) { Start-Sleep 1 }
+        if ((Get-ScheduledTask -TaskName "Roomfill Keeper" -ErrorAction SilentlyContinue).State -ne "Running") { return "the keeper does not run" }
+    }
+    ""
+}
+function Invoke-Repair([string]$script, [string]$from) {
+    $a = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $script, "repair")
+    if (-not (Test-Path (Join-Path $Root "roomfill_ai.py"))) { $a += "-NoAI" }
+    if (-not (Test-Path (Join-Path $Desktop "Roomfill.lnk"))) { $a += "-NoDesktop" }
+    if ($from) { $a += "-Source"; $a += $from }
+    $r = Invoke-Native "powershell.exe" $a
+    [IO.File]::WriteAllLines((Join-Path $UpDir "repair.log"), [string[]]$r.Out)
+    $r.Code
+}
+function Install-Update {
+    $st = Get-UpdateState; $ver = $st.version; $new = Join-Path $UpDir "Roomfill.ps1"; $prev = Join-Path $UpDir "previous"
+    if (-not (Test-Script $new $ver)) { Set-UpdateState @{ state = "current" }; return "nothing to install" }
+    # what is needed to go back, plugin included: its release asset may be gone from the cache
+    New-Item -ItemType Directory -Force $prev | Out-Null
+    Copy-Item (Join-Path $Root "Roomfill.ps1") $prev -Force
+    $eq = Get-EqDir; if ($eq) { Copy-Item (Join-Path $eq "VSTPlugins\Roomfill\Roomfill.dll") $prev -Force -ErrorAction SilentlyContinue }
+    Set-UpdateState @{ state = "applying" }; Write-Care "installing $ver"
+    $code = Invoke-Repair $new $Source
+    $why = if ($code -ne 0) { "repair ended with $code" } else { Test-Healthy $ver }
+    Remove-Item $new -Force -ErrorAction SilentlyContinue
+    if (-not $why) { Set-UpdateState @{ state = "current"; bad = "" }; Write-Care "$ver installed"; return "$ver installed" }
+    Write-Care "$ver did not come up ($why): going back to $Version (its output is in repair.log.failed)"
+    Copy-Item (Join-Path $UpDir "repair.log") (Join-Path $UpDir "repair.log.failed") -Force -ErrorAction SilentlyContinue
+    $code = Invoke-Repair (Join-Path $prev "Roomfill.ps1") $prev; $bad = Test-Healthy $Version
+    Set-UpdateState @{ state = "failed"; bad = $ver }
+    Write-Care $(if ($code -eq 0 -and -not $bad) { "back on $Version" } else { "going back had trouble too: $code $bad" })
+    "$ver did not work here; back on $Version"
+}
+
+# What is missing or switched off, as a list of words. Reads only, so the tests can ask it about made-up machines.
+function Get-Ailments($m) {
+    if ($m.Suspended) { return @() }
+    $l = @()
+    if ($m.Missing) { $l += "repair" }
+    elseif (-not $m.Keeper) { $l += "repair" }
+    elseif ($m.Keeper -eq "Disabled") { $l += "enable Roomfill Keeper" }
+    elseif ($m.Keeper -ne "Running") { $l += "start Roomfill Keeper" }
+    if ($m.Mode -eq "ai" -and $m.Ai -eq "Disabled") { $l += "enable Roomfill AI" }
+    if ($m.Mode -eq "ai" -and $m.HasAi -and -not $m.Ai -and $l -notcontains "repair") { $l += "repair" }
+    if ($m.WakeFix -and $m.Desk -eq "Disabled") { $l += "enable Roomfill Desktop" }
+    $l
+}
+function Get-Machine {
+    $eq = Get-EqDir; $need = @("RoomfillKeeper.exe", "RoomfillDash.exe") | ForEach-Object { Join-Path $Root $_ }
+    if ($eq -and (Get-RoomfillMode) -in "ai", "dsp") { $need += Join-Path $eq "VSTPlugins\Roomfill\Roomfill.dll" }
+    @{ Suspended = (Test-Suspended); Mode = (Get-RoomfillMode); WakeFix = ((Get-ConfValue "wakefix" "0") -eq "1"); HasAi = (Test-Path (Join-Path $Root "roomfill_ai.py"))
+       Missing = @($need | Where-Object { -not (Test-Path $_) -or (Get-Item $_).Length -eq 0 })
+       Keeper = "$((Get-ScheduledTask -TaskName 'Roomfill Keeper' -ErrorAction SilentlyContinue).State)"; Ai = "$((Get-ScheduledTask -TaskName 'Roomfill AI' -ErrorAction SilentlyContinue).State)"; Desk = "$((Get-ScheduledTask -TaskName 'Roomfill Desktop' -ErrorAction SilentlyContinue).State)" }
+}
+function Invoke-Care([bool]$look, [bool]$install) {
+    $one = New-Object Threading.Mutex($false, "Global\RoomfillCare")
+    try { $got = $one.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true }
+    if (-not $got) { return "already busy" }
+    try {
+        $st = Get-UpdateState
+        if ($st.state -eq "applying") { Write-Care "the last update was cut off: repairing"; Set-UpdateState @{ state = "current" }; $null = Invoke-Repair (Join-Path $Root "Roomfill.ps1") "" }
+        foreach ($a in Get-Ailments (Get-Machine)) {
+            if ($a -eq "repair") {
+                $last = [datetime]::MinValue; $null = [datetime]::TryParse($st.repaired, [ref]$last)
+                if (((Get-Date) - $last).TotalHours -lt 24) { continue }      # it didn't help before; once a day is enough
+                Set-UpdateState @{ repaired = (Get-Date -Format s) }; Write-Care "parts are missing: repairing"
+                Write-Care ("repair ended with " + (Invoke-Repair (Join-Path $Root "Roomfill.ps1") ""))
+            } else {
+                $verb, $t = $a -split ' ', 2; Write-Care $a
+                if ($verb -eq "enable") { Enable-ScheduledTask -TaskName $t | Out-Null }
+                Start-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+            }
+        }
+        if ((Get-ConfValue "updates" "on") -eq "off" -and -not $look) { if ($st.state -ne "off") { Set-UpdateState @{ state = "off" } }; return "updates are off" }
+        $last = [datetime]::MinValue; $null = [datetime]::TryParse($st.checked, [ref]$last)
+        $ready = $st.state -eq "ready"
+        if ($look -or $st.state -eq "off" -or ((Get-Date) - $last).TotalHours -ge 4) {
+            try { $ready = Find-Update } catch { if ($look) { throw }; $ready = $ready }      # offline: next time
+        }
+        if (-not $ready) { return "Roomfill $Version is up to date" }
+        if ($install -or (Test-Silent)) { return Install-Update }
+        "$((Get-UpdateState).version) is ready and installs when nothing plays (Roomfill.ps1 update -Now: at once)"
+    } finally { $one.ReleaseMutex(); $one.Dispose() }
+}
+function Set-CareTask {
+    $script = Join-Path $Root "Roomfill.ps1"; $arg = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`" maintain -Quiet"
+    $old = Get-ScheduledTask -TaskName "Roomfill Care" -ErrorAction SilentlyContinue
+    if ($old -and $old.Actions[0].Arguments -eq $arg) { if ($old.State -eq "Disabled") { Enable-ScheduledTask -TaskName "Roomfill Care" | Out-Null }; return }     # it may be the one running this
+    $boot = New-ScheduledTaskTrigger -AtStartup; $boot.Delay = "PT2M"
+    $trg = @($boot, (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 15)))
+    $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 8 -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName "Roomfill Care" -Action (New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg) -Trigger $trg -Settings $set `
+        -Principal (New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest) -Force | Out-Null
+}
+# A running program can be renamed but not overwritten: the old one keeps running, and the dashboard notices and starts the new one.
+function Set-Program([string]$new, [string]$dst) {
+    Get-ChildItem "$dst.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path $dst) { Move-Item $dst "$dst.old$(Get-Random)" -Force }
+    Move-Item $new $dst -Force
+    Get-ChildItem "$dst.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
 # ------------------------------------------------------------------------------------------ dashboard (RoomfillDash.exe, built at install)
 $DashCs = @'
 @@DASH@@
@@ -348,6 +554,9 @@ $DialogueCs = @'
 $AbTestCs = @'
 @@ABTEST@@
 '@
+$MouseCs = @'
+@@MOUSE@@
+'@
 function Show-Dashboard {
     $exe = Join-Path $Root "RoomfillDash.exe"
     if (-not (Test-Path $exe)) { Warn "the dashboard is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
@@ -364,7 +573,7 @@ if ($Command -in "ai", "dsp", "off", "toggle") { $m = Switch-Mode $Command; if (
 if ($Command -in "night", "boost") { $m = Set-Extra $Command $Value; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
 if ($Command -in "surround", "stereo") { $m = Set-Layout $(if ($Command -eq "stereo") { "stereo" } else { "auto" }); if ($Quiet) { return $m }; Say $m Green; Start-Sleep 4; Show-Status; return }
 
-if ($Command -eq "wakefix" -and $Value -notin "on", "off") { throw "wakefix on or wakefix off" }
+if ($Command -in "wakefix", "updates" -and $Value -notin "on", "off") { throw "$Command on or $Command off" }
 
 # ------------------------------------------------------------------------------------------ elevate
 if (-not (Test-Admin)) {
@@ -378,6 +587,11 @@ if (-not (Test-Admin)) {
     $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
     exit $p.ExitCode
 }
+
+if ($Command -in "suspend", "resume") { $m = Set-Suspended ($Command -eq "suspend"); if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
+if ($Command -eq "updates") { Write-Conf @{ updates = $Value }; Set-UpdateState @{ state = $(if ($Value -eq "off") { "off" } else { "" }); checked = "" }; $m = "updates $Value"; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
+if ($Command -eq "update") { $m = Invoke-Care $true ([bool]$Now); if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
+if ($Command -eq "maintain") { $null = Invoke-Care $false $false; return }
 
 # ------------------------------------------------------------------------------------------ desktop fix after the TV reconnects (admin; opt-in)
 $DeskCs = @'
@@ -447,7 +661,7 @@ if ($Command -eq "setup-companion") {
 # ------------------------------------------------------------------------------------------ uninstall
 if ($Command -eq "uninstall") {
     Step "Uninstalling Roomfill"
-    foreach ($t in "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
+    foreach ($t in "Roomfill Care", "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
     Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $keeper = Join-Path $Root "RoomfillKeeper.exe"
     if (Test-Path $keeper) { (Invoke-Native $keeper @("--unhook")).Out | ForEach-Object { Say "  $_" } }
@@ -474,6 +688,8 @@ if ($Command -eq "uninstall") {
 
 # ------------------------------------------------------------------------------------------ install / repair
 Step "Roomfill $Version"
+$again = Test-Path (Join-Path $Data "version.txt")           # a repair or update: keep what the user chose
+$modeBefore = Get-RoomfillMode; $suspended = Test-Suspended
 New-Item -ItemType Directory -Force $Root, $Data, (Join-Path $Data "logs"), (Join-Path $Data "models") | Out-Null
 & icacls (Join-Path $Data "logs") /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
 if (-not (Test-Path $Conf)) { Write-Conf @{} }
@@ -485,7 +701,7 @@ Step "1/7 Output device"
 $name = Select-Device
 $found = @(Get-Endpoints | Where-Object { $_.Name -and $_.Name.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
 if ($found.Count -eq 0) { throw "no audio output named like '$name'" }
-Write-Conf @{ device = $name; layout = $Layout }
+Write-Conf $(if ($again -and -not $PSBoundParameters.ContainsKey("Layout")) { @{ device = $name } } else { @{ device = $name; layout = $Layout } })
 Ok ("${name}: " + ($found | ForEach-Object { $_.Guid + $(if ($_.Active) { " (active)" } else { "" }) }) -join ", ")
 
 Step "2/7 Equalizer APO (the audio-engine hook)"
@@ -533,10 +749,12 @@ $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw ".NET Framework 4 compiler not found: $csc" }
 $ks = Join-Path $Root "Keeper.cs"; $kexe = Join-Path $Root "RoomfillKeeper.exe"
 [IO.File]::WriteAllText($ks, $KeeperCs, [Text.Encoding]::UTF8)
+$built = Join-Path $Root "build"; New-Item -ItemType Directory -Force $built | Out-Null      # built aside, so a failed build leaves the running one alone
+$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$built\RoomfillKeeper.exe", "/r:System.ServiceProcess.dll", $ks)
+if ($r.Code -ne 0) { throw "keeper build failed:`n$($r.Out -join "`n")" }
 Stop-ScheduledTask -TaskName "Roomfill Keeper" -ErrorAction SilentlyContinue
 Get-Process RoomfillKeeper -ErrorAction SilentlyContinue | Stop-Process -Force
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$kexe", "/r:System.ServiceProcess.dll", $ks)
-if ($r.Code -ne 0) { throw "keeper build failed:`n$($r.Out -join "`n")" }
+Set-Program "$built\RoomfillKeeper.exe" $kexe
 $act = New-ScheduledTaskAction -Execute $kexe
 # the task's own "restart on failure" only covers a failed start, not a crash: the second trigger looks every minute
 # and does nothing while the keeper runs (IgnoreNew)
@@ -554,9 +772,10 @@ if (Test-Path "$pdll.new") {
     }
     if (Test-Path "$pdll.new") { Warn "plugin update pending: it loads after the next reboot" } else { Ok "plugin updated" }
 }
-Start-ScheduledTask -TaskName "Roomfill Keeper"
-Ok "keeper running as SYSTEM"
-$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $sts = Join-Path $Root "SpeakerTest.cs"; $rps = Join-Path $Root "RoomProbe.cs"; $dvs = Join-Path $Root "Dialogue.cs"; $abs = Join-Path $Root "AbTest.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
+if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Keeper" | Out-Null; Ok "keeper installed, not started: Roomfill is suspended" }
+else { Start-ScheduledTask -TaskName "Roomfill Keeper"; Ok "keeper running as SYSTEM" }
+Set-CareTask; Ok "care task: heals and updates (Roomfill.ps1 updates off keeps the healing only)"
+$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $sts = Join-Path $Root "SpeakerTest.cs"; $rps = Join-Path $Root "RoomProbe.cs"; $dvs = Join-Path $Root "Dialogue.cs"; $abs = Join-Path $Root "AbTest.cs"; $mos = Join-Path $Root "Mouse.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
 [IO.File]::WriteAllText($ds, $DashCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($qs, $QrCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($ws, $WebCs, [Text.Encoding]::UTF8)
@@ -564,9 +783,9 @@ $ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path 
 [IO.File]::WriteAllText($rps, $RoomProbeCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($dvs, $DialogueCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($abs, $AbTestCs, [Text.Encoding]::UTF8)
-Get-Process RoomfillDash -ErrorAction SilentlyContinue | Stop-Process -Force
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds, $qs, $ws, $sts, $rps, $dvs, $abs)
-if ($r.Code -eq 0) { Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
+[IO.File]::WriteAllText($mos, $MouseCs, [Text.Encoding]::UTF8)
+$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$built\RoomfillDash.exe", "/r:System.Core.dll", $ds, $qs, $ws, $sts, $rps, $dvs, $abs, $mos)
+if ($r.Code -eq 0) { Set-Program "$built\RoomfillDash.exe" $dexe; Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
 $wp = Get-ConfValue "webport" "47621"; if ($wp -notmatch '^\d+$') { $wp = "47621" }
 $url = "http://+:$wp/"
 $userName = $null
@@ -575,13 +794,15 @@ if (-not $userName) { $userName = [Security.Principal.WindowsIdentity]::GetCurre
 & netsh http delete urlacl "url=$url" 2>&1 | Out-Null
 $ur = Invoke-Native "netsh" @("http", "add", "urlacl", "url=$url", "user=$userName")
 if ($ur.Code -eq 0) { Ok "companion URL ACL added ($url for $userName)" } else { Warn "companion URL ACL failed: $($ur.Out | Select-Object -Last 1)" }
+$fwOld = Get-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue | Select-Object -First 1
+$fwOn = if ($fwOld -and "$($fwOld.Profile)" -match "Public") { @("Private", "Public") } else { @("Private") }      # [F] may have allowed it on a public network
 Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
 try {
-    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort ([int]$wp) -Action Allow -Profile Private -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
-    Ok "companion firewall rule added (TCP $wp, Private/LocalSubnet)"
+    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort ([int]$wp) -Action Allow -Profile $fwOn -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
+    Ok "companion firewall rule added (TCP $wp, $($fwOn -join "+")/LocalSubnet)"
 } catch { Warn "companion firewall rule failed: $_" }
 $pubNets = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq "Public" })
-if ($pubNets.Count -gt 0) { Warn "network profile is Public ($($pubNets[0].Name)): firewall rule only allows Private networks" }
+if ($pubNets.Count -gt 0 -and $fwOn -notcontains "Public") { Warn "network profile is Public ($($pubNets[0].Name)): firewall rule only allows Private networks" }
 
 Step "5/7 AI (DeepFilterNet3 dialogue + YAMNet scenes, DirectML)"
 $aiOk = $false
@@ -639,7 +860,7 @@ else {
         $users = (New-Object Security.Principal.SecurityIdentifier "S-1-5-32-545").Translate([Security.Principal.NTAccount]).Value
         $pri = New-ScheduledTaskPrincipal -GroupId $users -RunLevel Limited     # any signed-in user, in their session
         Register-ScheduledTask -TaskName "Roomfill AI" -Action $act -Trigger $trg -Settings $set -Principal $pri -Force | Out-Null
-        Start-ScheduledTask -TaskName "Roomfill AI" -ErrorAction SilentlyContinue
+        if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill AI" | Out-Null } else { Start-ScheduledTask -TaskName "Roomfill AI" -ErrorAction SilentlyContinue }
         $aiOk = $true; Ok "AI sidecar installed (task 'Roomfill AI', at sign-in)"
     } catch {
         Warn "AI not available ($_): plain upmix only"
@@ -648,7 +869,7 @@ else {
 }
 
 Step "6/7 Mode"
-$target = if ($Mode) { $Mode } elseif ($aiOk) { "ai" } else { "dsp" }
+$target = if ($suspended) { "off" } elseif ($Mode) { $Mode } elseif ($again -and $modeBefore -in "off", "dsp") { $modeBefore } elseif ($aiOk) { "ai" } else { "dsp" }
 if ($target -eq "ai" -and -not $aiOk) { $target = "dsp" }
 $applied = Set-RoomfillMode $target
 Ok "mode $applied"
@@ -670,6 +891,7 @@ if ($vlc) {
     Ok "VLC passthrough.cmd in $Root (drop a file on it)"
 }
 if ($WakeFix -or (Get-ConfValue "wakefix" "0") -eq "1") { try { Ok (Set-WakeFix $true) } catch { Warn "$_" } }
+if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Desktop" -ErrorAction SilentlyContinue | Out-Null; Stop-Parts; Warn "Roomfill is still suspended: 'Roomfill.ps1 resume' or [R] in the dashboard brings it back" }
 if ($Atmos) {
     $wg = Get-Command winget -ErrorAction SilentlyContinue
     if ($wg) {

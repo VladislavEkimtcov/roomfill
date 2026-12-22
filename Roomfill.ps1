@@ -9,7 +9,7 @@ Roomfill: one script that gives a Windows PC proper surround on an HDMI soundbar
   * A small keeper service hooks the output and puts it back into the best layout the soundbar accepts
     whenever it powers on (7.1, else 5.1); while the bar is off it waits. Nothing has to stay powered.
 
-Run it again at any time: it repairs whatever is missing. Every download is pinned by SHA-256.
+Run it again at any time: it repairs whatever is missing and keeps your mode and layout. Every download is pinned by SHA-256.
 
   .\Roomfill.ps1                      live dashboard once installed (signal path, meters, AI, mode keys); otherwise install
   .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos      install or repair (asks for admin)
@@ -17,6 +17,9 @@ Run it again at any time: it repairs whatever is missing. Every download is pinn
   .\Roomfill.ps1 night on | off         night mode: loud effects come down, dialogue stays
   .\Roomfill.ps1 boost 0 | 3 | 6        dialogue boost: voices up to 6 dB clearer over the rest
   .\Roomfill.ps1 wakefix on | off      redraw the wallpaper and restore the taskbar width when the TV reconnects (off by default)
+  .\Roomfill.ps1 suspend | resume     everything off on purpose, and back; healing leaves a suspended Roomfill alone
+  .\Roomfill.ps1 update [-Now]        look for a new release; it installs when nothing is playing, or at once
+  .\Roomfill.ps1 updates on | off     look for releases by itself (on by default)
   .\Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
 
 https://github.com/VladislavEkimtcov/roomfill  (MIT)
@@ -24,9 +27,9 @@ https://github.com/VladislavEkimtcov/roomfill  (MIT)
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "night", "boost", "wakefix", "setup-companion", "uninstall")]
+    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "night", "boost", "wakefix", "suspend", "resume", "update", "updates", "maintain", "setup-companion", "uninstall")]
     [string]$Command = "",
-    [Parameter(Position = 1)][string]$Value = "",      # night on|off, boost 0..6 (dB), wakefix on|off
+    [Parameter(Position = 1)][string]$Value = "",      # night on|off, boost 0..6 (dB), wakefix on|off, updates on|off
     [string]$Device = "",
     [ValidateSet("auto", "7.1", "5.1")][string]$Layout = "auto",
     [ValidateSet("ai", "dsp", "off", "")][string]$Mode = "",
@@ -38,6 +41,7 @@ param(
     [switch]$WakeFix,
     [switch]$RemoveEqualizerAPO,
     [switch]$Once,                # dashboard: print one frame and exit
+    [switch]$Now,                 # update: install at once, don't wait for silence
     [switch]$Quiet,               # mode/layout commands: print only the result line (used by the dashboard)
     [string]$Source = ""          # local folder with release assets (offline install / testing)
 )
@@ -1532,13 +1536,14 @@ function Set-RoomfillMode([string]$m) {
 Add-Type -Namespace Rf -Name K32 -MemberDefinition '[DllImport("kernel32.dll")] public static extern ulong GetTickCount64();' -ErrorAction SilentlyContinue
 function Show-Status {
     Step "Roomfill $Version status"
-    Say ("mode          : " + (Get-RoomfillMode))
+    Say ("mode          : " + (Get-RoomfillMode) + $(if (Test-Suspended) { "  (SUSPENDED: Roomfill.ps1 resume)" }))
     $keeper = Join-Path $Root "RoomfillKeeper.exe"
     if (Test-Path $keeper) { & $keeper --status | ForEach-Object { Say ("keeper        : " + $_) } } else { Say "keeper        : not installed" }
-    foreach ($t in "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") {
+    foreach ($t in "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop", "Roomfill Care") {
         $task = Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
         Say ("{0,-14}: {1}" -f $t.Replace("Roomfill ", "task "), $(if ($task) { $task.State } elseif ($t -eq "Roomfill Desktop") { "off (Roomfill.ps1 wakefix on)" } else { "not installed" }))
     }
+    $u = Get-UpdateState; if ($u.state) { Say ("updates       : $($u.state) $($u.version), looked $($u.checked)") }
     try {
         $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v3", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
         $v = $mmf.CreateViewAccessor(0, 256, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
@@ -1557,6 +1562,7 @@ function Show-Status {
 
 # ------------------------------------------------------------------------------------------ mode / layout switches (no admin)
 function Switch-Mode([string]$new) {
+    if ((Test-Suspended) -and $new -ne "off") { throw "Roomfill is suspended: Roomfill.ps1 resume" }
     $cur = Get-RoomfillMode
     if ($new -eq "toggle") { $new = if ($cur -eq "off") { "ai" } else { "off" } }
     if ($new -eq "ai" -and -not (Test-Path (Join-Path $Data "venv\Scripts\pythonw.exe"))) { $new = "dsp" }
@@ -1596,6 +1602,206 @@ function Set-Layout([string]$l) {
     if (-not ($txt -match '^layout=')) { $txt = @($txt) + "layout=$l" }
     [IO.File]::WriteAllLines($Conf, $txt)
     "layout -> $l (the keeper applies it within a few seconds)"
+}
+
+# ------------------------------------------------------------------------------------------ suspend, healing, updates (admin; the task "Roomfill Care" runs "maintain" as SYSTEM)
+$Tasks = "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop"
+$UpDir = Join-Path $Root "update"                         # under Program Files: what is staged here runs as SYSTEM, so only administrators may write it
+$Repo = "https://github.com/VladislavEkimtcov/roomfill/releases"
+function Test-Suspended { (Get-ConfValue "suspended" "0") -eq "1" }
+function Stop-Parts {
+    foreach ($t in $Tasks) { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue }
+    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+function Set-Suspended([bool]$on) {
+    if (-not (Test-Path $Conf)) { throw "not installed" }
+    if ($on) {
+        if (-not (Test-Suspended)) { Write-Conf @{ suspended = "1"; resume_mode = (Get-RoomfillMode) } }     # first, so nothing heals what is being switched off
+        $null = Set-RoomfillMode "off"
+        foreach ($t in $Tasks) { Disable-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null }
+        Stop-Parts
+        return "suspended (Roomfill.ps1 resume brings it back)"
+    }
+    $m = Get-ConfValue "resume_mode" "ai"
+    Write-Conf @{ suspended = "0" }
+    foreach ($t in $Tasks) { Enable-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue | Out-Null; Start-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue }
+    if ($m -notin "ai", "dsp", "off") { $m = "dsp" }
+    "resumed: " + (Switch-Mode $m)
+}
+
+function Write-Care([string]$s) {
+    New-Item -ItemType Directory -Force $UpDir | Out-Null
+    $l = Join-Path $UpDir "care.log"
+    if ((Test-Path $l) -and (Get-Item $l).Length -gt 256KB) { Move-Item $l "$l.1" -Force }
+    [IO.File]::AppendAllText($l, "$(Get-Date -Format s) $s`r`n")
+    if (-not $Quiet) { Say "  $s" }
+}
+function Get-UpdateState {
+    $h = @{ state = ""; version = ""; checked = ""; bad = "" }; $f = Join-Path $UpDir "state.txt"
+    if (Test-Path $f) { foreach ($l in Get-Content $f) { if ($l -match '^([a-z]+)=(.*)$') { $h[$Matches[1]] = $Matches[2] } } }
+    $h
+}
+function Set-UpdateState([hashtable]$set) {
+    New-Item -ItemType Directory -Force $UpDir | Out-Null
+    $h = Get-UpdateState; foreach ($k in $set.Keys) { $h[$k] = $set[$k] }
+    [IO.File]::WriteAllLines((Join-Path $UpDir "state.txt"), [string[]]($h.Keys | Sort-Object | ForEach-Object { "$_=$($h[$_])" }))
+}
+function ConvertTo-Version([string]$tag) { $v = $null; if ([Version]::TryParse(($tag.Trim() -replace '^v', ''), [ref]$v)) { $v } }
+function Test-Newer([string]$a, [string]$b) { $x = ConvertTo-Version $a; $y = ConvertTo-Version $b; [bool]($x -and $y -and $x -gt $y) }
+
+# The latest release's page redirects to its tag, so there is no API, no key and no rate limit.
+function Get-LatestTag {
+    $q = [Net.HttpWebRequest]::Create("$Repo/latest"); $q.Method = "HEAD"; $q.AllowAutoRedirect = $false; $q.UserAgent = "Roomfill"; $q.Timeout = 15000
+    $a = $q.GetResponse(); try { $to = $a.Headers["Location"] } finally { $a.Close() }
+    if ($to -match '/tag/(v?[0-9.]+)/?$') { $Matches[1] }
+}
+# A whole Roomfill.ps1 of exactly that version, not half a download or an error page. It pins everything else by SHA-256.
+function Test-Script([string]$file, [string]$ver) {
+    if (-not (Test-Path $file) -or (Get-Item $file).Length -lt 100KB) { return $false }
+    $tokens = $null; $errs = $null; $null = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errs)
+    if ($errs) { return $false }
+    [bool](Select-String -Path $file -Pattern ('^\$Version = "' + [regex]::Escape($ver) + '"') -Quiet)
+}
+function Find-Update {
+    $st = Get-UpdateState; $staged = Join-Path $UpDir "Roomfill.ps1"
+    $tag = if ($Source) { "v" + (Select-String -Path (Join-Path $Source "Roomfill.ps1") -Pattern '^\$Version = "([0-9.]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value } else { Get-LatestTag }
+    $at = Get-Date -Format s      # not $now: that is -Now, PowerShell ignores case
+    if (-not $tag) { return $false }
+    $ver = $tag -replace '^v', ''
+    if (-not (Test-Newer $ver $Version) -or ($ver -eq $st.bad -and -not $Now)) {
+        Remove-Item $staged -Force -ErrorAction SilentlyContinue
+        Set-UpdateState @{ checked = $at; state = $(if ($ver -eq $st.bad) { "failed" } else { "current" }); version = $ver }; return $false
+    }
+    if (-not (Test-Script $staged $ver)) {
+        $part = "$staged.download.ps1"; New-Item -ItemType Directory -Force $UpDir | Out-Null
+        try {
+            if ($Source) { Copy-Item (Join-Path $Source "Roomfill.ps1") $part -Force } else { Invoke-WebRequest -UseBasicParsing -UserAgent "Roomfill" -Uri "$Repo/download/$tag/Roomfill.ps1" -OutFile $part }
+            if (-not (Test-Script $part $ver)) { Write-Care "version ${ver}: the download is not a whole Roomfill.ps1, ignored"; return $false }
+            Move-Item $part $staged -Force
+        } finally { Remove-Item $part -Force -ErrorAction SilentlyContinue }
+        Write-Care "version $ver is ready (this is $Version)"
+    }
+    Set-UpdateState @{ checked = $at; state = "ready"; version = $ver }
+    $true
+}
+# Nothing audible for 10 s. An update can restart Windows Audio, and that must not hit a film.
+function Test-Silent {
+    for ($i = 0; $i -lt 6; $i++) {
+        try {
+            $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v3", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+            $v = $mmf.CreateViewAccessor(0, 256, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+            $busy = ([Rf.K32]::GetTickCount64() - $v.ReadUInt64(40)) -lt 2000 -and $v.ReadUInt32(28) -ne 3
+            $v.Dispose(); $mmf.Dispose()
+            if ($busy) { return $false }
+        } catch { return $true }                            # the plugin isn't loaded, so nothing needs a restart
+        Start-Sleep 2
+    }
+    $true
+}
+function Test-Healthy([string]$ver) {
+    if ((Get-Content (Join-Path $Data "version.txt") -ErrorAction SilentlyContinue | Select-Object -First 1) -ne $ver) { return "version.txt does not say $ver" }
+    foreach ($f in "RoomfillKeeper.exe", "RoomfillDash.exe") { if (-not (Test-Path (Join-Path $Root $f))) { return "$f is missing" } }
+    if (-not (Test-Suspended)) {
+        for ($i = 0; $i -lt 10 -and (Get-ScheduledTask -TaskName "Roomfill Keeper" -ErrorAction SilentlyContinue).State -ne "Running"; $i++) { Start-Sleep 1 }
+        if ((Get-ScheduledTask -TaskName "Roomfill Keeper" -ErrorAction SilentlyContinue).State -ne "Running") { return "the keeper does not run" }
+    }
+    ""
+}
+function Invoke-Repair([string]$script, [string]$from) {
+    $a = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $script, "repair")
+    if (-not (Test-Path (Join-Path $Root "roomfill_ai.py"))) { $a += "-NoAI" }
+    if (-not (Test-Path (Join-Path $Desktop "Roomfill.lnk"))) { $a += "-NoDesktop" }
+    if ($from) { $a += "-Source"; $a += $from }
+    $r = Invoke-Native "powershell.exe" $a
+    [IO.File]::WriteAllLines((Join-Path $UpDir "repair.log"), [string[]]$r.Out)
+    $r.Code
+}
+function Install-Update {
+    $st = Get-UpdateState; $ver = $st.version; $new = Join-Path $UpDir "Roomfill.ps1"; $prev = Join-Path $UpDir "previous"
+    if (-not (Test-Script $new $ver)) { Set-UpdateState @{ state = "current" }; return "nothing to install" }
+    # what is needed to go back, plugin included: its release asset may be gone from the cache
+    New-Item -ItemType Directory -Force $prev | Out-Null
+    Copy-Item (Join-Path $Root "Roomfill.ps1") $prev -Force
+    $eq = Get-EqDir; if ($eq) { Copy-Item (Join-Path $eq "VSTPlugins\Roomfill\Roomfill.dll") $prev -Force -ErrorAction SilentlyContinue }
+    Set-UpdateState @{ state = "applying" }; Write-Care "installing $ver"
+    $code = Invoke-Repair $new $Source
+    $why = if ($code -ne 0) { "repair ended with $code" } else { Test-Healthy $ver }
+    Remove-Item $new -Force -ErrorAction SilentlyContinue
+    if (-not $why) { Set-UpdateState @{ state = "current"; bad = "" }; Write-Care "$ver installed"; return "$ver installed" }
+    Write-Care "$ver did not come up ($why): going back to $Version (its output is in repair.log.failed)"
+    Copy-Item (Join-Path $UpDir "repair.log") (Join-Path $UpDir "repair.log.failed") -Force -ErrorAction SilentlyContinue
+    $code = Invoke-Repair (Join-Path $prev "Roomfill.ps1") $prev; $bad = Test-Healthy $Version
+    Set-UpdateState @{ state = "failed"; bad = $ver }
+    Write-Care $(if ($code -eq 0 -and -not $bad) { "back on $Version" } else { "going back had trouble too: $code $bad" })
+    "$ver did not work here; back on $Version"
+}
+
+# What is missing or switched off, as a list of words. Reads only, so the tests can ask it about made-up machines.
+function Get-Ailments($m) {
+    if ($m.Suspended) { return @() }
+    $l = @()
+    if ($m.Missing) { $l += "repair" }
+    elseif (-not $m.Keeper) { $l += "repair" }
+    elseif ($m.Keeper -eq "Disabled") { $l += "enable Roomfill Keeper" }
+    elseif ($m.Keeper -ne "Running") { $l += "start Roomfill Keeper" }
+    if ($m.Mode -eq "ai" -and $m.Ai -eq "Disabled") { $l += "enable Roomfill AI" }
+    if ($m.Mode -eq "ai" -and $m.HasAi -and -not $m.Ai -and $l -notcontains "repair") { $l += "repair" }
+    if ($m.WakeFix -and $m.Desk -eq "Disabled") { $l += "enable Roomfill Desktop" }
+    $l
+}
+function Get-Machine {
+    $eq = Get-EqDir; $need = @("RoomfillKeeper.exe", "RoomfillDash.exe") | ForEach-Object { Join-Path $Root $_ }
+    if ($eq -and (Get-RoomfillMode) -in "ai", "dsp") { $need += Join-Path $eq "VSTPlugins\Roomfill\Roomfill.dll" }
+    @{ Suspended = (Test-Suspended); Mode = (Get-RoomfillMode); WakeFix = ((Get-ConfValue "wakefix" "0") -eq "1"); HasAi = (Test-Path (Join-Path $Root "roomfill_ai.py"))
+       Missing = @($need | Where-Object { -not (Test-Path $_) -or (Get-Item $_).Length -eq 0 })
+       Keeper = "$((Get-ScheduledTask -TaskName 'Roomfill Keeper' -ErrorAction SilentlyContinue).State)"; Ai = "$((Get-ScheduledTask -TaskName 'Roomfill AI' -ErrorAction SilentlyContinue).State)"; Desk = "$((Get-ScheduledTask -TaskName 'Roomfill Desktop' -ErrorAction SilentlyContinue).State)" }
+}
+function Invoke-Care([bool]$look, [bool]$install) {
+    $one = New-Object Threading.Mutex($false, "Global\RoomfillCare")
+    try { $got = $one.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true }
+    if (-not $got) { return "already busy" }
+    try {
+        $st = Get-UpdateState
+        if ($st.state -eq "applying") { Write-Care "the last update was cut off: repairing"; Set-UpdateState @{ state = "current" }; $null = Invoke-Repair (Join-Path $Root "Roomfill.ps1") "" }
+        foreach ($a in Get-Ailments (Get-Machine)) {
+            if ($a -eq "repair") {
+                $last = [datetime]::MinValue; $null = [datetime]::TryParse($st.repaired, [ref]$last)
+                if (((Get-Date) - $last).TotalHours -lt 24) { continue }      # it didn't help before; once a day is enough
+                Set-UpdateState @{ repaired = (Get-Date -Format s) }; Write-Care "parts are missing: repairing"
+                Write-Care ("repair ended with " + (Invoke-Repair (Join-Path $Root "Roomfill.ps1") ""))
+            } else {
+                $verb, $t = $a -split ' ', 2; Write-Care $a
+                if ($verb -eq "enable") { Enable-ScheduledTask -TaskName $t | Out-Null }
+                Start-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+            }
+        }
+        if ((Get-ConfValue "updates" "on") -eq "off" -and -not $look) { if ($st.state -ne "off") { Set-UpdateState @{ state = "off" } }; return "updates are off" }
+        $last = [datetime]::MinValue; $null = [datetime]::TryParse($st.checked, [ref]$last)
+        $ready = $st.state -eq "ready"
+        if ($look -or $st.state -eq "off" -or ((Get-Date) - $last).TotalHours -ge 4) {
+            try { $ready = Find-Update } catch { if ($look) { throw }; $ready = $ready }      # offline: next time
+        }
+        if (-not $ready) { return "Roomfill $Version is up to date" }
+        if ($install -or (Test-Silent)) { return Install-Update }
+        "$((Get-UpdateState).version) is ready and installs when nothing plays (Roomfill.ps1 update -Now: at once)"
+    } finally { $one.ReleaseMutex(); $one.Dispose() }
+}
+function Set-CareTask {
+    $script = Join-Path $Root "Roomfill.ps1"; $arg = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`" maintain -Quiet"
+    $old = Get-ScheduledTask -TaskName "Roomfill Care" -ErrorAction SilentlyContinue
+    if ($old -and $old.Actions[0].Arguments -eq $arg) { if ($old.State -eq "Disabled") { Enable-ScheduledTask -TaskName "Roomfill Care" | Out-Null }; return }     # it may be the one running this
+    $boot = New-ScheduledTaskTrigger -AtStartup; $boot.Delay = "PT2M"
+    $trg = @($boot, (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 15)))
+    $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 8 -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName "Roomfill Care" -Action (New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg) -Trigger $trg -Settings $set `
+        -Principal (New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest) -Force | Out-Null
+}
+# A running program can be renamed but not overwritten: the old one keeps running, and the dashboard notices and starts the new one.
+function Set-Program([string]$new, [string]$dst) {
+    Get-ChildItem "$dst.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path $dst) { Move-Item $dst "$dst.old$(Get-Random)" -Force }
+    Move-Item $new $dst -Force
+    Get-ChildItem "$dst.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
 # ------------------------------------------------------------------------------------------ dashboard (RoomfillDash.exe, built at install)
@@ -1793,8 +1999,8 @@ namespace RoomfillDash
         }
 
         /// <summary>Windows' quick edit off: a click in the window would start selecting text, and the program stands still
-        /// until Esc. Marking still works from the window's menu (Edit, Mark).</summary>
-        public static int NoSelect(int mode) { return (mode & ~0x40) | 0x80; }
+        /// until Esc. Marking still works from the window's menu (Edit, Mark). 0x10: mouse events, for the buttons.</summary>
+        public static int NoSelect(int mode) { return (mode & ~0x40) | 0x90; }
         /// <summary>Applies it to this console. Returns the old mode for RestoreInput, or -1.</summary>
         public static int StopSelecting()
         {
@@ -1932,14 +2138,15 @@ namespace RoomfillDash
         public string Format = "", Accepts = "";
         public bool Hooked, HookKnown, Present, ApoOk = true;
         /// <summary>The background keeper is gone (it runs as SYSTEM in session 0; our own --status runs don't count).</summary>
-        public bool Down; DateTime nextLook = DateTime.MinValue; int missed; public int Looks;
+        public bool Down; public double DownFor; DateTime downSince; DateTime nextLook = DateTime.MinValue; int missed; public int Looks;
         void Look()
         {
             if (DateTime.Now < nextLook) return;
             nextLook = DateTime.Now.AddSeconds(3);
             bool found = false; int own = -1; try { if (proc != null) own = proc.Id; } catch { }
             foreach (var p in Process.GetProcessesByName("RoomfillKeeper")) { try { if (p.SessionId == 0 && p.Id != own) found = true; } catch { found = true; } finally { p.Dispose(); } }
-            Looks++; missed = found ? 0 : missed + 1; Down = missed >= 2;
+            Looks++; if (found || missed == 0) downSince = DateTime.Now;
+            missed = found ? 0 : missed + 1; Down = missed >= 2; DownFor = (DateTime.Now - downSince).TotalSeconds;
         }
         Process proc; DateTime next = DateTime.MinValue;
         public string Exe;
@@ -2014,6 +2221,30 @@ namespace RoomfillDash
     }
 
     public class Stage { public string Label, Text; public Col C; public Stage(string l, string t, Col c) { Label = l; Text = t; C = c; } }
+    /// <summary>What the care task last wrote about updates (update\state.txt).</summary>
+    public class UpdateInfo
+    {
+        public string State = "", Version = "";
+        public bool Ready { get { return State == "ready"; } }
+        public static UpdateInfo Parse(string text)
+        {
+            var u = new UpdateInfo();
+            foreach (string l in (text ?? "").Split('\n')) { int i = l.IndexOf('='); if (i <= 0) continue; string k = l.Substring(0, i).Trim(), v = l.Substring(i + 1).Trim(); if (k == "state") u.State = v; else if (k == "version") u.Version = v; }
+            return u;
+        }
+        public Seg Text(string installed)
+        {
+            switch (State)
+            {
+                case "ready": return new Seg(Version + " installs when nothing plays", Col.Green);
+                case "applying": return new Seg("installing " + Version + "...", Col.Yellow);
+                case "failed": return new Seg(Version + " didn't work here, " + installed + " kept", Col.Yellow);
+                case "off": return new Seg("updates off", Col.DarkGray);
+                case "current": return new Seg("up to date", Col.DarkGray);
+                default: return new Seg("", Col.DarkGray);
+            }
+        }
+    }
     public class Diag { public string Sev = "ok", Head = ""; public List<Seg> Notes = new List<Seg>(); public List<Stage> Stages = new List<Stage>(); }
 
     /// <summary>Everything one frame needs; filled from the machine (Gather) or by the self-test.</summary>
@@ -2022,6 +2253,8 @@ namespace RoomfillDash
         public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo(); public WebInfo Web;
         public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
         public bool AiInstalled;
+        public bool Suspended;          // Roomfill.ps1 suspend: everything is off on purpose
+        public UpdateInfo Update = new UpdateInfo();
         public double Night, Boost;     // tuning.txt, 0..1
         /// <summary>The running plugin was told about night mode / dialogue boost (an older one ignores them).</summary>
         public bool ExtrasReached { get { return Shm == null || !Shm.PluginFresh || (Math.Abs(Shm.Params[10] - Boost) < 0.02 && Math.Abs(Shm.Params[11] - Night) < 0.02); } }
@@ -2099,6 +2332,7 @@ namespace RoomfillDash
             Stage tv = tgtOn ? (paused ? new Stage("TV / BAR", "not in use", Col.DarkGray) : defElsewhere ? new Stage("TV / BAR", "not default", Col.Yellow) : new Stage("TV / BAR", "on", Col.Green)) : new Stage("TV / BAR", "off", Col.Red);
             d.Stages.AddRange(new[] { apps, mix, apo, rf, ai, tv });
 
+            if (c.Suspended) { d.Sev = "info"; d.Head = "SUSPENDED  Roomfill is switched off on purpose: Windows plays everything as it is.  [R] resume"; return d; }
             if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. " + (k.Down ? "" : "The keeper waits and restores surround when it is back."); }
             else if (paused) { d.Sev = "pause"; d.Head = "PAUSED   Windows plays to \"" + def.Name + "\", which Roomfill leaves alone. It carries on when the TV is the output again.  [O] switch back"; }
             else if (k.HookKnown && !k.Hooked) { d.Sev = "halt"; d.Head = "HALTED   the TV output is not hooked into the audio engine.  [R] repair"; }
@@ -2120,7 +2354,8 @@ namespace RoomfillDash
             else { d.Sev = "idle"; d.Head = "READY    nothing playing. " + (aiOn ? "Roomfill and the AI start" : "Roomfill starts") + " with the next sound."; }
             if ((c.Night > 0 || c.Boost > 0) && c.Mode != "off" && c.Mode != "hidden" && !c.ExtrasReached) d.Notes.Add(new Seg("night mode / voices are set but the plugin isn't using them: press the key again; if that doesn't help, [R] repair updates the plugin", Col.Yellow));
             if (live && pm == 1 && aiOn && (shm.Rate < 44000 || shm.Rate > 48100)) d.Notes.Add(new Seg("the TV output runs at " + shm.Rate + " Hz: the AI only works at 48000. Set 48000 Hz in Windows' sound settings", Col.Yellow));
-            if (k.Down) d.Notes.Add(new Seg("the keeper is not running: surround won't come back by itself after the TV was off.  [R] repair", Col.Yellow));
+            if (k.Down) d.Notes.Add(k.DownFor < 150 ? new Seg("the keeper stopped: Windows restarts it within a minute", Col.Yellow)
+                                                    : new Seg("the keeper is not running and didn't restart: surround won't come back by itself.  [R] repair", Col.Yellow));
             if (elsewhere.Count > 0 && !paused) d.Notes.Add(new Seg("also playing on other outputs: " + string.Join(", ", elsewhere.Select(s => s.Process + " -> " + s.Device).ToArray()), Col.DarkYellow));
             if (live && shm.LimiterDb < -3) d.Notes.Add(new Seg(string.Format(CultureInfo.InvariantCulture, "limiter working hard ({0:0.0} dB): turn the source down a little", shm.LimiterDb), Col.Yellow));
             return d;
@@ -2402,7 +2637,13 @@ namespace RoomfillDash
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
             bool webOn = c.Web != null && c.Web.Running;
-            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "R", "repair" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            f.NL();
+            f.W(" CARE   ", Col.DarkGray);
+            f.W("[R]", Col.Cyan); f.W(c.Suspended ? " resume  " : " repair  ");
+            if (!c.Suspended) { f.W("[S]", Col.Cyan); f.W(" suspend  "); }
+            if (c.Update.Ready) { f.W("[U]", Col.Cyan); f.W(" update now  "); }
+            var ut = c.Update.Text(c.Installed); f.W(ut.T, ut.C);
             f.NL();
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
@@ -3087,6 +3328,8 @@ namespace RoomfillDash
             try { c.Au = Audio.Take(device); } catch { c.Au = null; }
             c.Night = Tuning("Night"); c.Boost = Tuning("Boost");
             c.Mode = ModeNow(eq); c.Layout = Conf("layout", "auto");
+            c.Suspended = Conf("suspended", "0") == "1";
+            try { c.Update = UpdateInfo.Parse(File.ReadAllText(Path.Combine(Root, @"update\state.txt"))); } catch { }
             c.AiInstalled = File.Exists(Path.Combine(Data, @"venv\Scripts\pythonw.exe"));
             try { c.Installed = File.ReadAllText(Path.Combine(Data, "version.txt")).Trim(); } catch { }
             if (c.Version.Length == 0) c.Version = c.Installed;      // started from the desktop shortcut
@@ -3128,6 +3371,26 @@ namespace RoomfillDash
         static CtrlHandler onClose;                     // kept here so it isn't collected
         [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(CtrlHandler h, bool add);
 
+        /// <summary>Draws the frame with the button under the pointer lit. top: the buffer row of its first line.</summary>
+        static Hit Draw(List<List<Seg>> frame, int W, bool vt, List<Hit> hits, ConsoleInput input, out int top)
+        {
+            top = 0; if (vt) try { top = drawnTop >= 0 ? drawnTop : Console.WindowTop; } catch { }
+            Hit h = Hits.At(hits, input.X, input.Y - top); var f = Hits.Light(frame, h);
+            if (vt) Screen.Vt(f, W); else Screen.Plain(f, W, true, true);
+            if (vt) try { top = drawnTop = Console.CursorTop - frame.Count; } catch { }       // where it really went: a small window scrolls
+            return h;
+        }
+        static int drawnTop = -1;
+
+        static DateTime Built(string exe) { try { var i = new FileInfo(exe); return i.Exists && i.Length > 0 ? i.LastWriteTimeUtc : DateTime.MinValue; } catch { return DateTime.MinValue; } }
+
+        /// <summary>repair, suspend, resume and update change scheduled tasks, so Windows asks for an administrator.</summary>
+        static string Elevated(string cmd, string what)
+        {
+            try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" " + cmd) { UseShellExecute = true, Verb = "runas" }); return what + " started in an admin window"; }
+            catch (Exception e) { return what + " not started: " + e.Message; }
+        }
+
         static int Live()
         {
             keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
@@ -3136,7 +3399,7 @@ namespace RoomfillDash
             try { Console.Title = "Roomfill"; } catch { }
             try
             {
-                int ww = Math.Min(108, Console.LargestWindowWidth), wh = Math.Min(46, Console.LargestWindowHeight);
+                int ww = Math.Min(108, Console.LargestWindowWidth), wh = Math.Min(47, Console.LargestWindowHeight);
                 if (Console.WindowWidth < ww || Console.WindowHeight < wh)
                 {
                     Console.SetBufferSize(Math.Max(Console.BufferWidth, ww), Math.Max(Console.BufferHeight, wh));
@@ -3148,7 +3411,8 @@ namespace RoomfillDash
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
             bool qrView = false, testView = false, roomView = false, dlgView = false, abView = false, pickingWrong = false;
-            var tap = new DialogueTap();
+            var tap = new DialogueTap(); var input = new ConsoleInput(); bool restart = false; DateTime seen = DateTime.MinValue;
+            string self = System.Reflection.Assembly.GetExecutingAssembly().Location; DateTime built = Built(self), look = DateTime.MinValue;
             int pickIdx = 0;
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data);
@@ -3173,8 +3437,15 @@ namespace RoomfillDash
                 while (true)
                 {
                     int W = 100; try { W = Math.Max(80, Math.Min(118, Console.WindowWidth - 1)); } catch { }
-                    if (W != lastW) { Console.Clear(); lastW = W; }
-                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 44 : 43))); } catch { }
+                    if (DateTime.Now > look)
+                    {
+                        // an update or repair put a new dashboard in this one's place: carry on as that one
+                        look = DateTime.Now.AddSeconds(3); DateTime b = Built(self);
+                        if (b != DateTime.MinValue && b == seen && b != built && job == null && TestLock().Length == 0) { restart = true; if (web != null && web.Running) forceWeb = true; return 0; }
+                        seen = b;
+                    }
+                    if (W != lastW) { drawnTop = -1; Console.Clear(); lastW = W; }
+                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 45 : 44))); } catch { }
                     string done = JobDone(); if (done != null) { msg = done; msgUntil = DateTime.Now.AddSeconds(6); }
                     if (job == null && DateTime.Now > msgUntil) msg = "";
                     var c = Gather();
@@ -3199,7 +3470,7 @@ namespace RoomfillDash
                         while ((cmd = web.Router.DequeueCommand()) != null)
                         {
                             msgUntil = DateTime.Now.AddSeconds(6);
-                            string heldCmd = TestLock();
+                            string heldCmd = c.Suspended && cmd.Item1 != "output_tv" ? "phone: Roomfill is suspended" : TestLock();
                             if (heldCmd.Length > 0) { msg = heldCmd; continue; }
                             switch (cmd.Item1)
                             {
@@ -3235,10 +3506,18 @@ namespace RoomfillDash
                               : dlgView ? DialogueView.Build(c, tap.Snapshot(DialogueView.Columns(W)), vt, showMsg, W)
                               : dash.Build(c, showMsg, W, maxEv);
                     frames++;
-                    if (vt) Screen.Vt(frame, W); else Screen.Plain(frame, W, true, true);
+                    var hits = Hits.Find(frame, W, testView && !qrView ? "C" : "");
+                    int top; Hit over = Draw(frame, W, vt, hits, input, out top);
                     var until = DateTime.Now.AddMilliseconds(dlgView && !qrView ? 100 : 250);
                     ConsoleKeyInfo? key = null;
-                    while (DateTime.Now < until) { if (Console.KeyAvailable) { key = Console.ReadKey(true); break; } Thread.Sleep(20); }
+                    while (DateTime.Now < until)
+                    {
+                        if (!input.Read()) { Thread.Sleep(20); continue; }
+                        if (input.Key != null) { key = input.Key; break; }
+                        Hit now = Hits.At(hits, input.X, input.Y - top);
+                        if (input.Click && now != null) { key = now.Key; break; }
+                        if (now != over) over = Draw(frame, W, vt, hits, input, out top);
+                    }
                     if (key == null) continue;
                     char ch = char.ToLowerInvariant(key.Value.KeyChar);
                     if (qrView)
@@ -3406,8 +3685,9 @@ namespace RoomfillDash
                     }
                     if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
                     msgUntil = DateTime.Now.AddSeconds(6);
-                    if ("12 alorcnv".IndexOf(ch) >= 0)
+                    if ("12 alorcnvsu".IndexOf(ch) >= 0)
                     {
+                        if (c.Suspended && "12 alnv".IndexOf(ch) >= 0) { msg = "Roomfill is suspended: [R] resume"; continue; }
                         string held = TestLock();
                         if (held.Length > 0) { msg = held; continue; }
                     }
@@ -3441,9 +3721,10 @@ namespace RoomfillDash
                         case 'e': try { Process.Start("notepad.exe", "\"" + Path.Combine(Data, "tuning.txt") + "\""); msg = "tuning.txt opened: changes apply on the next mode switch"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
                         case 'g': try { Process.Start("explorer.exe", "\"" + Path.Combine(Data, "logs") + "\""); msg = "log folder opened"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
                         case 'r':
-                            try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" repair") { UseShellExecute = true, Verb = "runas" }); msg = "repair started in an admin window"; }
-                            catch (Exception e) { msg = "repair not started: " + e.Message; }
+                            msg = c.Suspended ? Elevated("resume", "resume") : Elevated("repair", "repair");
                             break;
+                        case 's': msg = c.Suspended ? "already suspended: [R] resume" : Elevated("suspend", "suspend"); break;
+                        case 'u': msg = c.Update.Ready ? Elevated("update -Now", "update") : "no update waiting"; break;
                     }
                 }
             }
@@ -3456,6 +3737,12 @@ namespace RoomfillDash
                 StopWeb();
                 Console.CursorVisible = true; Audio.RestoreInput(oldInput);
                 if (vt) Console.Out.Write("\x1b[0m");
+                if (restart)
+                {
+                    Console.Clear();
+                    try { Process.Start(new ProcessStartInfo(self, "--script \"" + Script + "\"" + (forceWeb ? " --companion" : "")) { UseShellExecute = false }); }
+                    catch (Exception e) { Console.WriteLine("Roomfill was updated; please open it again (" + e.Message + ")"); }
+                }
                 Console.WriteLine();
                 if (stats) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "dashboard: {0} frames in {1:0.0} s, CPU {2:0.00} s ({3:0.0}% of one core)",
                     frames, clock.Elapsed.TotalSeconds, Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds, 100 * Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds / clock.Elapsed.TotalSeconds));
@@ -3482,7 +3769,7 @@ namespace RoomfillDash
         static Session S(string p, bool active = true, bool onTarget = true, string dev = "INSIGNIA-TV") { return new Session { Process = p, Pid = p.Length, Active = active, Peak = .3f, Device = dev, OnTarget = onTarget }; }
         static KeeperInfo K(string format = "5.1 (0x60F) 48000 Hz", bool present = true, bool hooked = true) { return new KeeperInfo { Format = format, Accepts = "5.1", Present = present, Hooked = hooked, HookKnown = true }; }
 
-        class Case { public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
+        class Case { public bool Suspended; public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
 
         public static int Run()
         {
@@ -3490,7 +3777,9 @@ namespace RoomfillDash
             var hot = Shm(); hot.LimiterDb = -6.5f;
             var cases = new List<Case> {
                 new Case { N = "TV off", K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^STOPPED", StageLabel = "TV / BAR", StageText = "off" },
-                new Case { N = "TV off, keeper dead", K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true }, Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = @"^STOPPED .*unplugged\. *$", Note = "keeper is not running", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "TV off, keeper dead", K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true, DownFor = 200 }, Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = @"^STOPPED .*unplugged\. *$", Note = "keeper is not running", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "keeper just stopped", K = new KeeperInfo { HookKnown = true, Hooked = true, Present = true, Format = "5.1 (0x60F) 48000 Hz", Down = true, DownFor = 20 }, Shm = Shm(3, 3), Au = Au(Tv, Tv), Head = "^READY", Note = "restarts it within a minute", StageLabel = "TV / BAR", StageText = "on" },
+                new Case { N = "suspended on purpose", Suspended = true, K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true, DownFor = 9999 }, Mode = "off", Au = Au(Tv, Tv, S("vlc")), Head = @"^SUSPENDED .*\[R\] resume$", StageLabel = "TV / BAR", StageText = "on" },
                 new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^PAUSED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not in use", Shows = @"PAUSED  \d" },
                 new Case { N = "headphones default, vlc still on the TV", K = K(), Shm = Shm(1, 1), Au = Au(Ep("bt", "Headphones"), Tv, S("vlc"), S("chrome", true, false, "Headphones")), Head = "^UPMIXING +stereo from vlc", Note = "chrome -> Headphones", StageLabel = "TV / BAR", StageText = "not default" },
                 new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
@@ -3516,7 +3805,7 @@ namespace RoomfillDash
             int fail = 0;
             foreach (var t in cases)
             {
-                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
+                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Suspended = t.Suspended, Update = new UpdateInfo { State = "ready", Version = "10.20.30" }, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
                 var d = Dashboard.Diagnose(c);
                 bool ok = Regex.IsMatch(d.Head, t.Head);
                 var st = d.Stages.FirstOrDefault(s => s.Label == t.StageLabel);
@@ -3566,7 +3855,7 @@ namespace RoomfillDash
             cc.Web = wi;
             int wDash = new Dashboard().Build(cc, "", 104, 5).Count(l => Fb.Len(l) > 104);
             int wQr = Dashboard.BuildQrModal(wi, "", 104).Count(l => Fb.Len(l) > 104);
-            bool qe = Audio.NoSelect(0x1F7) == 0x1B7 && Audio.NoSelect(0) == 0x80 && Audio.NoSelect(0x1B7) == 0x1B7;
+            bool qe = Audio.NoSelect(0x1F7) == 0x1B7 && Audio.NoSelect(0) == 0x90 && Audio.NoSelect(0x1B7) == 0x1B7;
             Console.WriteLine((qe ? "PASS  " : "FAIL  ") + "a click in the window can't freeze it (quick edit off)"); if (!qe) fail++;
             Console.WriteLine((wDash == 0 ? "PASS  " : "FAIL  ") + "companion line fits 104 cols");
             Console.WriteLine((wQr == 0 ? "PASS  " : "FAIL  ") + "QR modal fits 104 cols");
@@ -3599,8 +3888,8 @@ namespace RoomfillDash
             fail += DialogueSelfTest.Run();
             fail += AbSelfTest.Run();
             // every screen, at three widths: nothing too wide, and only characters the default console font has
-            var glyphs = new HashSet<char>(); int abWide = 0;
-            Action<List<List<Seg>>> look = delegate(List<List<Seg>> fr) { foreach (var l in fr) foreach (var g in l) foreach (char x in g.T) if (x > 126) glyphs.Add(x); };
+            var shown = new List<List<List<Seg>>>(); var glyphs = new HashSet<char>(); int abWide = 0;
+            Action<List<List<Seg>>> look = delegate(List<List<Seg>> fr) { foreach (var l in fr) foreach (var g in l) foreach (char x in g.T) if (x > 126) glyphs.Add(x); if (shown != null) shown.Add(fr); };
             foreach (int w in new[] { 80, 104, 118 }) foreach (var s in AbSelfTest.Samples()) { var fr = AbView.Build(s, "", w); look(fr); if (w > 80) abWide += fr.Count(l => Fb.Len(l) > w); }
             Console.WriteLine((abWide == 0 ? "PASS  " : "FAIL  ") + "blind A/B views fit"); if (abWide != 0) fail++;
             foreach (var t in cases) for (int k = 0; k < 3; k++) look(dash.Build(new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, AiInstalled = true, Web = wi, Night = t.Night, Boost = t.Boost }, "", 104, 5));
@@ -3610,6 +3899,9 @@ namespace RoomfillDash
             string odd = new string(glyphs.Where(x => Glyph.InConsolas.IndexOf(x) < 0).ToArray());
             Console.WriteLine((odd.Length == 0 && glyphs.Count > 10 ? "PASS  " : "FAIL  ") + "all screens use characters Consolas has (" + glyphs.Count + " kinds)" + string.Concat(odd.Select(x => " U+" + ((int)x).ToString("X4")).ToArray()));
             if (odd.Length != 0 || glyphs.Count <= 10) fail++;
+            fail += MouseSelfTest.Run(shown);
+            var ui = UpdateInfo.Parse("state=ready\r\nversion=1.2.3\r\n"); bool uk = ui.Ready && ui.Version == "1.2.3" && !UpdateInfo.Parse("").Ready && UpdateInfo.Parse(null).State == "" && UpdateInfo.Parse("state=failed\nversion=2").Text("1").T.Contains("1 kept");
+            Console.WriteLine((uk ? "PASS  " : "FAIL  ") + "update state is read"); if (!uk) fail++;
             // dialogue view: what it says in each situation, and that it fits
             var dlOff = Shm(1, 3); var dlDead = Shm(1, 1); dlDead.SideFresh = false;
             var dlMask = new DialogueSnapshot { AnyMask = true };
@@ -10743,6 +11035,155 @@ namespace RoomfillDash
     }
 }
 '@
+$MouseCs = @'
+// Roomfill dashboard, mouse: every "[X] label" on the screen is a button. They are found in the finished frame, so a screen
+// gets them by naming its keys, which it does anyway. A click is turned into that key: there is one way to do each thing.
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace RoomfillDash
+{
+    public class Hit { public int Row, X0, X1; public ConsoleKeyInfo Key; public string Text; }      // X1: first column after it
+
+    public static class Hits
+    {
+        // "4:SL" is how the speaker test numbers its choices
+        static readonly Regex key = new Regex(@"\[(Space|Enter|Esc|[A-Z0-9])\]|(?<=\s)([1-9]):(?:FL|FR|C|LFE|SL|SR|BL|BR)(?=\s)");
+
+        /// <summary>skip: letters that are not keys on this screen (the speaker test draws its speakers as [C]).</summary>
+        public static List<Hit> Find(List<List<Seg>> frame, int W, string skip = "")
+        {
+            var l = new List<Hit>();
+            for (int row = 0; row < frame.Count; row++)
+            {
+                var sb = new StringBuilder(); foreach (var s in frame[row]) sb.Append(s.T);
+                string t = sb.Length > W ? sb.ToString(0, W) : sb.ToString();
+                foreach (Match m in key.Matches(t))
+                {
+                    string k = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+                    if (k.Length == 1 && skip.IndexOf(k[0]) >= 0) continue;
+                    int end = m.Index + m.Length;
+                    if (m.Groups[1].Success && end < t.Length && t[end] == ' ')
+                    {
+                        int e = end;
+                        while (e < t.Length && "[],;:.()|\u2502".IndexOf(t[e]) < 0 && !(t[e] == ' ' && e + 1 < t.Length && t[e + 1] == ' ')) e++;
+                        while (e > end && t[e - 1] == ' ') e--;
+                        end = e;
+                    }
+                    l.Add(new Hit { Row = row, X0 = m.Index, X1 = end, Key = KeyFor(k), Text = t.Substring(m.Index, end - m.Index) });
+                }
+            }
+            return l;
+        }
+
+        public static Hit At(List<Hit> hits, int x, int row) { return hits.FirstOrDefault(h => h.Row == row && x >= h.X0 && x < h.X1); }
+
+        public static ConsoleKeyInfo KeyFor(string k)
+        {
+            if (k == "Space") return new ConsoleKeyInfo(' ', ConsoleKey.Spacebar, false, false, false);
+            if (k == "Enter") return new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            if (k == "Esc") return new ConsoleKeyInfo((char)27, ConsoleKey.Escape, false, false, false);
+            return new ConsoleKeyInfo(char.ToLowerInvariant(k[0]), (ConsoleKey)k[0], false, false, false);      // A-Z and 0-9 have their own codes
+        }
+
+        /// <summary>The frame with one button lit. The other lines are shared with the original.</summary>
+        public static List<List<Seg>> Light(List<List<Seg>> frame, Hit h)
+        {
+            if (h == null || h.Row >= frame.Count) return frame;
+            var line = new List<Seg>(); int at = 0;
+            foreach (var s in frame[h.Row])
+            {
+                int a = Math.Max(0, Math.Min(s.T.Length, h.X0 - at)), b = Math.Max(a, Math.Min(s.T.Length, h.X1 - at));
+                if (a > 0) line.Add(Part(s, s.T.Substring(0, a), false));
+                if (b > a) line.Add(Part(s, s.T.Substring(a, b - a), true));
+                if (b < s.T.Length) line.Add(Part(s, s.T.Substring(b), false));
+                at += s.T.Length;
+            }
+            var f = new List<List<Seg>>(frame); f[h.Row] = line; return f;
+        }
+        static Seg Part(Seg s, string t, bool lit) { s.T = t; if (lit) { s.C = Col.UpOn; s.Fg = 0x000001; s.Bg = 0x61D6D6 + 1; } return s; }
+    }
+
+    /// <summary>Keys and mouse from the console's one input queue. Console.ReadKey throws the mouse away.</summary>
+    public class ConsoleInput
+    {
+        public ConsoleKeyInfo? Key; public bool Click, Moved; public int X = -1, Y = -1;
+        int buttons;
+
+        /// <summary>Takes one event. False: nothing waiting, or nothing for us.</summary>
+        public bool Read()
+        {
+            Key = null; Click = Moved = false;
+            IntPtr h = GetStdHandle(-10); int n;
+            if (!GetNumberOfConsoleInputEvents(h, out n) || n == 0) return false;
+            INPUT_RECORD r; if (!ReadConsoleInputW(h, out r, 1, out n) || n == 0) return false;
+            return Take(r);
+        }
+        public bool Take(INPUT_RECORD r)
+        {
+            Key = null; Click = Moved = false;
+            if (r.Type == 1)
+            {
+                if (r.Down == 0 || (r.Vk >= 16 && r.Vk <= 18) || r.Vk == 20 || r.Vk == 144 || r.Vk == 145 || r.Vk == 91 || r.Vk == 92) return false;
+                Key = new ConsoleKeyInfo(r.Ch, (ConsoleKey)r.Vk, (r.KeyState & 0x10) != 0, (r.KeyState & 3) != 0, (r.KeyState & 0xC) != 0);
+                return true;
+            }
+            if (r.Type != 2) return false;
+            int was = buttons; if (r.Flags <= 2) buttons = r.Buttons;                 // 4 and 8 are the wheels
+            if (r.Flags > 2) return false;
+            Moved = r.MX != X || r.MY != Y; X = r.MX; Y = r.MY;
+            Click = r.Flags == 0 && (r.Buttons & 1) != 0 && (was & 1) == 0;           // a double click is one click: most keys are toggles
+            return Moved || Click;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 20)]
+        public struct INPUT_RECORD
+        {
+            [FieldOffset(0)] public ushort Type;
+            [FieldOffset(4)] public int Down; [FieldOffset(10)] public ushort Vk; [FieldOffset(14)] public char Ch; [FieldOffset(16)] public int KeyState;
+            [FieldOffset(4)] public short MX; [FieldOffset(6)] public short MY; [FieldOffset(8)] public int Buttons; [FieldOffset(16)] public int Flags;
+        }
+        [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
+        [DllImport("kernel32.dll")] static extern bool GetNumberOfConsoleInputEvents(IntPtr h, out int n);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool ReadConsoleInputW(IntPtr h, out INPUT_RECORD r, int len, out int read);
+    }
+
+    public static class MouseSelfTest
+    {
+        static List<List<Seg>> F(params string[] lines) { return lines.Select(l => new List<Seg> { new Seg(l.Substring(0, l.Length / 2), Col.Gray), new Seg(l.Substring(l.Length / 2), Col.Cyan) }).ToList(); }
+        static string All(List<List<Seg>> f, string skip = "") { return string.Join("|", Hits.Find(f, 104, skip).Select(h => h.Text).ToArray()); }
+
+        public static int Run(List<List<List<Seg>>> screens)
+        {
+            int fail = 0; Action<string, bool> check = delegate(string n, bool ok) { Console.WriteLine((ok ? "PASS  " : "FAIL  ") + "mouse: " + n); if (!ok) fail++; };
+            check("a key row", All(F(" MODES  [1] surround upmix  [2] original stereo  [Space] switch  [A] AI on/off")) == "[1] surround upmix|[2] original stereo|[Space] switch|[A] AI on/off");
+            check("keys sharing a label", All(F(" [F] add/fix firewall + ACL   [Esc]/[P]/[Q] back")) == "[F] add/fix firewall + ACL|[Esc]|[P]|[Q] back");
+            check("keys inside a sentence", All(F("not running: [R] repair, or [A] to stop asking", "firewall blocked ([F] fix)")) == "[R] repair|[A] to stop asking|[F] fix");
+            check("not every bracket is a key", All(F("[hooked] x [LFE] [FL:ok] [Left/Right or 1-7] a[i]")) == "" && All(F(" [C] [R] repeat"), "C") == "[R] repeat");
+            check("numbered speakers", All(F("   1:FL   2:C  09:46:50 ")) == "1:FL|2:C");
+            var row = F(" TOOLS  [L] stereo  [O] TV"); var hs = Hits.Find(row, 104); Hit o = Hits.At(hs, 21, 0);
+            check("where a click lands", Hits.At(hs, 7, 0) == null && Hits.At(hs, 8, 0).Key.KeyChar == 'l' && Hits.At(hs, 17, 0).Key.KeyChar == 'l' && Hits.At(hs, 18, 0) == null && o != null && o.Key.KeyChar == 'o' && Hits.At(hs, 21, 1) == null);
+            var lit = Hits.Light(row, o);
+            check("lighting a button changes no text", string.Concat(lit[0].Select(s => s.T).ToArray()) == string.Concat(row[0].Select(s => s.T).ToArray()) && string.Concat(lit[0].Where(s => s.Bg != 0).Select(s => s.T).ToArray()) == "[O] TV" && row[0].All(s => s.Bg == 0));
+            check("keys as the keyboard sends them", Hits.KeyFor("Esc").Key == ConsoleKey.Escape && Hits.KeyFor("Enter").Key == ConsoleKey.Enter && Hits.KeyFor("Space").KeyChar == ' ' && Hits.KeyFor("1").Key == ConsoleKey.D1 && Hits.KeyFor("B").Key == ConsoleKey.B && Hits.KeyFor("B").KeyChar == 'b');
+            var i = new ConsoleInput(); Func<int, int, int, int, bool> m = delegate(int x, int y, int b, int fl) { var r = new ConsoleInput.INPUT_RECORD { Type = 2 }; r.MX = (short)x; r.MY = (short)y; r.Buttons = b; r.Flags = fl; return i.Take(r); };
+            bool down = m(5, 6, 1, 0) && i.Click && i.X == 5 && i.Y == 6, held = m(6, 6, 1, 1) && !i.Click, up = !(m(6, 6, 0, 0) && i.Click), twice = !(m(6, 6, 1, 2) && i.Click); m(6, 6, 0, 0);
+            bool right = !(m(6, 6, 2, 0) && i.Click), wheel = !m(6, 6, 0x780000, 4); m(6, 6, 0, 0);
+            check("one press is one click", down && held && up && twice && right && wheel && m(6, 6, 1, 0) && i.Click);
+            var kr = new ConsoleInput.INPUT_RECORD { Type = 1 }; kr.Vk = 65; kr.Ch = 'a'; kr.KeyState = 0; bool rel = !i.Take(kr); kr.Down = 1; bool prs = i.Take(kr) && i.Key.Value.KeyChar == 'a' && i.Key.Value.Key == ConsoleKey.A; kr.Vk = 16; bool shift = !i.Take(kr);
+            check("typed keys still arrive, once", rel && prs && shift);
+            check("the mouse is on and marking off", Audio.NoSelect(0x1F7) == 0x1B7 && (Audio.NoSelect(0) & 0x10) != 0);
+            int none = screens.Count(s => Hits.Find(s, 104).Count == 0);
+            check("every screen has something to click (" + screens.Count + ")", none == 0 && screens.Count > 5);
+            return fail;
+        }
+    }
+}
+'@
 function Show-Dashboard {
     $exe = Join-Path $Root "RoomfillDash.exe"
     if (-not (Test-Path $exe)) { Warn "the dashboard is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
@@ -10759,7 +11200,7 @@ if ($Command -in "ai", "dsp", "off", "toggle") { $m = Switch-Mode $Command; if (
 if ($Command -in "night", "boost") { $m = Set-Extra $Command $Value; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
 if ($Command -in "surround", "stereo") { $m = Set-Layout $(if ($Command -eq "stereo") { "stereo" } else { "auto" }); if ($Quiet) { return $m }; Say $m Green; Start-Sleep 4; Show-Status; return }
 
-if ($Command -eq "wakefix" -and $Value -notin "on", "off") { throw "wakefix on or wakefix off" }
+if ($Command -in "wakefix", "updates" -and $Value -notin "on", "off") { throw "$Command on or $Command off" }
 
 # ------------------------------------------------------------------------------------------ elevate
 if (-not (Test-Admin)) {
@@ -10773,6 +11214,11 @@ if (-not (Test-Admin)) {
     $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
     exit $p.ExitCode
 }
+
+if ($Command -in "suspend", "resume") { $m = Set-Suspended ($Command -eq "suspend"); if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
+if ($Command -eq "updates") { Write-Conf @{ updates = $Value }; Set-UpdateState @{ state = $(if ($Value -eq "off") { "off" } else { "" }); checked = "" }; $m = "updates $Value"; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
+if ($Command -eq "update") { $m = Invoke-Care $true ([bool]$Now); if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
+if ($Command -eq "maintain") { $null = Invoke-Care $false $false; return }
 
 # ------------------------------------------------------------------------------------------ desktop fix after the TV reconnects (admin; opt-in)
 $DeskCs = @'
@@ -11158,7 +11604,7 @@ if ($Command -eq "setup-companion") {
 # ------------------------------------------------------------------------------------------ uninstall
 if ($Command -eq "uninstall") {
     Step "Uninstalling Roomfill"
-    foreach ($t in "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
+    foreach ($t in "Roomfill Care", "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
     Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $keeper = Join-Path $Root "RoomfillKeeper.exe"
     if (Test-Path $keeper) { (Invoke-Native $keeper @("--unhook")).Out | ForEach-Object { Say "  $_" } }
@@ -11185,6 +11631,8 @@ if ($Command -eq "uninstall") {
 
 # ------------------------------------------------------------------------------------------ install / repair
 Step "Roomfill $Version"
+$again = Test-Path (Join-Path $Data "version.txt")           # a repair or update: keep what the user chose
+$modeBefore = Get-RoomfillMode; $suspended = Test-Suspended
 New-Item -ItemType Directory -Force $Root, $Data, (Join-Path $Data "logs"), (Join-Path $Data "models") | Out-Null
 & icacls (Join-Path $Data "logs") /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
 if (-not (Test-Path $Conf)) { Write-Conf @{} }
@@ -11196,7 +11644,7 @@ Step "1/7 Output device"
 $name = Select-Device
 $found = @(Get-Endpoints | Where-Object { $_.Name -and $_.Name.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
 if ($found.Count -eq 0) { throw "no audio output named like '$name'" }
-Write-Conf @{ device = $name; layout = $Layout }
+Write-Conf $(if ($again -and -not $PSBoundParameters.ContainsKey("Layout")) { @{ device = $name } } else { @{ device = $name; layout = $Layout } })
 Ok ("${name}: " + ($found | ForEach-Object { $_.Guid + $(if ($_.Active) { " (active)" } else { "" }) }) -join ", ")
 
 Step "2/7 Equalizer APO (the audio-engine hook)"
@@ -11244,10 +11692,12 @@ $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw ".NET Framework 4 compiler not found: $csc" }
 $ks = Join-Path $Root "Keeper.cs"; $kexe = Join-Path $Root "RoomfillKeeper.exe"
 [IO.File]::WriteAllText($ks, $KeeperCs, [Text.Encoding]::UTF8)
+$built = Join-Path $Root "build"; New-Item -ItemType Directory -Force $built | Out-Null      # built aside, so a failed build leaves the running one alone
+$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$built\RoomfillKeeper.exe", "/r:System.ServiceProcess.dll", $ks)
+if ($r.Code -ne 0) { throw "keeper build failed:`n$($r.Out -join "`n")" }
 Stop-ScheduledTask -TaskName "Roomfill Keeper" -ErrorAction SilentlyContinue
 Get-Process RoomfillKeeper -ErrorAction SilentlyContinue | Stop-Process -Force
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$kexe", "/r:System.ServiceProcess.dll", $ks)
-if ($r.Code -ne 0) { throw "keeper build failed:`n$($r.Out -join "`n")" }
+Set-Program "$built\RoomfillKeeper.exe" $kexe
 $act = New-ScheduledTaskAction -Execute $kexe
 # the task's own "restart on failure" only covers a failed start, not a crash: the second trigger looks every minute
 # and does nothing while the keeper runs (IgnoreNew)
@@ -11265,9 +11715,10 @@ if (Test-Path "$pdll.new") {
     }
     if (Test-Path "$pdll.new") { Warn "plugin update pending: it loads after the next reboot" } else { Ok "plugin updated" }
 }
-Start-ScheduledTask -TaskName "Roomfill Keeper"
-Ok "keeper running as SYSTEM"
-$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $sts = Join-Path $Root "SpeakerTest.cs"; $rps = Join-Path $Root "RoomProbe.cs"; $dvs = Join-Path $Root "Dialogue.cs"; $abs = Join-Path $Root "AbTest.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
+if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Keeper" | Out-Null; Ok "keeper installed, not started: Roomfill is suspended" }
+else { Start-ScheduledTask -TaskName "Roomfill Keeper"; Ok "keeper running as SYSTEM" }
+Set-CareTask; Ok "care task: heals and updates (Roomfill.ps1 updates off keeps the healing only)"
+$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $sts = Join-Path $Root "SpeakerTest.cs"; $rps = Join-Path $Root "RoomProbe.cs"; $dvs = Join-Path $Root "Dialogue.cs"; $abs = Join-Path $Root "AbTest.cs"; $mos = Join-Path $Root "Mouse.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
 [IO.File]::WriteAllText($ds, $DashCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($qs, $QrCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($ws, $WebCs, [Text.Encoding]::UTF8)
@@ -11275,9 +11726,9 @@ $ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path 
 [IO.File]::WriteAllText($rps, $RoomProbeCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($dvs, $DialogueCs, [Text.Encoding]::UTF8)
 [IO.File]::WriteAllText($abs, $AbTestCs, [Text.Encoding]::UTF8)
-Get-Process RoomfillDash -ErrorAction SilentlyContinue | Stop-Process -Force
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$dexe", "/r:System.Core.dll", $ds, $qs, $ws, $sts, $rps, $dvs, $abs)
-if ($r.Code -eq 0) { Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
+[IO.File]::WriteAllText($mos, $MouseCs, [Text.Encoding]::UTF8)
+$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$built\RoomfillDash.exe", "/r:System.Core.dll", $ds, $qs, $ws, $sts, $rps, $dvs, $abs, $mos)
+if ($r.Code -eq 0) { Set-Program "$built\RoomfillDash.exe" $dexe; Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
 $wp = Get-ConfValue "webport" "47621"; if ($wp -notmatch '^\d+$') { $wp = "47621" }
 $url = "http://+:$wp/"
 $userName = $null
@@ -11286,13 +11737,15 @@ if (-not $userName) { $userName = [Security.Principal.WindowsIdentity]::GetCurre
 & netsh http delete urlacl "url=$url" 2>&1 | Out-Null
 $ur = Invoke-Native "netsh" @("http", "add", "urlacl", "url=$url", "user=$userName")
 if ($ur.Code -eq 0) { Ok "companion URL ACL added ($url for $userName)" } else { Warn "companion URL ACL failed: $($ur.Out | Select-Object -Last 1)" }
+$fwOld = Get-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue | Select-Object -First 1
+$fwOn = if ($fwOld -and "$($fwOld.Profile)" -match "Public") { @("Private", "Public") } else { @("Private") }      # [F] may have allowed it on a public network
 Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
 try {
-    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort ([int]$wp) -Action Allow -Profile Private -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
-    Ok "companion firewall rule added (TCP $wp, Private/LocalSubnet)"
+    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort ([int]$wp) -Action Allow -Profile $fwOn -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
+    Ok "companion firewall rule added (TCP $wp, $($fwOn -join "+")/LocalSubnet)"
 } catch { Warn "companion firewall rule failed: $_" }
 $pubNets = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq "Public" })
-if ($pubNets.Count -gt 0) { Warn "network profile is Public ($($pubNets[0].Name)): firewall rule only allows Private networks" }
+if ($pubNets.Count -gt 0 -and $fwOn -notcontains "Public") { Warn "network profile is Public ($($pubNets[0].Name)): firewall rule only allows Private networks" }
 
 Step "5/7 AI (DeepFilterNet3 dialogue + YAMNet scenes, DirectML)"
 $aiOk = $false
@@ -11350,7 +11803,7 @@ else {
         $users = (New-Object Security.Principal.SecurityIdentifier "S-1-5-32-545").Translate([Security.Principal.NTAccount]).Value
         $pri = New-ScheduledTaskPrincipal -GroupId $users -RunLevel Limited     # any signed-in user, in their session
         Register-ScheduledTask -TaskName "Roomfill AI" -Action $act -Trigger $trg -Settings $set -Principal $pri -Force | Out-Null
-        Start-ScheduledTask -TaskName "Roomfill AI" -ErrorAction SilentlyContinue
+        if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill AI" | Out-Null } else { Start-ScheduledTask -TaskName "Roomfill AI" -ErrorAction SilentlyContinue }
         $aiOk = $true; Ok "AI sidecar installed (task 'Roomfill AI', at sign-in)"
     } catch {
         Warn "AI not available ($_): plain upmix only"
@@ -11359,7 +11812,7 @@ else {
 }
 
 Step "6/7 Mode"
-$target = if ($Mode) { $Mode } elseif ($aiOk) { "ai" } else { "dsp" }
+$target = if ($suspended) { "off" } elseif ($Mode) { $Mode } elseif ($again -and $modeBefore -in "off", "dsp") { $modeBefore } elseif ($aiOk) { "ai" } else { "dsp" }
 if ($target -eq "ai" -and -not $aiOk) { $target = "dsp" }
 $applied = Set-RoomfillMode $target
 Ok "mode $applied"
@@ -11381,6 +11834,7 @@ if ($vlc) {
     Ok "VLC passthrough.cmd in $Root (drop a file on it)"
 }
 if ($WakeFix -or (Get-ConfValue "wakefix" "0") -eq "1") { try { Ok (Set-WakeFix $true) } catch { Warn "$_" } }
+if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Desktop" -ErrorAction SilentlyContinue | Out-Null; Stop-Parts; Warn "Roomfill is still suspended: 'Roomfill.ps1 resume' or [R] in the dashboard brings it back" }
 if ($Atmos) {
     $wg = Get-Command winget -ErrorAction SilentlyContinue
     if ($wg) {

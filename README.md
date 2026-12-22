@@ -20,7 +20,7 @@ irm https://github.com/VladislavEkimtcov/roomfill/releases/latest/download/Roomf
 powershell -ExecutionPolicy Bypass -File .\Roomfill.ps1
 ```
 
-The first run installs. To update later, download the new script and run `.\Roomfill.ps1 repair` (or press **R** in its dashboard).
+The first run installs. Updates install by themselves when nothing is playing (see [Healing and updates](#healing-and-updates)).
 
 It picks your HDMI/S-PDIF output by itself; with several connected, pass `-Device "<name as in Sound settings>"`. Options:
 
@@ -67,7 +67,8 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
   09:46:23  TV format -> 5.1 (0x60F) 48000 Hz
 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
  MODES  [1] surround upmix  [2] original stereo  [Space] switch  [A] AI on/off  [N] night  [V] voices
- TOOLS  [L] output stereo   [O] send Windows to TV   [E] tuning   [G] logs   [R] repair   [Q] quit
+ TOOLS  [L] output stereo   [O] send Windows to TV   [E] tuning   [G] logs   [Q] quit
+ CARE   [R] repair   [S] suspend   up to date
 
 
 
@@ -93,6 +94,8 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
 
 **Blind A/B test (`[B]`, or the A/B tab on the phone):** play something in stereo and find out whether you really prefer the original, the upmix, or the upmix with AI. Roomfill first makes them equally loud on what is playing (about 20 seconds), then hides two of them behind A and B, nine times. Neither screen shows which is which until the end, when you get the votes per pair and whether they could be chance. Votes are kept in `C:\ProgramData\Roomfill\ab.csv`. Your mode comes back when the test ends; if the dashboard was killed, it comes back at the next start.
 
+Every `[key] label` is also a button: click it. To mark text, use the window's menu (Edit, Mark).
+
 `1` / `2` / `Space` switch between the two modes. **Surround upmix** spreads stereo over 5.1/7.1, with the AI if it's installed; **original stereo** plays on front left/right only. `A` keeps the upmix and turns the AI on or off. `L` flips the output to stereo (for example, headphones gaming) and back. `O` makes the TV the Windows output. `E` opens the tuning, `G` the logs, `R` runs a repair. The same things work as commands:
 
 ```powershell
@@ -103,6 +106,9 @@ Roomfill.ps1 toggle          # off <-> ai   (Space in the dashboard)
 Roomfill.ps1 night on | off  # tame loud effects
 Roomfill.ps1 boost 0 | 3 | 6 # voices, dB over the rest
 Roomfill.ps1 stereo          # e.g. for headphones gaming; "surround" goes back
+Roomfill.ps1 suspend | resume        # everything off on purpose, and back
+Roomfill.ps1 update [-Now]           # look for a release; install when quiet, or at once
+Roomfill.ps1 updates on | off        # look by itself (default on)
 Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
 ```
 
@@ -120,6 +126,15 @@ The script lives in `C:\Program Files\Roomfill\Roomfill.ps1` after install. Tuni
 | `Night` | night mode strength (`[N]` sets 0 or 1) | 0 |
 
 Up to 0.3.0, `DialogLock`, `RearDelay` and `Sharpness` never reached the plugin and always ran at their defaults (it reports parameter names cut to 8 characters and Equalizer APO didn't match them). They work now, so check those lines if you changed them.
+
+## Healing and updates
+
+The task `Roomfill Care` runs as SYSTEM every 15 minutes:
+
+- **Healing:** it starts a keeper that stopped, switches disabled tasks back on, and runs a repair (at most once a day) if files or tasks are missing. A repair keeps your mode and layout. `suspend` (or **S**) turns everything off until `resume` (**R**), and healing leaves that alone.
+- **Updates:** every 4 hours it asks GitHub which release is the latest: one anonymous request. A newer `Roomfill.ps1` is checked and staged in `C:\Program Files\Roomfill\update`, and installed once nothing has played for 10 seconds, or at once with **U**. An open dashboard restarts itself as the new one. If the new version doesn't come up, the previous one is put back and that release is skipped. `Roomfill.ps1 updates off` stops the looking; healing stays.
+
+What it did is in `C:\Program Files\Roomfill\update\care.log`.
 
 ## What it installs
 
