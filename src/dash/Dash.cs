@@ -189,6 +189,18 @@ namespace RoomfillDash
             if ((m & 4) != 0) return true;
             return SetConsoleMode(h, m | 4);
         }
+
+        /// <summary>Windows' quick edit off: a click in the window would start selecting text, and the program stands still
+        /// until Esc. Marking still works from the window's menu (Edit, Mark).</summary>
+        public static int NoSelect(int mode) { return (mode & ~0x40) | 0x80; }
+        /// <summary>Applies it to this console. Returns the old mode for RestoreInput, or -1.</summary>
+        public static int StopSelecting()
+        {
+            IntPtr h = GetStdHandle(-10);
+            int m;
+            return GetConsoleMode(h, out m) && SetConsoleMode(h, NoSelect(m)) ? m : -1;
+        }
+        public static void RestoreInput(int mode) { if (mode >= 0) SetConsoleMode(GetStdHandle(-10), mode | 0x80); }
     }
 
     [StructLayout(LayoutKind.Sequential)] struct PKEY { public Guid fmt; public int pid; }
@@ -1518,6 +1530,7 @@ namespace RoomfillDash
         {
             keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
             bool vt = Audio.EnableVt();
+            int oldInput = Audio.StopSelecting();
             try { Console.Title = "Roomfill"; } catch { }
             try
             {
@@ -1839,7 +1852,7 @@ namespace RoomfillDash
                 if (roomProbe != null) roomProbe.AbortAndWait();
                 if (speakerTest != null) speakerTest.AbortAndWait();
                 StopWeb();
-                Console.CursorVisible = true;
+                Console.CursorVisible = true; Audio.RestoreInput(oldInput);
                 if (vt) Console.Out.Write("\x1b[0m");
                 Console.WriteLine();
                 if (stats) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "dashboard: {0} frames in {1:0.0} s, CPU {2:0.00} s ({3:0.0}% of one core)",
@@ -1951,6 +1964,8 @@ namespace RoomfillDash
             cc.Web = wi;
             int wDash = new Dashboard().Build(cc, "", 104, 5).Count(l => Fb.Len(l) > 104);
             int wQr = Dashboard.BuildQrModal(wi, "", 104).Count(l => Fb.Len(l) > 104);
+            bool qe = Audio.NoSelect(0x1F7) == 0x1B7 && Audio.NoSelect(0) == 0x80 && Audio.NoSelect(0x1B7) == 0x1B7;
+            Console.WriteLine((qe ? "PASS  " : "FAIL  ") + "a click in the window can't freeze it (quick edit off)"); if (!qe) fail++;
             Console.WriteLine((wDash == 0 ? "PASS  " : "FAIL  ") + "companion line fits 104 cols");
             Console.WriteLine((wQr == 0 ? "PASS  " : "FAIL  ") + "QR modal fits 104 cols");
             if (wDash != 0) fail++;
