@@ -467,7 +467,7 @@ if ($Command -eq "uninstall") {
     if ($wp -match '^\d+$') { & netsh http delete urlacl "url=http://+:$wp/" 2>&1 | Out-Null }
     Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $Data -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $Desktop "Roomfill*.cmd") -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Desktop "Roomfill*.cmd"), (Join-Path $Desktop "Roomfill.lnk") -Force -ErrorAction SilentlyContinue
     Ok "removed (Equalizer APO $(if ($RemoveEqualizerAPO) { 'removed too' } else { 'kept' }))"
     return
 }
@@ -654,18 +654,20 @@ $applied = Set-RoomfillMode $target
 Ok "mode $applied"
 
 Step "7/7 Extras"
-if (-not $NoDesktop) {
-    $ps = Join-Path $Root "Roomfill.ps1"
-    [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill toggle.cmd"), "@powershell -NoProfile -ExecutionPolicy Bypass -File `"$ps`" toggle & timeout /t 5 >nul`r`n", [Text.Encoding]::ASCII)
-    [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill.cmd"), "@`"$(Join-Path $Root 'RoomfillDash.exe')`"`r`n", [Text.Encoding]::ASCII)
-    Remove-Item (Join-Path $Desktop "Roomfill status.cmd") -Force -ErrorAction SilentlyContinue      # 0.1.0; the dashboard replaces it
-    Ok "desktop: Roomfill.cmd (dashboard), Roomfill toggle.cmd"
-    $vlc = @("${env:ProgramFiles}\VideoLAN\VLC\vlc.exe", "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($vlc) {
-        $cmd = "@echo off`r`nrem VLC with HDMI bitstream passthrough (Dolby Digital+, TrueHD/Atmos, DTS-HD): the receiver decodes it.`r`nrem Holds the output exclusively while open; normal VLC keeps shared 5.1/7.1.`r`nstart `"`" `"$vlc`" --no-one-instance --aout=mmdevice --mmdevice-passthrough=2 %*`r`n"
-        [IO.File]::WriteAllText((Join-Path $Desktop "Roomfill VLC passthrough.cmd"), $cmd, [Text.Encoding]::ASCII)
-        Ok "desktop: Roomfill VLC passthrough.cmd (drop a file on it)"
-    }
+$dashExe = Join-Path $Root "RoomfillDash.exe"
+if (-not $NoDesktop -and (Test-Path $dashExe)) {
+    $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $Desktop "Roomfill.lnk"))
+    $lnk.TargetPath = $dashExe; $lnk.WorkingDirectory = $Root; $lnk.Description = "Roomfill surround dashboard"; $lnk.IconLocation = "$env:WINDIR\System32\mmres.dll,0"
+    $lnk.Save()
+    # up to 0.3.0 the desktop had these as well; the dashboard does what the toggle did
+    foreach ($old in "Roomfill.cmd", "Roomfill toggle.cmd", "Roomfill status.cmd", "Roomfill VLC passthrough.cmd") { Remove-Item (Join-Path $Desktop $old) -Force -ErrorAction SilentlyContinue }
+    Ok "desktop: Roomfill (dashboard)"
+}
+$vlc = @("${env:ProgramFiles}\VideoLAN\VLC\vlc.exe", "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($vlc) {
+    $cmd = "@echo off`r`nrem VLC with HDMI bitstream passthrough (Dolby Digital+, TrueHD/Atmos, DTS-HD): the receiver decodes it.`r`nrem Holds the output exclusively while open; normal VLC keeps shared 5.1/7.1.`r`nstart `"`" `"$vlc`" --no-one-instance --aout=mmdevice --mmdevice-passthrough=2 %*`r`n"
+    [IO.File]::WriteAllText((Join-Path $Root "VLC passthrough.cmd"), $cmd, [Text.Encoding]::ASCII)
+    Ok "VLC passthrough.cmd in $Root (drop a file on it)"
 }
 if ($WakeFix -or (Get-ConfValue "wakefix" "0") -eq "1") { try { Ok (Set-WakeFix $true) } catch { Warn "$_" } }
 if ($Atmos) {
@@ -677,4 +679,4 @@ if ($Atmos) {
     } else { Warn "winget not found: install Dolby Access from the Microsoft Store for Atmos" }
 }
 Show-Status
-Say "`nDone. 'Roomfill' on the desktop opens the dashboard; 'Roomfill toggle' flips the upmix. Run 'Roomfill.ps1 repair' any time." Green
+Say "`nDone. 'Roomfill' on the desktop opens the dashboard (Space flips the upmix). Run 'Roomfill.ps1 repair' any time." Green

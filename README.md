@@ -30,7 +30,7 @@ It picks your HDMI/S-PDIF output by itself; with several connected, pass `-Devic
 | `-NoAI` | skip Python and the models; plain DSP upmix |
 | `-Atmos` | also install Dolby Access (Microsoft Store, free for Atmos receivers) for *Dolby Atmos for home theater*. That's Windows spatial sound sent to the receiver as Dolby MAT, height channels included. One click in Dolby Access after install. |
 | `-Mode ai\|dsp\|off` | start in this mode (default `ai` if the AI installed, else `dsp`) |
-| `-NoDesktop` | no desktop shortcuts |
+| `-NoDesktop` | no desktop shortcut |
 | `-WakeFix` | after the TV reconnects, redraw a blank wallpaper and put the taskbar back to its width (also `Roomfill.ps1 wakefix on\|off` later). Off by default. |
 
 Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, `RoomfillDash.exe`. No admin is needed. It redraws 4 times a second and costs about 3% of one CPU core. This frame was captured on the developer's PC with a test signal:
@@ -99,7 +99,7 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
 Roomfill.ps1 dashboard -Once # one frame as plain text, for logs or ssh
 Roomfill.ps1 status          # plain text: what is running, what the sink accepts, current scene
 Roomfill.ps1 ai | dsp | off  # AI upmix / plain upmix / no upmix (real surround always passes)
-Roomfill.ps1 toggle          # off <-> ai   (desktop: "Roomfill toggle")
+Roomfill.ps1 toggle          # off <-> ai   (Space in the dashboard)
 Roomfill.ps1 night on | off  # tame loud effects
 Roomfill.ps1 boost 0 | 3 | 6 # voices, dB over the rest
 Roomfill.ps1 stereo          # e.g. for headphones gaming; "surround" goes back
@@ -163,7 +163,7 @@ Windows only offers 7.1 PCM if the sink's EDID advertises 8 channels. Many TVs p
 - `auto` settles on 5.1;
 - 7.1 sources are folded to 5.1 by the player;
 - `-Atmos` (Dolby Atmos for home theater) is the way to get height channels from Windows;
-- the desktop **Roomfill VLC passthrough** shortcut sends DD+, TrueHD/Atmos and DTS-HD bitstreams to the receiver untouched. It holds the output exclusively while open.
+- `C:\Program Files\Roomfill\VLC passthrough.cmd` (drop a file on it) sends DD+, TrueHD/Atmos and DTS-HD bitstreams to the receiver untouched. It holds the output exclusively while open.
 
 ## Numbers
 
