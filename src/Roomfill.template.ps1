@@ -16,6 +16,7 @@ Run it again at any time: it repairs whatever is missing. Every download is pinn
   .\Roomfill.ps1 dashboard [-Once] | status | ai | dsp | off | toggle | surround | stereo
   .\Roomfill.ps1 night on | off         night mode: loud effects come down, dialogue stays
   .\Roomfill.ps1 boost 0 | 3 | 6        dialogue boost: voices up to 6 dB clearer over the rest
+  .\Roomfill.ps1 wakefix on | off      redraw the wallpaper and restore the taskbar width when the TV reconnects (off by default)
   .\Roomfill.ps1 uninstall [-RemoveEqualizerAPO]
 
 https://github.com/VladislavEkimtcov/roomfill  (MIT)
@@ -23,9 +24,9 @@ https://github.com/VladislavEkimtcov/roomfill  (MIT)
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "night", "boost", "setup-companion", "uninstall")]
+    [ValidateSet("", "install", "repair", "dashboard", "status", "ai", "dsp", "off", "toggle", "surround", "stereo", "night", "boost", "wakefix", "setup-companion", "uninstall")]
     [string]$Command = "",
-    [Parameter(Position = 1)][string]$Value = "",      # night on|off, boost 0..6 (dB)
+    [Parameter(Position = 1)][string]$Value = "",      # night on|off, boost 0..6 (dB), wakefix on|off
     [string]$Device = "",
     [ValidateSet("auto", "7.1", "5.1")][string]$Layout = "auto",
     [ValidateSet("ai", "dsp", "off", "")][string]$Mode = "",
@@ -34,6 +35,7 @@ param(
     [switch]$NoAI,
     [switch]$Atmos,
     [switch]$NoDesktop,
+    [switch]$WakeFix,
     [switch]$RemoveEqualizerAPO,
     [switch]$Once,                # dashboard: print one frame and exit
     [switch]$Quiet,               # mode/layout commands: print only the result line (used by the dashboard)
@@ -261,9 +263,9 @@ function Show-Status {
     Say ("mode          : " + (Get-RoomfillMode))
     $keeper = Join-Path $Root "RoomfillKeeper.exe"
     if (Test-Path $keeper) { & $keeper --status | ForEach-Object { Say ("keeper        : " + $_) } } else { Say "keeper        : not installed" }
-    foreach ($t in "Roomfill Keeper", "Roomfill AI") {
+    foreach ($t in "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") {
         $task = Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
-        Say ("{0,-14}: {1}" -f $t.Replace("Roomfill ", "task "), $(if ($task) { $task.State } else { "not installed" }))
+        Say ("{0,-14}: {1}" -f $t.Replace("Roomfill ", "task "), $(if ($task) { $task.State } elseif ($t -eq "Roomfill Desktop") { "off (Roomfill.ps1 wakefix on)" } else { "not installed" }))
     }
     try {
         $mmf = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Global\RoomfillUpmix-v3", [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
@@ -362,6 +364,8 @@ if ($Command -in "ai", "dsp", "off", "toggle") { $m = Switch-Mode $Command; if (
 if ($Command -in "night", "boost") { $m = Set-Extra $Command $Value; if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
 if ($Command -in "surround", "stereo") { $m = Set-Layout $(if ($Command -eq "stereo") { "stereo" } else { "auto" }); if ($Quiet) { return $m }; Say $m Green; Start-Sleep 4; Show-Status; return }
 
+if ($Command -eq "wakefix" -and $Value -notin "on", "off") { throw "wakefix on or wakefix off" }
+
 # ------------------------------------------------------------------------------------------ elevate
 if (-not (Test-Admin)) {
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", $Command)
@@ -374,6 +378,39 @@ if (-not (Test-Admin)) {
     $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
     exit $p.ExitCode
 }
+
+# ------------------------------------------------------------------------------------------ desktop fix after the TV reconnects (admin; opt-in)
+$DeskCs = @'
+@@DESK@@
+'@
+function Set-WakeFix([bool]$on) {
+    $task = "Roomfill Desktop"; $exe = Join-Path $Root "RoomfillDesk.exe"
+    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    Get-Process RoomfillDesk -ErrorAction SilentlyContinue | Stop-Process -Force
+    if (-not $on) {
+        Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+        if (Test-Path $Conf) { Write-Conf @{ wakefix = "0" } }
+        Start-Sleep -Milliseconds 300; Remove-Item $exe, (Join-Path $Root "Desk.cs") -Force -ErrorAction SilentlyContinue
+        return "desktop fix off"
+    }
+    if (-not (Test-Path $Conf)) { throw "not installed" }
+    $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+    $src = Join-Path $Root "Desk.cs"
+    [IO.File]::WriteAllText($src, $DeskCs, [Text.Encoding]::UTF8)
+    Start-Sleep -Milliseconds 300
+    $r = Invoke-Native $csc @("/nologo", "/optimize", "/target:winexe", "/out:$exe", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", $src)
+    if ($r.Code -ne 0) { throw "desktop fix build failed: $($r.Out | Select-Object -Last 3)" }
+    Write-Conf @{ wakefix = "1" }
+    $act = New-ScheduledTaskAction -Execute $exe
+    $trg = @((New-ScheduledTaskTrigger -AtLogOn), (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)))      # as for the AI task
+    $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    $users = (New-Object Security.Principal.SecurityIdentifier "S-1-5-32-545").Translate([Security.Principal.NTAccount]).Value
+    $pri = New-ScheduledTaskPrincipal -GroupId $users -RunLevel Limited     # in the signed-in user's session
+    Register-ScheduledTask -TaskName $task -Action $act -Trigger $trg -Settings $set -Principal $pri -Force | Out-Null
+    Start-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    "desktop fix on (wallpaper and taskbar width, after the TV reconnects)"
+}
+if ($Command -eq "wakefix") { $m = Set-WakeFix ($Value -eq "on"); if ($Quiet) { return $m }; Say ("Roomfill: " + $m) Green; return }
 
 # ------------------------------------------------------------------------------------------ companion setup (admin)
 if ($Command -eq "setup-companion") {
@@ -410,8 +447,8 @@ if ($Command -eq "setup-companion") {
 # ------------------------------------------------------------------------------------------ uninstall
 if ($Command -eq "uninstall") {
     Step "Uninstalling Roomfill"
-    foreach ($t in "Roomfill Keeper", "Roomfill AI") { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
-    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    foreach ($t in "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
+    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     $keeper = Join-Path $Root "RoomfillKeeper.exe"
     if (Test-Path $keeper) { (Invoke-Native $keeper @("--unhook")).Out | ForEach-Object { Say "  $_" } }
     $EqDir = Get-EqDir
@@ -630,6 +667,7 @@ if (-not $NoDesktop) {
         Ok "desktop: Roomfill VLC passthrough.cmd (drop a file on it)"
     }
 }
+if ($WakeFix -or (Get-ConfValue "wakefix" "0") -eq "1") { try { Ok (Set-WakeFix $true) } catch { Warn "$_" } }
 if ($Atmos) {
     $wg = Get-Command winget -ErrorAction SilentlyContinue
     if ($wg) {

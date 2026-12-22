@@ -31,6 +31,7 @@ It picks your HDMI/S-PDIF output by itself; with several connected, pass `-Devic
 | `-Atmos` | also install Dolby Access (Microsoft Store, free for Atmos receivers) for *Dolby Atmos for home theater*. That's Windows spatial sound sent to the receiver as Dolby MAT, height channels included. One click in Dolby Access after install. |
 | `-Mode ai\|dsp\|off` | start in this mode (default `ai` if the AI installed, else `dsp`) |
 | `-NoDesktop` | no desktop shortcuts |
+| `-WakeFix` | after the TV reconnects, redraw a blank wallpaper and put the taskbar back to its width (also `Roomfill.ps1 wakefix on\|off` later). Off by default. |
 
 Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, `RoomfillDash.exe`. No admin is needed. It redraws 4 times a second and costs about 3% of one CPU core. This frame was captured on the developer's PC with a test signal:
 
@@ -135,6 +136,7 @@ app audio ─► Windows mixer (6 or 8 ch) ─► Equalizer APO ─► Roomfill.
 | `Roomfill.dll` | `EqualizerAPO\VSTPlugins\Roomfill` | VST2, 8 in / 8 out. STFT upmix (960-point vorbis window, 480 hop), 20 ms fixed latency. All state is initialised, non-finite audio is guarded, output limited to −0.3 dBFS. |
 | `RoomfillDash.exe` | `C:\Program Files\Roomfill` | The dashboard, compiled on your machine from `src/dash/Dash.cs` like the keeper. It reads the shared memory, Core Audio and the keeper's status. The only thing it changes itself is the Windows default output (`O`); mode and layout changes go through `Roomfill.ps1`. |
 | `RoomfillKeeper.exe` | `C:\Program Files\Roomfill` | Compiled on your machine from `src/keeper/Keeper.cs` with the .NET Framework compiler Windows ships. Runs as SYSTEM. Hooks Equalizer APO into every endpoint with your output's name (TVs move between HDMI pins) exactly as DeviceSelector would, so either can undo the other. Sets the layout on device events and every 30 s. |
+| `RoomfillDesk.exe` (only with `wakefix on`) | `C:\Program Files\Roomfill` | Compiled on your machine from `src/desk/Desk.cs`. Runs in your session. Windows can leave a black desktop and a wider side taskbar when a TV reconnects; for a minute after a screen change it checks for both and puts them back. Unlock the taskbar and drag it, and it remembers the new width. On Windows 11 only the wallpaper part applies. |
 | AI sidecar | `C:\ProgramData\Roomfill` | Python 3.12 via [uv](https://github.com/astral-sh/uv), pinned packages, [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) ONNX (pinned commit) and YAMNet ONNX (release asset, converted from Google's MediaPipe float32 TFLite). Runs at sign-in in your session. |
 
 Fallbacks, in order:
