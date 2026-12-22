@@ -6647,12 +6647,12 @@ namespace RoomfillDash
                 for (int i = 0; i < n; i++)
                 {
                     Marshal.WriteInt64(len, 0);
-                    if (waveOutMessage((IntPtr)i, 0x811, len, IntPtr.Zero) != 0) continue;       // DRV_QUERYFUNCTIONINSTANCEIDSIZE
+                    if (waveOutMessage((IntPtr)i, 0x812, len, IntPtr.Zero) != 0) continue;       // DRV_QUERYFUNCTIONINSTANCEIDSIZE
                     int bytes = Marshal.ReadInt32(len); if (bytes <= 2 || bytes > 4096) continue;
                     IntPtr s = Marshal.AllocHGlobal(bytes + 2);
                     try
                     {
-                        if (waveOutMessage((IntPtr)i, 0x812, s, (IntPtr)bytes) != 0) continue;   // DRV_QUERYFUNCTIONINSTANCEID
+                        if (waveOutMessage((IntPtr)i, 0x811, s, (IntPtr)bytes) != 0) continue;   // DRV_QUERYFUNCTIONINSTANCEID
                         Marshal.WriteInt16(s, bytes, 0);
                         if (string.Equals(Marshal.PtrToStringUni(s), id, StringComparison.OrdinalIgnoreCase)) return i;
                     }
@@ -7478,6 +7478,17 @@ namespace RoomfillDash
 
             // 1. WAVEFORMATEXTENSIBLE layout & masks
             Check("spk: an output that isn't there is not played to", WaveOutPlayer.FindDevice(null) == -1 && WaveOutPlayer.FindDevice("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}") == -1, ref fail);
+            // The other way round, on a machine with sound: a real output is found and takes 5.1 (silence, so nothing is heard).
+            var live = Audio.Take(null); string liveId = live != null && live.Default != null ? live.Default.Id : null;
+            if (liveId == null) Console.WriteLine("SKIP  spk: a real output is found and played to (no sound output here)");
+            else
+            {
+                bool liveC; string liveE;
+                Check("spk: a real output is found", WaveOutPlayer.FindDevice(liveId) >= 0, ref fail);
+                bool played = new WaveOutPlayer(delegate { return liveId; }).PlayPcm16(new byte[48000 * 12 / 2], 6, 48000, 0x60F, null, out liveC, out liveE);
+                Check("spk: a real output takes the test sound", played, ref fail);
+                if (!played) Console.WriteLine("      " + liveE);
+            }
             bool goneC; string goneE;
             Check("spk: gone TV is an error, not the default output", !new WaveOutPlayer(delegate { return "gone"; }).PlayPcm16(new byte[9600], 2, 48000, 3, null, out goneC, out goneE) && goneE.Contains("TV output is gone"), ref fail);
             var fmt6 = WaveOutPlayer.MakeFormat(6, 48000, 0x60F);
