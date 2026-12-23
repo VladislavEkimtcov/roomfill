@@ -523,7 +523,7 @@ namespace RoomfillDash
                     ok = rp.StartSeatPlay(seat, quick, "phone", out err, out code);
                 }
                 else if (p == "/api/room/analyze")
-                    ok = rp.RunAnalyze(out err, out code);
+                    ok = rp.RunAnalyze(ParseJsonInt(body, "seat") ?? 0, out err, out code);
                 else if (p == "/api/room/apply")
                     ok = rp.ApplyProposed("phone", out err, out code);
                 else if (p == "/api/room/discard")
@@ -1559,13 +1559,15 @@ namespace RoomfillDash
             "return fetch('/api/room/upload?seat='+seat+'&offset='+off+'&total='+total+'&done='+done,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:slice}).then(function(r){return r.json();}).then(function(j){" +
             "if(!j.ok)throw new Error(j.error||'upload failed');off=end;uploadPct=Math.round(off*100/Math.max(1,total));renderRoom(j);if(done){uploadingNow=false;$('r-msg').textContent='Seat '+seat+' uploaded.';return;}return next();});}" +
             "return next().catch(function(e){uploadingNow=false;$('r-msg').textContent='Upload error: '+e.message;});}" +
+            "function bandDb(a,sr,pct){if(!a||!a.length)return -120;var y=Float64Array.from(a);function bq(f,hp){var w=2*Math.PI*f/sr,q=Math.sin(w)/1.41421356,k=Math.cos(w),n=1+q,b1=hp?-(1+k):1-k,b0=Math.abs(b1)/2,x1=0,x2=0,y1=0,y2=0;for(var i=0;i<y.length;i++){var x=y[i],v=(b0*x+b1*x1+b0*x2+2*k*y1-(1-q)*y2)/n;x2=x1;x1=x;y2=y1;y1=v;y[i]=v;}}" +
+            "bq(300,1);bq(300,1);bq(8000,0);var w=Math.round(sr/10),r=[];for(var i=w;i+w<=y.length;i+=w){var sq=0;for(var j=i;j<i+w;j++)sq+=y[j]*y[j];r.push(10*Math.log(sq/w+1e-12)/Math.LN10);}if(!r.length)return -120;r.sort(function(p,q){return p-q;});return r[Math.min(r.length-1,Math.floor(r.length*pct))];}" +
             "function runLevelProbe(levelDb){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
             "$('r-msg').textContent='Measuring room noise floor (1 s)...';startCap();" +
-            "setTimeout(function(){var noiseArr=stopCap(),nDb=capRmsDb(noiseArr);$('r-msg').textContent='Playing level probe at '+levelDb+' dBFS...';startCap();" +
+            "setTimeout(function(){var noiseArr=stopCap(),nDb=bandDb(noiseArr,micSr,0.5);$('r-msg').textContent='Playing level probe at '+levelDb+' dBFS...';startCap();" +
             "fetch('/api/room/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({levelDb:levelDb})}).then(function(r){return r.json();}).then(function(j){" +
             "if(!j.ok){stopCap();$('r-msg').textContent='Error: '+(j.error||'probe failed');if(j.state)renderRoom(j.state);return;}" +
-            "renderRoom(j);setTimeout(function(){var pArr=stopCap(),pDb=capRmsDb(pArr),snr=pDb-nDb;" +
-            "fetch('/api/room/probe/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({noiseDb:Math.round(nDb*10)/10,probeDb:Math.round(pDb*10)/10,snrDb:Math.round(snr*10)/10})}).then(function(r){return r.json();}).then(function(st){renderRoom(st);$('r-msg').textContent='Probe SNR: '+snr.toFixed(1)+' dB';});},2200);" +
+            "renderRoom(j);setTimeout(function(){var pArr=stopCap(),pDb=bandDb(pArr,micSr,0.8),snr=pDb-nDb;" +
+            "fetch('/api/room/probe/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({noiseDb:Math.round(nDb*10)/10,probeDb:Math.round(pDb*10)/10,snrDb:Math.round(snr*10)/10})}).then(function(r){return r.json();}).then(function(st){renderRoom(st);if(st.probeResult&&!st.probeResult.ok&&levelDb<-12&&!st.active){runLevelProbe(Math.min(-12,levelDb+6));return;}$('r-msg').textContent=(st.probeResult&&st.probeResult.ok)?'Loud enough. Now start the seat.':'Still too quiet: turn the soundbar up and run the probe again.';}).catch(function(){$('r-msg').textContent='Probe request failed';});},3200);" +
             "}).catch(function(){stopCap();$('r-msg').textContent='Probe request failed';});},1000);}" +
             "function runSeatSweep(seat){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
             "$('r-msg').textContent='Starting seat '+seat+' sweep - keep phone still...';startCap();" +
@@ -1584,16 +1586,18 @@ namespace RoomfillDash
             "var nextLvl=Math.min(-12,(st.probeLevelDb||-40)+6);" +
             "h+=\"<div class='stepbox'><div class='h'><span>2. LEVEL PROBE</span><span>\"+esc(st.probeLevelDb)+' dBFS'+\"</span></div>\";" +
             "h+=\"<div class='muted'>Put the phone where your head is, screen up, do not hold it.</div>\";" +
-            "if(st.probeResult){h+=\"<div class='pf \"+(st.probeResult.ok?'ok':'err')+\"'>Noise \"+st.probeResult.noiseDb.toFixed(1)+\" dB, probe \"+st.probeResult.probeDb.toFixed(1)+\" dB, SNR \"+st.probeResult.snrDb.toFixed(1)+\" dB \"+(st.probeResult.ok?'(OK >= 30 dB)':'(low - step up +6 dB)')+\"</div>\";}" +
+            "if(st.probeResult){h+=\"<div class='pf \"+(st.probeResult.ok?'ok':'err')+\"'>Noise \"+st.probeResult.noiseDb.toFixed(1)+\" dB, probe \"+st.probeResult.probeDb.toFixed(1)+\" dB, SNR \"+st.probeResult.snrDb.toFixed(1)+\" dB \"+(st.probeResult.ok?'(loud enough)':'(too quiet)')+\"</div>\";}" +
             "h+=\"<div class='btns' style='margin-top:8px'><button class='btn' onclick='runLevelProbe(\"+(st.probeLevelDb||-40)+\")'\"+((st.preflightOk&&micProcOff&&!st.active)?'':' disabled')+\">Run probe</button>\"+" +
             "\"<button class='btn warnbtn' onclick='runLevelProbe(\"+nextLvl+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&(st.probeLevelDb||-40)<-12)?'':' disabled')+\">Step +6 dB</button></div></div>\";" +
             "h+=\"<div class='stepbox'><div class='h'><span>3. SEAT SWEEPS</span><span>\"+(st.seats||[]).length+\" / \"+(st.targetSeats||3)+\" captured</span></div>\";" +
             "if(st.playing){h+=\"<div class='tbig'>Measuring Seat \"+st.currentSeat+\" (\"+esc(st.activeChannel)+\")</div><div class='bar' style='margin:8px 0'><div class='fill c' style='width:\"+(st.progressPct||0)+\"%'></div></div><div class='btns'><button class='btn wide stopbtn' onclick=\\\"roomPost('/api/room/stop',{})\\\">Stop</button></div>\";}" +
             "else if(uploadingNow){h+=\"<div class='tsub'>Uploading raw float32 WAV: \"+uploadPct+\"%</div><div class='bar'><div class='fill' style='width:\"+uploadPct+\"%'></div></div>\";}" +
             "else{h+=\"<label class='chk'><input type='checkbox' \"+(roomQuick?'checked ':'')+\"onchange='roomQuick=this.checked'> Quick sweep (2^17 samples, ~30 s)</label>\"+" +
-            "\"<div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+(st.currentSeat||1)+\")'\"+((st.preflightOk&&micProcOff&&!st.active)?'':' disabled')+\">Start seat \"+(st.currentSeat||1)+\"</button></div>\";}" +
+            "\"<div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+(st.currentSeat||1)+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&st.probeResult&&(st.probeResult.ok||st.probeLevelDb>=-12))?'':' disabled')+\">Start seat \"+(st.currentSeat||1)+\"</button></div>\"+(st.probeResult?'':\"<div class='muted'>Run the level probe first.</div>\");}" +
             "if((st.seats||[]).length){h+=\"<div style='margin-top:8px'>\";for(var i=0;i<st.seats.length;i++){var sr=st.seats[i];h+=\"<div class='ev'><b>\"+esc(sr.label)+\":</b> \"+(sr.error?(\"<span class='c-red'>\"+esc(sr.error)+\"</span>\"):(sr.refsMatched+'/'+sr.refsTotal+' refs, drift '+sr.clockDriftPpm.toFixed(1)+' ppm'))+\"</div>\";}h+=\"</div>\";}" +
-            "h+=\"<div class='btns' style='margin-top:8px'><button class='btn wide' onclick=\\\"roomPost('/api/room/analyze',{})\\\"\"+(((st.seats||[]).length&&!st.active)?'':' disabled')+\">Analyze &amp; review room.txt</button></div></div>\";" +
+            "var oks=(st.seats||[]).filter(function(x){return !x.error;});if(oks.length){h+=\"<div class='muted' style='margin-top:8px'>Correct the sound for:</div><div class='btns' style='margin-top:8px'>\";" +
+            "for(var i=0;i<oks.length;i++)h+=\"<button class='btn' onclick=\\\"roomPost('/api/room/analyze',{seat:\"+oks[i].seat+\"})\\\"\"+(st.active?' disabled':'')+\">Seat \"+oks[i].seat+\"</button>\";" +
+            "if(oks.length>1)h+=\"<button class='btn' onclick=\\\"roomPost('/api/room/analyze',{})\\\"\"+(st.active?' disabled':'')+\">Average of all</button>\";h+=\"</div>\";}h+=\"</div>\";" +
             "if(st.analysis&&st.analysis.channels){var a=st.analysis;" +
             "h+=\"<div class='stepbox'><div class='h'><span>4. REVIEW &amp; APPLY</span><span>\"+(a.safetyOk?'SAFE CUT-ONLY':'CHECK')+\"</span></div>\";" +
             "h+=\"<div class='tsub'>\"+esc(a.summary)+\"</div>\";" +

@@ -1187,7 +1187,7 @@ namespace RoomfillDash
             f.W(" ", Col.DarkGray);
             if (phase == "review") { f.W("[Y]", Col.Cyan); f.W(" apply room.txt   "); f.W("[N]", Col.Cyan); f.W(" discard   "); }
             else if (phase == "playing" || phase == "probing") { f.W("[Esc]", Col.Cyan); f.W(" abort sound   "); }
-            else { if (st.Seats.Count > 0) { f.W("[Enter]", Col.Cyan); f.W(" analyze   "); } f.W("[C]", Col.Cyan); f.W(" toggle corr   "); }
+            else { if (st.Seats.Count > 0) { f.W("[1-9]", Col.Cyan); f.W(" analyze that seat   "); f.W("[Enter]", Col.Cyan); f.W(" all   "); } f.W("[C]", Col.Cyan); f.W(" toggle corr   "); }
             if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
             f.W("[F]", Col.Cyan); f.W(" firewall   ");
             f.W("[Esc]/[Q]", Col.Cyan); f.W(" back"); f.NL();
@@ -1317,6 +1317,18 @@ namespace RoomfillDash
         static string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Roomfill");
         static string Script, Version = "";
         static bool stats, forceWeb;
+        static string roomDir;
+        /// <summary>--analyze-room folder: what the room check makes of full 5.1 recordings it saved (seat-1.wav, ...).</summary>
+        static int AnalyzeSaved(string dir)
+        {
+            foreach (string p in Directory.GetFiles(dir, "seat-*.wav").OrderBy(x => x))
+            {
+                int sr; var r = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(6, false, true, -18), RoomDsp.ReadWavMono(p, out sr), sr, 1, "", p);
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0}: {1}/{2} chirps, drift {3:0.0} ppm, rms {4:0.000} ms  {5}", Path.GetFileName(p), r.RefsMatched, r.RefsTotal, r.ClockDriftPpm, r.ClockRmsMs, r.Error));
+                foreach (var m in r.Channels) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-6} {1,7:0.00} ms {2,7:0.0} dB  snr {3,5:0.0}  {4} {5}", m.Name, m.ArrivalMs, m.LevelDb, m.SnrDb, m.Valid ? "ok" : "-", m.Note));
+            }
+            return 0;
+        }
         static int webPort = 47621;
         static WebServer web;
         static volatile Ctx latestCtx;
@@ -1336,12 +1348,14 @@ namespace RoomfillDash
                 else if (args[i] == "--selftest") self = true;
                 else if (args[i] == "--check-net") checkNet = true;
                 else if (args[i] == "--stats") stats = true;
+                else if (args[i] == "--analyze-room" && i + 1 < args.Length) roomDir = args[++i];
                 else if (args[i] == "--companion") forceWeb = true;
                 else if (args[i] == "--port" && i + 1 < args.Length) { int p; if (int.TryParse(args[++i], out p)) webPort = p; }
                 else if (args[i] == "--script" && i + 1 < args.Length) Script = args[++i];
                 else if (args[i] == "--version" && i + 1 < args.Length) Version = args[++i];
             }
             if (self) return SelfTest.Run();
+            if (roomDir != null) return AnalyzeSaved(roomDir);
             if (checkNet)
             {
                 var ns = WebNetSetup.Check(webPort);
@@ -1780,10 +1794,10 @@ namespace RoomfillDash
                         {
                             roomProbe.Discard("tui"); msg = "proposed room.txt discarded"; continue;
                         }
-                        if (key.Value.Key == ConsoleKey.Enter && roomSnap.Seats.Count > 0 && !roomSnap.Active)
+                        if ((key.Value.Key == ConsoleKey.Enter || (ch >= '1' && ch <= '9')) && roomSnap.Seats.Count > 0 && !roomSnap.Active)
                         {
                             string err; int code;
-                            msg = roomProbe.RunAnalyze(out err, out code) ? "analysis ready: review and press [Y] to apply" : err;
+                            msg = roomProbe.RunAnalyze(ch >= '1' && ch <= '9' ? ch - '0' : 0, out err, out code) ? "analysis ready: review and press [Y] to apply" : err;
                             continue;
                         }
                         continue;

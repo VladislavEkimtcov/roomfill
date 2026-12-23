@@ -3015,7 +3015,7 @@ namespace RoomfillDash
             f.W(" ", Col.DarkGray);
             if (phase == "review") { f.W("[Y]", Col.Cyan); f.W(" apply room.txt   "); f.W("[N]", Col.Cyan); f.W(" discard   "); }
             else if (phase == "playing" || phase == "probing") { f.W("[Esc]", Col.Cyan); f.W(" abort sound   "); }
-            else { if (st.Seats.Count > 0) { f.W("[Enter]", Col.Cyan); f.W(" analyze   "); } f.W("[C]", Col.Cyan); f.W(" toggle corr   "); }
+            else { if (st.Seats.Count > 0) { f.W("[1-9]", Col.Cyan); f.W(" analyze that seat   "); f.W("[Enter]", Col.Cyan); f.W(" all   "); } f.W("[C]", Col.Cyan); f.W(" toggle corr   "); }
             if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
             f.W("[F]", Col.Cyan); f.W(" firewall   ");
             f.W("[Esc]/[Q]", Col.Cyan); f.W(" back"); f.NL();
@@ -3145,6 +3145,18 @@ namespace RoomfillDash
         static string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Roomfill");
         static string Script, Version = "";
         static bool stats, forceWeb;
+        static string roomDir;
+        /// <summary>--analyze-room folder: what the room check makes of full 5.1 recordings it saved (seat-1.wav, ...).</summary>
+        static int AnalyzeSaved(string dir)
+        {
+            foreach (string p in Directory.GetFiles(dir, "seat-*.wav").OrderBy(x => x))
+            {
+                int sr; var r = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(6, false, true, -18), RoomDsp.ReadWavMono(p, out sr), sr, 1, "", p);
+                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0}: {1}/{2} chirps, drift {3:0.0} ppm, rms {4:0.000} ms  {5}", Path.GetFileName(p), r.RefsMatched, r.RefsTotal, r.ClockDriftPpm, r.ClockRmsMs, r.Error));
+                foreach (var m in r.Channels) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-6} {1,7:0.00} ms {2,7:0.0} dB  snr {3,5:0.0}  {4} {5}", m.Name, m.ArrivalMs, m.LevelDb, m.SnrDb, m.Valid ? "ok" : "-", m.Note));
+            }
+            return 0;
+        }
         static int webPort = 47621;
         static WebServer web;
         static volatile Ctx latestCtx;
@@ -3164,12 +3176,14 @@ namespace RoomfillDash
                 else if (args[i] == "--selftest") self = true;
                 else if (args[i] == "--check-net") checkNet = true;
                 else if (args[i] == "--stats") stats = true;
+                else if (args[i] == "--analyze-room" && i + 1 < args.Length) roomDir = args[++i];
                 else if (args[i] == "--companion") forceWeb = true;
                 else if (args[i] == "--port" && i + 1 < args.Length) { int p; if (int.TryParse(args[++i], out p)) webPort = p; }
                 else if (args[i] == "--script" && i + 1 < args.Length) Script = args[++i];
                 else if (args[i] == "--version" && i + 1 < args.Length) Version = args[++i];
             }
             if (self) return SelfTest.Run();
+            if (roomDir != null) return AnalyzeSaved(roomDir);
             if (checkNet)
             {
                 var ns = WebNetSetup.Check(webPort);
@@ -3608,10 +3622,10 @@ namespace RoomfillDash
                         {
                             roomProbe.Discard("tui"); msg = "proposed room.txt discarded"; continue;
                         }
-                        if (key.Value.Key == ConsoleKey.Enter && roomSnap.Seats.Count > 0 && !roomSnap.Active)
+                        if ((key.Value.Key == ConsoleKey.Enter || (ch >= '1' && ch <= '9')) && roomSnap.Seats.Count > 0 && !roomSnap.Active)
                         {
                             string err; int code;
-                            msg = roomProbe.RunAnalyze(out err, out code) ? "analysis ready: review and press [Y] to apply" : err;
+                            msg = roomProbe.RunAnalyze(ch >= '1' && ch <= '9' ? ch - '0' : 0, out err, out code) ? "analysis ready: review and press [Y] to apply" : err;
                             continue;
                         }
                         continue;
@@ -5022,7 +5036,7 @@ namespace RoomfillDash
                     ok = rp.StartSeatPlay(seat, quick, "phone", out err, out code);
                 }
                 else if (p == "/api/room/analyze")
-                    ok = rp.RunAnalyze(out err, out code);
+                    ok = rp.RunAnalyze(ParseJsonInt(body, "seat") ?? 0, out err, out code);
                 else if (p == "/api/room/apply")
                     ok = rp.ApplyProposed("phone", out err, out code);
                 else if (p == "/api/room/discard")
@@ -6058,13 +6072,15 @@ namespace RoomfillDash
             "return fetch('/api/room/upload?seat='+seat+'&offset='+off+'&total='+total+'&done='+done,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:slice}).then(function(r){return r.json();}).then(function(j){" +
             "if(!j.ok)throw new Error(j.error||'upload failed');off=end;uploadPct=Math.round(off*100/Math.max(1,total));renderRoom(j);if(done){uploadingNow=false;$('r-msg').textContent='Seat '+seat+' uploaded.';return;}return next();});}" +
             "return next().catch(function(e){uploadingNow=false;$('r-msg').textContent='Upload error: '+e.message;});}" +
+            "function bandDb(a,sr,pct){if(!a||!a.length)return -120;var y=Float64Array.from(a);function bq(f,hp){var w=2*Math.PI*f/sr,q=Math.sin(w)/1.41421356,k=Math.cos(w),n=1+q,b1=hp?-(1+k):1-k,b0=Math.abs(b1)/2,x1=0,x2=0,y1=0,y2=0;for(var i=0;i<y.length;i++){var x=y[i],v=(b0*x+b1*x1+b0*x2+2*k*y1-(1-q)*y2)/n;x2=x1;x1=x;y2=y1;y1=v;y[i]=v;}}" +
+            "bq(300,1);bq(300,1);bq(8000,0);var w=Math.round(sr/10),r=[];for(var i=w;i+w<=y.length;i+=w){var sq=0;for(var j=i;j<i+w;j++)sq+=y[j]*y[j];r.push(10*Math.log(sq/w+1e-12)/Math.LN10);}if(!r.length)return -120;r.sort(function(p,q){return p-q;});return r[Math.min(r.length-1,Math.floor(r.length*pct))];}" +
             "function runLevelProbe(levelDb){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
             "$('r-msg').textContent='Measuring room noise floor (1 s)...';startCap();" +
-            "setTimeout(function(){var noiseArr=stopCap(),nDb=capRmsDb(noiseArr);$('r-msg').textContent='Playing level probe at '+levelDb+' dBFS...';startCap();" +
+            "setTimeout(function(){var noiseArr=stopCap(),nDb=bandDb(noiseArr,micSr,0.5);$('r-msg').textContent='Playing level probe at '+levelDb+' dBFS...';startCap();" +
             "fetch('/api/room/probe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({levelDb:levelDb})}).then(function(r){return r.json();}).then(function(j){" +
             "if(!j.ok){stopCap();$('r-msg').textContent='Error: '+(j.error||'probe failed');if(j.state)renderRoom(j.state);return;}" +
-            "renderRoom(j);setTimeout(function(){var pArr=stopCap(),pDb=capRmsDb(pArr),snr=pDb-nDb;" +
-            "fetch('/api/room/probe/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({noiseDb:Math.round(nDb*10)/10,probeDb:Math.round(pDb*10)/10,snrDb:Math.round(snr*10)/10})}).then(function(r){return r.json();}).then(function(st){renderRoom(st);$('r-msg').textContent='Probe SNR: '+snr.toFixed(1)+' dB';});},2200);" +
+            "renderRoom(j);setTimeout(function(){var pArr=stopCap(),pDb=bandDb(pArr,micSr,0.8),snr=pDb-nDb;" +
+            "fetch('/api/room/probe/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({noiseDb:Math.round(nDb*10)/10,probeDb:Math.round(pDb*10)/10,snrDb:Math.round(snr*10)/10})}).then(function(r){return r.json();}).then(function(st){renderRoom(st);if(st.probeResult&&!st.probeResult.ok&&levelDb<-12&&!st.active){runLevelProbe(Math.min(-12,levelDb+6));return;}$('r-msg').textContent=(st.probeResult&&st.probeResult.ok)?'Loud enough. Now start the seat.':'Still too quiet: turn the soundbar up and run the probe again.';}).catch(function(){$('r-msg').textContent='Probe request failed';});},3200);" +
             "}).catch(function(){stopCap();$('r-msg').textContent='Probe request failed';});},1000);}" +
             "function runSeatSweep(seat){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
             "$('r-msg').textContent='Starting seat '+seat+' sweep - keep phone still...';startCap();" +
@@ -6083,16 +6099,18 @@ namespace RoomfillDash
             "var nextLvl=Math.min(-12,(st.probeLevelDb||-40)+6);" +
             "h+=\"<div class='stepbox'><div class='h'><span>2. LEVEL PROBE</span><span>\"+esc(st.probeLevelDb)+' dBFS'+\"</span></div>\";" +
             "h+=\"<div class='muted'>Put the phone where your head is, screen up, do not hold it.</div>\";" +
-            "if(st.probeResult){h+=\"<div class='pf \"+(st.probeResult.ok?'ok':'err')+\"'>Noise \"+st.probeResult.noiseDb.toFixed(1)+\" dB, probe \"+st.probeResult.probeDb.toFixed(1)+\" dB, SNR \"+st.probeResult.snrDb.toFixed(1)+\" dB \"+(st.probeResult.ok?'(OK >= 30 dB)':'(low - step up +6 dB)')+\"</div>\";}" +
+            "if(st.probeResult){h+=\"<div class='pf \"+(st.probeResult.ok?'ok':'err')+\"'>Noise \"+st.probeResult.noiseDb.toFixed(1)+\" dB, probe \"+st.probeResult.probeDb.toFixed(1)+\" dB, SNR \"+st.probeResult.snrDb.toFixed(1)+\" dB \"+(st.probeResult.ok?'(loud enough)':'(too quiet)')+\"</div>\";}" +
             "h+=\"<div class='btns' style='margin-top:8px'><button class='btn' onclick='runLevelProbe(\"+(st.probeLevelDb||-40)+\")'\"+((st.preflightOk&&micProcOff&&!st.active)?'':' disabled')+\">Run probe</button>\"+" +
             "\"<button class='btn warnbtn' onclick='runLevelProbe(\"+nextLvl+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&(st.probeLevelDb||-40)<-12)?'':' disabled')+\">Step +6 dB</button></div></div>\";" +
             "h+=\"<div class='stepbox'><div class='h'><span>3. SEAT SWEEPS</span><span>\"+(st.seats||[]).length+\" / \"+(st.targetSeats||3)+\" captured</span></div>\";" +
             "if(st.playing){h+=\"<div class='tbig'>Measuring Seat \"+st.currentSeat+\" (\"+esc(st.activeChannel)+\")</div><div class='bar' style='margin:8px 0'><div class='fill c' style='width:\"+(st.progressPct||0)+\"%'></div></div><div class='btns'><button class='btn wide stopbtn' onclick=\\\"roomPost('/api/room/stop',{})\\\">Stop</button></div>\";}" +
             "else if(uploadingNow){h+=\"<div class='tsub'>Uploading raw float32 WAV: \"+uploadPct+\"%</div><div class='bar'><div class='fill' style='width:\"+uploadPct+\"%'></div></div>\";}" +
             "else{h+=\"<label class='chk'><input type='checkbox' \"+(roomQuick?'checked ':'')+\"onchange='roomQuick=this.checked'> Quick sweep (2^17 samples, ~30 s)</label>\"+" +
-            "\"<div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+(st.currentSeat||1)+\")'\"+((st.preflightOk&&micProcOff&&!st.active)?'':' disabled')+\">Start seat \"+(st.currentSeat||1)+\"</button></div>\";}" +
+            "\"<div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+(st.currentSeat||1)+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&st.probeResult&&(st.probeResult.ok||st.probeLevelDb>=-12))?'':' disabled')+\">Start seat \"+(st.currentSeat||1)+\"</button></div>\"+(st.probeResult?'':\"<div class='muted'>Run the level probe first.</div>\");}" +
             "if((st.seats||[]).length){h+=\"<div style='margin-top:8px'>\";for(var i=0;i<st.seats.length;i++){var sr=st.seats[i];h+=\"<div class='ev'><b>\"+esc(sr.label)+\":</b> \"+(sr.error?(\"<span class='c-red'>\"+esc(sr.error)+\"</span>\"):(sr.refsMatched+'/'+sr.refsTotal+' refs, drift '+sr.clockDriftPpm.toFixed(1)+' ppm'))+\"</div>\";}h+=\"</div>\";}" +
-            "h+=\"<div class='btns' style='margin-top:8px'><button class='btn wide' onclick=\\\"roomPost('/api/room/analyze',{})\\\"\"+(((st.seats||[]).length&&!st.active)?'':' disabled')+\">Analyze &amp; review room.txt</button></div></div>\";" +
+            "var oks=(st.seats||[]).filter(function(x){return !x.error;});if(oks.length){h+=\"<div class='muted' style='margin-top:8px'>Correct the sound for:</div><div class='btns' style='margin-top:8px'>\";" +
+            "for(var i=0;i<oks.length;i++)h+=\"<button class='btn' onclick=\\\"roomPost('/api/room/analyze',{seat:\"+oks[i].seat+\"})\\\"\"+(st.active?' disabled':'')+\">Seat \"+oks[i].seat+\"</button>\";" +
+            "if(oks.length>1)h+=\"<button class='btn' onclick=\\\"roomPost('/api/room/analyze',{})\\\"\"+(st.active?' disabled':'')+\">Average of all</button>\";h+=\"</div>\";}h+=\"</div>\";" +
             "if(st.analysis&&st.analysis.channels){var a=st.analysis;" +
             "h+=\"<div class='stepbox'><div class='h'><span>4. REVIEW &amp; APPLY</span><span>\"+(a.safetyOk?'SAFE CUT-ONLY':'CHECK')+\"</span></div>\";" +
             "h+=\"<div class='tsub'>\"+esc(a.summary)+\"</div>\";" +
@@ -8030,6 +8048,39 @@ namespace RoomfillDash
             return outRe;
         }
 
+        /// <summary>Plain cross-correlation with the reference inside its band. Room rumble below the band stays out of it.</summary>
+        public static double[] MatchedFilter(double[] sig, double[] reference, int nFft, double f0, double f1, double sr)
+        {
+            var aRe = new double[nFft]; var aIm = new double[nFft]; var bRe = new double[nFft]; var bIm = new double[nFft];
+            Array.Copy(sig, aRe, Math.Min(sig.Length, nFft)); Array.Copy(reference, bRe, Math.Min(reference.Length, nFft));
+            Fft(aRe, aIm, false); Fft(bRe, bIm, false);
+            for (int i = 0; i < nFft; i++)
+            {
+                double w = BandWindow((i <= nFft / 2 ? i : nFft - i) * sr / nFft, f0 * 1.2, f1 * 0.93, 0.1);
+                double re = (aRe[i] * bRe[i] + aIm[i] * bIm[i]) * w, im = (aIm[i] * bRe[i] - aRe[i] * bIm[i]) * w;
+                aRe[i] = re; aIm[i] = im;
+            }
+            Fft(aRe, aIm, true);
+            return aRe;
+        }
+
+        /// <summary>How far b lies behind a (samples, with a fraction), and how alike the two are (0..1).</summary>
+        public static double Lag(double[] a, double[] b, int maxLag, out double alike)
+        {
+            double ea = 0, eb = 0; for (int i = 0; i < a.Length; i++) ea += a[i] * a[i]; for (int i = 0; i < b.Length; i++) eb += b[i] * b[i];
+            var r = new double[2 * maxLag + 1]; int best = 0;
+            for (int l = -maxLag; l <= maxLag; l++)
+            {
+                double x = 0; int i0 = Math.Max(0, -l), i1 = Math.Min(a.Length, b.Length - l);
+                for (int i = i0; i < i1; i++) x += a[i] * b[i + l];
+                r[l + maxLag] = Math.Abs(x); if (r[l + maxLag] > r[best]) best = l + maxLag;
+            }
+            alike = r[best] / Math.Max(1e-30, Math.Sqrt(ea * eb));
+            double frac = 0;
+            if (best > 0 && best < r.Length - 1) { double d = r[best - 1] - 2 * r[best] + r[best + 1]; if (Math.Abs(d) > 1e-30) frac = 0.5 * (r[best - 1] - r[best + 1]) / d; }
+            return best - maxLag + Math.Max(-0.5, Math.Min(0.5, frac));
+        }
+
         static double BandWindow(double f, double fLo, double fHi, double frac)
         {
             if (f <= 0) return 0.0;
@@ -8080,7 +8131,7 @@ namespace RoomfillDash
             if (peakVal <= 1e-12) return peakIdx;
 
             double thresh = peakVal * Math.Pow(10.0, threshDbBelowPeak / 20.0);
-            int maxPre = Math.Max(8, (int)(0.015 * sr)); // search up to 15 ms before main peak
+            int maxPre = Math.Max(8, (int)(0.040 * sr)); // an echo can be louder than the direct sound, up to 40 ms after it
             int scanFrom = Math.Max(s0, peakIdx - maxPre);
             for (int i = scanFrom; i <= peakIdx; i++)
             {
@@ -8452,129 +8503,72 @@ namespace RoomfillDash
             double refAmp = Math.Pow(10.0, plan.SweepPeakDb / 20.0);
             double[] refSweep = RoomDsp.GenerateLogSweep(plan.RefFrames, plan.RefF0, plan.RefF1, sr, refAmp);
 
-            // Step 1: locate FL timing references across the recording using overlap-save FFT
-            // (nFft = 65536 keeps full 48 kHz sample precision while using < 8 MB RAM even on 70 s captures).
-            int nRefFft = RoomDsp.NextPow2(Math.Max(65536, plan.RefFrames * 2));
-            int hop = nRefFft - plan.RefFrames;
-            double[] refCorr = new double[phone.Length];
+            // Step 1: find all timing chirps together. One alone can be mistaken for a sweep running through the same band.
+            int nb = plan.Blocks.Count, nRefFft = 65536, hop = nRefFft - plan.RefFrames;
+            const int Cell = 480;      // 10 ms
+            var cells = new double[phone.Length / Cell + 1];
             var refWin = new double[nRefFft];
+            var corr = new double[phone.Length];
             for (int start = 0; start < phone.Length; start += hop)
             {
-                int copyLen = Math.Min(nRefFft, phone.Length - start);
                 Array.Clear(refWin, 0, nRefFft);
-                Array.Copy(phone, start, refWin, 0, copyLen);
-                double[] blockCorr = RoomDsp.Deconvolve(refWin, refSweep, nRefFft, plan.RefF0, plan.RefF1, sr);
-                int validLen = Math.Min(hop, phone.Length - start);
-                Array.Copy(blockCorr, 0, refCorr, start, validLen);
-            }
-
-            // Estimate global noise floor of refCorr using RMS (excluding top spikes)
-            double refPeakMax = 0.0;
-            for (int i = 0; i < phone.Length; i++)
-            {
-                double a = Math.Abs(refCorr[i]);
-                if (a > refPeakMax) refPeakMax = a;
-            }
-
-            // First locate the strongest reference near the start (within first block spacing + slack)
-            // or find local peaks above 25% of global peak separated by at least 60% of block length.
-            int minBlockSep = plan.Blocks.Count >= 2 ? (int)((plan.Blocks[1].RefStart - plan.Blocks[0].RefStart) * 0.7) : (sr * 2);
-            var candPeaks = new List<Tuple<int, double>>();
-            double refThresh = Math.Max(1e-7, refPeakMax * 0.25);
-            for (int i = 0; i < phone.Length; i++)
-            {
-                double a = Math.Abs(refCorr[i]);
-                if (a < refThresh) continue;
-                int lo = Math.Max(0, i - minBlockSep / 4);
-                int hi = Math.Min(phone.Length - 1, i + minBlockSep / 4);
-                bool isMax = true;
-                for (int k = lo; k <= hi; k++)
+                Array.Copy(phone, start, refWin, 0, Math.Min(nRefFft, phone.Length - start));
+                double[] part = RoomDsp.MatchedFilter(refWin, refSweep, nRefFft, plan.RefF0, plan.RefF1, sr);
+                for (int i = 0; i < hop && start + i < phone.Length; i++)
                 {
-                    if (k != i && Math.Abs(refCorr[k]) > a) { isMax = false; break; }
-                }
-                if (isMax)
-                {
-                    if (candPeaks.Count == 0 || i - candPeaks[candPeaks.Count - 1].Item1 >= minBlockSep)
-                        candPeaks.Add(Tuple.Create(i, a));
-                    else if (a > candPeaks[candPeaks.Count - 1].Item2)
-                        candPeaks[candPeaks.Count - 1] = Tuple.Create(i, a);
+                    double v = Math.Abs(part[i]); corr[start + i] = v;
+                    if (v > cells[(start + i) / Cell]) cells[(start + i) / Cell] = v;
                 }
             }
-
-            // Fit clock model phoneSample = a + b * pcSample using matched reference pairs.
-            var pairs = new List<Tuple<double, double>>();
-            if (candPeaks.Count >= 1)
+            int bestCell = -1; double bestScore = 0;
+            for (int t = 0; t < cells.Length; t++)
             {
-                // Anchor on the first candidate peak matching block 0, refine with best anchor if needed
-                int bestAnchor = 0;
-                int bestMatches = -1;
-                double bestA = candPeaks[0].Item1 - plan.Blocks[0].RefStart;
-                double bestB = 1.0;
-
-                for (int ai = 0; ai < Math.Min(3, candPeaks.Count); ai++)
+                double worst = double.MaxValue;
+                foreach (var b in plan.Blocks)
                 {
-                    int anchorPos = candPeaks[ai].Item1;
-                    double estA = anchorPos - plan.Blocks[0].RefStart;
-                    var localPairs = new List<Tuple<double, double>>();
-                    int maxErr = (int)(0.05 * sr); // 50 ms tolerance (handles +/-1000 ppm drift across 50 s)
-                    foreach (var b in plan.Blocks)
-                    {
-                        double pred = estA + b.RefStart;
-                        int nearest = -1;
-                        double bestDist = maxErr;
-                        foreach (var cp in candPeaks)
-                        {
-                            double dist = Math.Abs(cp.Item1 - pred);
-                            if (dist < bestDist) { bestDist = dist; nearest = cp.Item1; }
-                        }
-                        if (nearest >= 0) localPairs.Add(Tuple.Create((double)b.RefStart, (double)nearest));
-                    }
-                    if (localPairs.Count > bestMatches)
-                    {
-                        bestMatches = localPairs.Count;
-                        bestAnchor = ai;
-                        pairs = localPairs;
-                    }
+                    int at = t + (b.RefStart - plan.Blocks[0].RefStart) / Cell; double m = 0;
+                    for (int j = Math.Max(0, at - 2); j <= at + 2 && j < cells.Length; j++) m = Math.Max(m, cells[j]);
+                    worst = Math.Min(worst, m);
+                    if (worst <= bestScore) break;
                 }
-
-                // Compute onset-refined reference positions for sub-sample clock fit
-                var refinedPairs = new List<Tuple<double, double>>();
-                foreach (var p in pairs)
+                if (worst > bestScore) { bestScore = worst; bestCell = t; }
+            }
+            double usual = cells.OrderBy(x => x).ElementAt(cells.Length / 2);
+            if (bestCell >= 0 && bestScore > 4 * usual)
+            {
+                // Step 2a: the chirps' own impulse responses. The first gives the clock's zero, the others follow it by likeness.
+                int pad = (int)(0.1 * sr);
+                int t0 = Math.Max(0, (bestCell - 2) * Cell);
+                for (int i = t0; i < Math.Min(corr.Length, (bestCell + 3) * Cell); i++) if (corr[i] > corr[t0]) t0 = i;
+                var refAt = new double[nb]; double[] first = null; double onset0 = 0;
+                for (int k = 0; k < nb; k++)
                 {
-                    int approx = (int)Math.Round(p.Item2);
-                    int pkIdx; double pkVal;
-                    double onset = RoomDsp.DetectOnsetSample(refCorr, approx - (int)(0.01 * sr), approx + (int)(0.01 * sr), -12.0, sr, out pkIdx, out pkVal);
-                    refinedPairs.Add(Tuple.Create(p.Item1, onset));
+                    int q = t0 + plan.Blocks[k].RefStart - plan.Blocks[0].RefStart - pad;
+                    var seg = new double[plan.RefFrames + 2 * pad];
+                    for (int i = 0; i < seg.Length; i++) if (q + i >= 0 && q + i < phone.Length) seg[i] = phone[q + i];
+                    double[] full = RoomDsp.Deconvolve(seg, refSweep, nRefFft, plan.RefF0, plan.RefF1, sr);
+                    var ir = new double[2 * pad]; Array.Copy(full, ir, ir.Length);
+                    double alike = 1, lag = 0;
+                    if (k == 0) { int pi; double pv; onset0 = RoomDsp.DetectOnsetSample(ir, pad - (int)(0.045 * sr), pad + (int)(0.045 * sr), -12.0, sr, out pi, out pv); first = ir; }
+                    else lag = RoomDsp.Lag(first, ir, (int)(0.03 * sr), out alike);
+                    if (alike >= 0.5) rec.RefsMatched++;
+                    refAt[k] = q + onset0 + lag;
                 }
-
-                if (refinedPairs.Count >= 2)
+                // The phone's clock runs a little differently; a step that stands out is sound that skipped.
+                var skew = new double[Math.Max(1, nb - 1)];
+                for (int k = 0; k + 1 < nb; k++) { double n = plan.Blocks[k + 1].RefStart - plan.Blocks[k].RefStart; skew[k] = (refAt[k + 1] - refAt[k] - n) / n; }
+                double drift = skew.OrderBy(x => x).ElementAt(skew.Length / 2), sumSqR = 0; int calm = 0;
+                var skipped = new double[nb];
+                for (int k = 0; k + 1 < nb; k++)
                 {
-                    FitLinear(refinedPairs, out bestA, out bestB);
-                    // Reject outliers > 1.0 ms and refit
-                    var inliers = refinedPairs.Where(p => Math.Abs(p.Item2 - (bestA + bestB * p.Item1)) < 0.001 * sr).ToList();
-                    if (inliers.Count >= 2)
-                    {
-                        FitLinear(inliers, out bestA, out bestB);
-                        refinedPairs = inliers;
-                    }
-                    double sumSq = 0;
-                    foreach (var p in refinedPairs)
-                    {
-                        double e = p.Item2 - (bestA + bestB * p.Item1);
-                        sumSq += e * e;
-                    }
-                    rec.ClockRmsMs = (Math.Sqrt(sumSq / refinedPairs.Count) / sr) * 1000.0;
-                    rec.RefsMatched = refinedPairs.Count;
+                    double off = (skew[k] - drift) * (plan.Blocks[k + 1].RefStart - plan.Blocks[k].RefStart) / sr * 1000.0;
+                    if (Math.Abs(off) > 1.0) skipped[k] = off; else { sumSqR += off * off; calm++; }
                 }
-                else
-                {
-                    bestA = refinedPairs.Count == 1 ? (refinedPairs[0].Item2 - refinedPairs[0].Item1) : (candPeaks[bestAnchor].Item1 - plan.Blocks[0].RefStart);
-                    bestB = 1.0;
-                    rec.RefsMatched = refinedPairs.Count;
-                }
-
-                rec.ClockOffsetMs = (bestA / sr) * 1000.0;
-                rec.ClockDriftPpm = (bestB - 1.0) * 1e6;
+                rec.ClockOffsetMs = (refAt[0] - plan.Blocks[0].RefStart) / sr * 1000.0;
+                rec.ClockDriftPpm = drift * 1e6;
+                rec.ClockRmsMs = calm > 0 ? Math.Sqrt(sumSqR / calm) : 0;
+                if (rec.RefsMatched < nb) { rec.Error = "only " + rec.RefsMatched + " of " + nb + " timing chirps are clear: turn the volume up a little, keep the room quiet and measure this seat again"; return rec; }
+                var heard = new Dictionary<string, double[]>();
 
                 // Step 2: deconvolve each channel block aligned to the linear clock model
                 double swAmp = Math.Pow(10.0, plan.SweepPeakDb / 20.0);
@@ -8587,10 +8581,11 @@ namespace RoomfillDash
                 int segLen = prePad + plan.SweepFrames + postPad;
                 int nFft = RoomDsp.NextPow2(segLen);
 
-                foreach (var b in plan.Blocks)
+                for (int bi = 0; bi < nb; bi++)
                 {
+                    var b = plan.Blocks[bi];
                     var m = new ProbeChannelMeas { Name = b.Name, IsPair = b.IsPair, IsLfe = b.IsLfe };
-                    double expectedStart = bestA + bestB * b.SweepStart;
+                    double expectedStart = refAt[bi] + (b.SweepStart - b.RefStart) * (1 + drift);      // timed from its own chirp
                     int segStart = (int)Math.Round(expectedStart) - prePad;
                     var seg = new double[segLen];
                     for (int i = 0; i < segLen; i++)
@@ -8638,10 +8633,13 @@ namespace RoomfillDash
                     // Compensate LFE sweep being -6 dB below full sweep so levels stay comparable
                     double lvlComp = b.IsLfe ? (plan.SweepPeakDb - plan.LfePeakDb) : 0.0;
                     m.LevelDb = 10.0 * Math.Log10(energy) + lvlComp;
-                    m.Valid = m.SnrDb >= 10.0;
+                    m.Valid = m.SnrDb >= (b.IsLfe ? 10.0 : 18.0);      // plain noise gives 10 to 13
                     if (!m.Valid) m.Note = "low SNR (" + m.SnrDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB)";
+                    if (skipped[bi] != 0) { m.Valid = false; m.Note = "the sound skipped " + Math.Abs(skipped[bi]).ToString("0", CultureInfo.InvariantCulture) + " ms here"; }
+                    var early = new double[(int)(0.1 * sr)]; Array.Copy(bpOnset, prePad - (int)(0.03 * sr), early, 0, early.Length); heard[b.Name] = early;
                     rec.Channels.Add(m);
                 }
+                if (PlayedAsStereo(rec, heard, sr)) rec.Error = StereoError;
             }
             else
             {
@@ -8651,20 +8649,23 @@ namespace RoomfillDash
             return rec;
         }
 
-        static void FitLinear(List<Tuple<double, double>> pts, out double a, out double b)
+        public const string StereoError = "the soundbar got stereo, not surround: the rears played exactly what the fronts did, 3 dB lower. Check that the bar is on HDMI IN (on ARC the TV passes the sound on as stereo), then measure again";
+
+        /// <summary>A stereo downmix: each rear comes from the same place at the same moment as the front beside it, 3 dB lower.</summary>
+        static bool PlayedAsStereo(ProbeSeatRecord rec, Dictionary<string, double[]> heard, int sr)
         {
-            double mx = 0, my = 0;
-            foreach (var p in pts) { mx += p.Item1; my += p.Item2; }
-            mx /= pts.Count; my /= pts.Count;
-            double num = 0, den = 0;
-            foreach (var p in pts)
+            int sides = 0;
+            foreach (string side in new[] { "L", "R" })
             {
-                double dx = p.Item1 - mx;
-                num += dx * (p.Item2 - my);
-                den += dx * dx;
+                string rear = heard.ContainsKey("S" + side) ? "S" + side : "B" + side;
+                if (!heard.ContainsKey("F" + side) || !heard.ContainsKey(rear)) return false;
+                double alike; RoomDsp.Lag(heard["F" + side], heard[rear], (int)(0.0003 * sr), out alike);
+                var f = rec.Channels.First(x => x.Name == "F" + side); var r = rec.Channels.First(x => x.Name == rear);
+                if (!f.Valid || !r.Valid) continue;      // a side the sound skipped on says nothing
+                if (alike < 0.7 || Math.Abs(f.LevelDb - r.LevelDb - 3.0) > 1.0) return false;
+                sides++;
             }
-            b = den > 1e-12 ? num / den : 1.0;
-            a = my - b * mx;
+            return sides > 0;
         }
 
         public static RoomAnalysis Aggregate(int layoutCh, List<ProbeSeatRecord> seats)
@@ -8675,7 +8676,8 @@ namespace RoomfillDash
             if (usable.Count == 0)
             {
                 a.Ok = false;
-                a.Error = "no valid seat recordings to analyze";
+                var bad = seats == null ? null : seats.FirstOrDefault(x => !string.IsNullOrEmpty(x.Error));
+                a.Error = bad != null ? bad.Error : "no valid seat recordings to analyze";
                 return a;
             }
 
@@ -8752,8 +8754,8 @@ namespace RoomfillDash
             }
             if (a.HighDelayWarning)
                 a.Notes.Add("one or more delays exceed 15 ms: double-check before applying.");
-            if (a.SeatCount < 3)
-                a.Notes.Add("only " + a.SeatCount + " seat(s) captured (3-5 seats recommended for even coverage).");
+            if (a.SeatCount > 1 && mains.Any(c => c.ArrivalSpreadMs > 2.0))
+                a.Notes.Add("these seats hear the speakers more than 2 ms apart, so an average fits none of them: analyze the one you sit in.");
             a.Notes.Add("correction covers PC PCM through Equalizer APO only (not TV apps / bitstream passthrough).");
 
             a.ProposedRoomTxt = ProbeSignal.BuildRoomTxt(a, DateTime.Now);
@@ -9112,6 +9114,9 @@ namespace RoomfillDash
             }
         }
 
+        /// <summary>300 Hz to 8 kHz, where the sweeps are timed. Measured 2026-12-22: sweeps 15 dB over the room there read cleanly.</summary>
+        const double GoodSnrDb = 6.0;
+
         public void RecordProbeResult(double noiseDb, double probeDb, double snrDb)
         {
             lock (gate)
@@ -9122,7 +9127,7 @@ namespace RoomfillDash
                     NoiseDb = noiseDb,
                     ProbeDb = probeDb,
                     SnrDb = snrDb,
-                    Ok = snrDb >= 30.0,
+                    Ok = snrDb >= GoodSnrDb,
                     At = DateTime.Now.ToString("HH:mm:ss")
                 };
                 if (probeResult.Ok)
@@ -9132,7 +9137,7 @@ namespace RoomfillDash
                 }
                 seq++;
             }
-            Emit("room probe SNR: " + snrDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB" + (snrDb >= 30.0 ? " (good)" : " (low, step up +6 dB)"), snrDb >= 30.0 ? Col.Green : Col.Yellow);
+            Emit("room probe SNR: " + snrDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB" + (snrDb >= GoodSnrDb ? " (good)" : " (low, step up +6 dB)"), snrDb >= GoodSnrDb ? Col.Green : Col.Yellow);
         }
 
         public bool StartSeatPlay(int seatNum, bool quick, string by, out string err, out int code)
@@ -9408,7 +9413,8 @@ namespace RoomfillDash
             return true;
         }
 
-        public bool RunAnalyze(out string err, out int code)
+        /// <param name="seat">the seat to correct for; 0 = the average of all</param>
+        public bool RunAnalyze(int seat, out string err, out int code)
         {
             err = ""; code = 200;
             List<ProbeSeatRecord> copy;
@@ -9417,8 +9423,9 @@ namespace RoomfillDash
             {
                 if (phase == "probing" || phase == "playing" || phase == "analyzing") { err = "sound probe is busy"; code = 409; return false; }
                 if (seats.Count == 0) { err = "capture at least one seat first"; code = 409; return false; }
+                copy = seats.Where(x => seat == 0 || x.Seat == seat).ToList();
+                if (copy.Count == 0) { err = "seat " + seat + " is not measured yet"; code = 409; return false; }
                 phase = "analyzing";
-                copy = seats.ToList();
                 chCount = layoutCh;
                 seq++;
             }
@@ -9430,6 +9437,7 @@ namespace RoomfillDash
                 error = a.Ok ? "" : a.Error;
                 seq++;
             }
+            if (!a.Ok) err = a.Error;
             Emit(a.Ok ? a.Summary : "room analysis failed: " + a.Error, a.Ok ? Col.Green : Col.Yellow);
             return a.Ok;
         }
@@ -9706,15 +9714,16 @@ namespace RoomfillDash
             byte[] pcm = ProbeSignal.BuildSweepPcm16(synthPlan);
             int totalPc = synthPlan.TotalFrames;
             int totalPhone = (int)Math.Ceiling((totalPc + 12000) * drift + offsetSamples);
+            Func<Dictionary<string, double>, Dictionary<string, double>, int, float[]> record = delegate(Dictionary<string, double> delays, Dictionary<string, double> gains, int skipAt)
+            {
             var phoneBuf = new float[totalPhone];
             var rng = new Random(42);
-
             // Simulate acoustic sum with per-channel delay & gain + clock offset/drift + low noise
             double[] pcMono = new double[totalPc + 2000];
             foreach (var b in synthPlan.Blocks)
             {
-                double flDelay = delaysMs["FL"] * 48.0;
-                double flGain = Math.Pow(10.0, gainsDb["FL"] / 20.0);
+                double flDelay = delays["FL"] * 48.0;
+                double flGain = Math.Pow(10.0, gains["FL"] / 20.0);
                 for (int i = 0; i < synthPlan.RefFrames; i++)
                 {
                     int off = ((b.RefStart + i) * 6 + 0) * 2;
@@ -9722,8 +9731,8 @@ namespace RoomfillDash
                     int dst = b.RefStart + i + (int)Math.Round(flDelay);
                     if (dst < pcMono.Length) pcMono[dst] += (s / 32767.0) * flGain;
                 }
-                double chDelay = delaysMs[b.Name] * 48.0;
-                double chGain = Math.Pow(10.0, gainsDb[b.Name] / 20.0);
+                double chDelay = delays[b.Name] * 48.0;
+                double chGain = Math.Pow(10.0, gains[b.Name] / 20.0);
                 for (int i = 0; i < synthPlan.SweepFrames; i++)
                 {
                     int off = ((b.SweepStart + i) * 6 + b.Slot) * 2;
@@ -9734,7 +9743,7 @@ namespace RoomfillDash
             }
             for (int n = 0; n < totalPhone; n++)
             {
-                double pcPos = (n - offsetSamples) / drift;
+                double pcPos = (n - offsetSamples) / drift - (skipAt > 0 && n > skipAt ? 480 : 0);
                 double v = 0;
                 if (pcPos >= 0 && pcPos < pcMono.Length - 1)
                 {
@@ -9746,9 +9755,20 @@ namespace RoomfillDash
                 phoneBuf[n] = (float)v;
             }
 
-            var seatRec = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, phoneBuf, 48000, 1, "Center", "");
+            return phoneBuf;
+            };
+            var phoneBuf0 = record(delaysMs, gainsDb, 0);
+            var seatRec = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, phoneBuf0, 48000, 1, "Center", "");
             Check("room: clock model matched all 6 refs", seatRec.RefsMatched == 6 && string.IsNullOrEmpty(seatRec.Error), ref fail);
             Check("room: recovered clock drift within 20 ppm", Math.Abs(seatRec.ClockDriftPpm - 150.0) < 20.0, ref fail);
+
+            var folded = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, record(new Dictionary<string, double> { { "FL", 0 }, { "C", 0 }, { "FR", 0.4 }, { "SR", 0.4 }, { "SL", 0 }, { "LFE", 0 } },
+                new Dictionary<string, double> { { "FL", -2 }, { "C", -5 }, { "FR", -2 }, { "SR", -5 }, { "SL", -5 }, { "LFE", -60 } }, 0), 48000, 1, "", "");
+            Check("room: a stereo downmix is noticed and refused", folded.Error == RoomProbeAnalyzer.StereoError && !RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { folded }).Ok, ref fail);
+            int inFr = (int)(offsetSamples + synthPlan.Blocks[2].SweepStart + 10000);
+            var jump = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, record(delaysMs, gainsDb, inFr), 48000, 1, "", "");
+            Check("room: a 10 ms skip spoils only the speaker it hit", jump.Error == "" && jump.Channels.Where(x => !x.Valid).Select(x => x.Name).SequenceEqual(new[] { "FR" }) && jump.Channels.All(x => x.Name == "FR" || x.IsLfe || Math.Abs(x.ArrivalMs - delaysMs[x.Name]) < 0.1), ref fail);
+            Check("room: noise alone is refused", RoomProbeAnalyzer.AnalyzeSeat(synthPlan, record(delaysMs, gainsDb.ToDictionary(x => x.Key, x => -120.0), 0), 48000, 1, "", "").Error.Length > 0, ref fail);
 
             var agg = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { seatRec });
             Check("room: aggregate ok and safety verified", agg.Ok && agg.SafetyOk, ref fail);
@@ -9850,6 +9870,10 @@ namespace RoomfillDash
                 }
                 finally { if (File.Exists(rt)) File.Delete(rt); }
             }
+            ctrl.RecordProbeResult(-98, -90, 8);
+            Check("room: a probe 8 dB over the room is enough", ctrl.Snapshot().ProbeResult.Ok, ref fail);
+            ctrl.RecordProbeResult(-98, -97, 1);
+            Check("room: a probe lost in the room's noise is not", !ctrl.Snapshot().ProbeResult.Ok, ref fail);
             ctrl.OtherBusy = delegate { return "speaker test is running"; };
             string e4; int c4;
             Check("room: refuses to start during another test (409)", !ctrl.StartSeatPlay(1, true, "test", out e4, out c4) && c4 == 409, ref fail);
