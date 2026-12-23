@@ -168,7 +168,7 @@ struct Roomfill {
     Biquad lfe1, lfe2;
     // state
     float mixW = 0.f;          // 0 = dry passthrough, 1 = upmix
-    int discreteHold = 0;
+    int discreteHold = 0, discreteSeen = 0, quietHops = 0;   // real multichannel, in hops: still to hold; heard so far; all channels silent
     int silentHops = 0;
     float limG = 1.f;
     float nnW = 0.f;
@@ -216,7 +216,7 @@ struct Roomfill {
         memset(gcS, 0, sizeof gcS); memset(gaS, 0, sizeof gaS); memset(nnHold, 0, sizeof nnHold);
         memset(dl, 0, sizeof dl); dpos = 0;
         lfe1.lowpass(fs, 100.f, 0.7071f); lfe2.lowpass(fs, 100.f, 0.7071f); lfe1.reset(); lfe2.reset();
-        pos = 0; mixW = 0; discreteHold = 0; silentHops = 0; limG = 1; nnW = 0;
+        pos = 0; mixW = 0; discreteHold = discreteSeen = quietHops = 0; silentHops = 0; limG = 1; nnW = 0;
         sceneD[0] = sceneD[1] = sceneD[2] = 0;
         dyn.reset(); for (float& g : dryG) g = 1.f;
     }
@@ -293,8 +293,15 @@ struct Roomfill {
             eFront += (double)pending[0][i] * pending[0][i] + (double)pending[1][i] * pending[1][i];
             for (int c = 2; c < nOut; c++) eExtra += (double)pending[c][i] * pending[c][i];
         }
-        if (eExtra > 1e-10 * HOP) discreteHold = 200;       // anything above -100 dBFS in C/LFE/SL/SR: 2 s hold
+        // Real multichannel is anything above -100 dBFS in C/LFE/SL/SR. A film can play only its front left and
+        // right for a while, and must not be taken for stereo then: the hold grows from about 2 s for a blip to 30 s
+        // after 10 s of it. A second of silence everywhere is a stop or another source: back to 2 s.
+        const bool extra = eExtra > 1e-10 * HOP;
+        quietHops = !extra && eFront < 1e-12 * HOP ? quietHops + 1 : 0;
+        if (extra) { discreteSeen = std::min(discreteSeen + 1, 1000); discreteHold = 200 + discreteSeen * 14 / 5; }
         else if (discreteHold > 0) discreteHold--;
+        if (quietHops >= 100) { discreteSeen = 0; discreteHold = std::min(discreteHold, 200); }
+        if (discreteHold == 0) discreteSeen = 0;
         if (eFront < 1e-12 * HOP) silentHops++; else silentHops = 0;
 
         float target;

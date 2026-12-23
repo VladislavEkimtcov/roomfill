@@ -354,6 +354,43 @@ int main(int argc, char** argv) {
         CHECK(peakOf(os) <= 1.0 && sw.mode == RF_MODE_DISCRETE, "stereo -> 5.1 mid-stream switches to passthrough (peak %.3f)", peakOf(os));
     }
 
+    printf("== Real surround with only the front playing\n");
+    {
+        // seconds: 'M' multichannel, 'S' only front left/right, '0' silence. When does upmixing start in the last part?
+        struct Part { char kind; double sec; };
+        auto play = [&](std::vector<Part> parts, Buf* inOut, Buf* outOut) {
+            double sec = 0; for (auto& q : parts) sec += q.sec;
+            Buf in = make(NCH, (int)(sec * SR)); double at = 0;
+            for (auto& q : parts) {
+                int a = (int)(at * SR), z = std::min((int)in[0].size(), (int)((at + q.sec) * SR)); at += q.sec;
+                if (q.kind == '0') continue;
+                std::vector<float> l(z - a), rr(z - a); pinkish(l, g, 0.2f); pinkish(rr, g, 0.2f);
+                for (int i = a; i < z; i++) { in[0][i] = l[i - a]; in[1][i] = rr[i - a]; if (q.kind == 'M') in[2][i] = in[4][i] = 0.3f * l[i - a]; }
+            }
+            Roomfill r; r.params[P_AI] = 0;
+            double last = sec - parts.back().sec, began = -1; int n = (int)in[0].size();
+            Buf out = make(NCH, n);
+            for (int i = 0; i + HOP <= n; i += HOP) {
+                float* ip[NCH]; float* op[NCH];
+                for (int c = 0; c < NCH; c++) { ip[c] = in[c].data() + i; op[c] = out[c].data() + i; }
+                r.process(ip, op, HOP, NCH);
+                double t = (double)i / SR;
+                if (t >= last && began < 0 && r.mode == RF_MODE_UPMIX) began = t - last;
+            }
+            if (inOut) *inOut = in; if (outOut) *outOut = out;
+            return began;
+        };
+        Buf fi, fo;
+        double t = play({ { 'M', 15 }, { 'S', 20 } }, &fi, &fo);
+        double maxd = 0; for (int c = 0; c < NCH; c++) for (size_t i = N; i < fi[c].size() / HOP * HOP; i++) maxd = std::max(maxd, (double)fabsf(fo[c][i] - fi[c][i - N]));
+        CHECK(t < 0 && maxd == 0.0, "a film's 20 s with only the front playing pass bit-exact (max diff %.3g)", maxd);
+        t = play({ { 'M', 15 }, { '0', 0.5 }, { 'S', 20 } }, nullptr, nullptr); CHECK(t < 0, "... also after half a second of black");
+        t = play({ { 'M', 15 }, { 'S', 35 } }, nullptr, nullptr); CHECK(t > 29 && t < 31, "stereo straight after a film is upmixed after %.1f s", t);
+        t = play({ { 'M', 15 }, { '0', 1.5 }, { 'S', 5 } }, nullptr, nullptr); CHECK(t >= 0 && t < 2, "film stopped, then stereo: upmixed after %.1f s", t);
+        t = play({ { 'M', 15 }, { '0', 4 }, { 'S', 5 } }, nullptr, nullptr); CHECK(t >= 0 && t < 0.1, "a longer stop: upmixed at once (%.2f s)", t);
+        t = play({ { 'S', 3 }, { 'M', 0.2 }, { 'S', 8 } }, nullptr, nullptr); CHECK(t > 1.9 && t < 3, "a blip in stereo holds only %.1f s", t);
+    }
+
     printf("== CPU\n");
     {
         Buf in = make(2, SR * 10); pinkish(in[0], g, 0.2f); pinkish(in[1], g, 0.2f);

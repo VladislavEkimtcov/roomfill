@@ -55,7 +55,7 @@ $Version = "0.4.0"
 $Rel = "https://github.com/VladislavEkimtcov/roomfill/releases/download/v$Version"
 $Pins = @{
     EqualizerAPO = @{ Url = "https://sourceforge.net/projects/equalizerapo/files/1.4.2/EqualizerAPO-x64-1.4.2.exe/download"; Sha = "7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA501F0AE055AFA"; File = "EqualizerAPO-x64-1.4.2.exe" }
-    Plugin       = @{ Url = "$Rel/Roomfill.dll"; Sha = "0EE1B46C4FBCB09AC86E5E264C9CF543A9888F203621DE74BEA8B5284DA7CD85"; File = "Roomfill.dll" }
+    Plugin       = @{ Url = "$Rel/Roomfill.dll"; Sha = "E118926F96C6F695A86D7D59B3330F3D60C56461D3122F4E559B80F102EAF33F"; File = "Roomfill.dll" }
     Uv           = @{ Url = "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip"; Sha = "4599E5FCAB7F4EB1C1524C2EAD0A95F825971B5D32015CDC22477193B4B7E27F"; File = "uv-0.14.0.zip" }
     Dfn3         = @{ Url = "https://raw.githubusercontent.com/Rikorose/DeepFilterNet/84d57ec2c08fe08e68a13fb32a58cd7092060a0f/models/DeepFilterNet3_onnx.tar.gz"; Sha = "C94D91F70911001C946E0FABB4AA9ADC37045F45A03B56008CB0C8244CB63616"; File = "DeepFilterNet3_onnx.tar.gz" }
     Yamnet       = @{ Url = "$Rel/yamnet.onnx"; Sha = "854ACC1A4975BAC83443DE60F6CF0716532E57AED1044C10D732DC89639DBF96"; File = "yamnet.onnx" }

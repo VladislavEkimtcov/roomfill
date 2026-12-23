@@ -2,7 +2,7 @@
 
 One PowerShell script that gives a Windows PC proper surround on an HDMI soundbar or AV receiver, and keeps it that way.
 
-- **Real 5.1 / 7.1 passes through untouched.** VLC, games and discs get the layout they ask for, bit for bit (unless you switch on night mode or voices).
+- **Real 5.1 / 7.1 passes through untouched.** VLC, games and discs get the layout they ask for, bit for bit (unless you switch on night mode or voices). It stays that way when a film plays only its front left and right for a while: up to 30 s, or until everything goes silent.
 - **Stereo becomes 5.1 or 7.1** inside the Windows audio engine, for every app (browser, Spotify, Steam). The centre comes from in-phase, centre-panned content. The surrounds get the ambience (inter-channel incoherence), delayed for precedence. Power is preserved per bin.
 - **AI on the GPU, optional:** works on any DirectX 12 card through DirectML, even a GT 1030.
   - **DeepFilterNet3** marks where dialogue is, frame by frame. Dialogue is pulled into the centre and kept out of the surrounds.
