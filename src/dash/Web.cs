@@ -429,6 +429,13 @@ namespace RoomfillDash
             return null;
         }
 
+        // A seat's name may be in any language; the page leaves quotes and backslashes out.
+        static string ParseName(string body)
+        {
+            var m = Regex.Match(body ?? "", "\"name\"\\s*:\\s*\"([^\"\\\\]*)\"");
+            return m.Success ? m.Groups[1].Value : "";
+        }
+
         static int? ParseJsonInt(string body, string key)
         {
             if (string.IsNullOrEmpty(body)) return null;
@@ -509,7 +516,7 @@ namespace RoomfillDash
                 return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = RoomProbeJson.ToJson(rp.Snapshot()), SetCookie = setCookie };
             }
 
-            if (method == "POST" && (p == "/api/room/probe" || p == "/api/room/play" || p == "/api/room/analyze" || p == "/api/room/apply" || p == "/api/room/discard"))
+            if (method == "POST" && (p == "/api/room/probe" || p == "/api/room/play" || p == "/api/room/seat" || p == "/api/room/name" || p == "/api/room/remove"))
             {
                 if (!AllowCommand(now))
                     return new WebResponse { Status = 429, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"rate limited\"}", SetCookie = setCookie };
@@ -520,14 +527,12 @@ namespace RoomfillDash
                 {
                     int seat = ParseJsonInt(body, "seat") ?? 1;
                     bool quick = ParseJsonBool(body, "quick") ?? false;
-                    ok = rp.StartSeatPlay(seat, quick, "phone", out err, out code);
+                    ok = rp.StartSeatPlay(seat, quick, "phone", out err, out code, ParseName(body));
                 }
-                else if (p == "/api/room/analyze")
-                    ok = rp.RunAnalyze(ParseJsonInt(body, "seat") ?? 0, out err, out code);
-                else if (p == "/api/room/apply")
-                    ok = rp.ApplyProposed("phone", out err, out code);
-                else if (p == "/api/room/discard")
-                    rp.Discard("phone");
+                else if (p == "/api/room/seat")
+                    ok = rp.UseSeat(ParseJsonInt(body, "seat") ?? -1, "phone", out err, out code);
+                else if (p == "/api/room/name") { ok = rp.RenameSeat(ParseJsonInt(body, "seat") ?? 0, ParseName(body), out err); code = ok ? 200 : 404; }
+                else if (p == "/api/room/remove") { ok = rp.RemoveSeat(ParseJsonInt(body, "seat") ?? 0, "phone", out err); code = ok ? 200 : 409; }
 
                 string state = RoomProbeJson.ToJson(rp.Snapshot());
                 if (ok)
@@ -947,6 +952,7 @@ namespace RoomfillDash
 
             sb.Append(",\"roomActive\":").Append(room != null && room.Active ? "true" : "false")
               .Append(",\"roomPhase\":").Append(Esc(room != null ? room.Phase : "idle"));
+            RoomProbeJson.Seats(sb, room ?? new RoomProbeSnapshot());
             sb.Append(",\"night\":").Append(Num(c.Night)).Append(",\"boost\":").Append(Num(c.Boost)).Append(",\"nightDb\":").Append(Num(live ? shm.NightDb : 0));
             sb.Append(",\"abActive\":").Append(abActive ? "true" : "false");
 
@@ -1325,6 +1331,8 @@ namespace RoomfillDash
             ".spk.ok{background:#123426;border-color:var(--green);color:#9ef5c0}" +
             ".spk.wrong{background:#3a2f12;border-color:var(--yellow);color:#f9de8a}" +
             ".spk.silent{background:#3b1616;border-color:var(--red);color:#ffb0b0}" +
+            ".spk small{display:block;font-weight:500;font-size:11px;color:var(--dim)}.spk.fix{color:var(--cyan)}.spk small.t{color:var(--yellow)}.spk small.d{color:var(--green)}" +
+            "input.nm{width:100%;min-height:44px;border-radius:10px;border:1px solid var(--line);background:#0f1318;color:var(--fg);font-family:inherit;font-size:16px;padding:8px 12px;margin:8px 0}" +
             ".seat{font-size:11px;color:var(--dim);border:1px dashed var(--line);border-radius:99px;padding:5px 14px;letter-spacing:.04em}" +
             "@keyframes pulse{from{transform:scale(1)}to{transform:scale(1.08)}}" +
             ".btn.okbtn{background:#123426;border-color:var(--green);color:#c7f9db}" +
@@ -1362,6 +1370,7 @@ namespace RoomfillDash
             "<section id='t-status'>" +
             "<div class='card'><div class='h'><span>SIGNAL PATH</span><span id='ts'></span></div>" +
             "<div id='head' class='head'>Loading...</div><div id='notes'></div><div id='stages' class='stages'></div></div>" +
+            "<div class='card'><div class='h'><span>SEAT</span><span id='s-tag'></span></div><div id='s-body'><div class='muted'>Loading...</div></div><div id='s-msg' class='msg'></div></div>" +
             "<div class='card'><div class='h'><span>LEVELS</span><span id='lvlSrc'></span></div><div id='levels'></div></div>" +
             "<div class='card'><div class='h'><span>SOURCES</span></div><div id='sources'></div></div>" +
             "<div class='card'><div class='h'><span>UPMIX &amp; AI</span><span id='aiTag'></span></div><div id='upmix'></div><div id='scenes'></div></div>" +
@@ -1441,7 +1450,7 @@ namespace RoomfillDash
             "$('b-sur').className='btn'+(d.layout!=='stereo'?' on':'');$('b-ste').className='btn'+(d.layout==='stereo'?' on':'');" +
             "$('b-n0').className='btn'+(!d.night?' on':'');$('b-n1').className='btn'+(d.night?' on':'');$('b-v0').className='btn wide'+(d.boost<0.25?' on':'');$('b-v1').className='btn'+(d.boost>=0.25&&d.boost<0.75?' on':'');$('b-v2').className='btn'+(d.boost>=0.75?' on':'');" +
             "$('curNight').textContent=(d.night||d.boost)&&d.mode==='off'?'waits for the upmix':d.nightDb<-0.5?'holding back '+(-d.nightDb).toFixed(0)+' dB':'';" +
-            "$('b-tv').disabled=!(d.target&&d.target.active);" +
+            "renderSeats(d);$('b-tv').disabled=!(d.target&&d.target.active);" +
             "if(d.testActive&&curTab!=='test'){$('tban').className='banner';}else if(!d.testActive){$('tban').className='banner hide';}" +
             "$('aban').className=d.abActive&&curTab!=='ab'?'banner':'banner hide';" +
             "if(d.roomActive&&curTab!=='room'){$('rban').className='banner';}else if(!d.roomActive){$('rban').className='banner hide';}" +
@@ -1453,6 +1462,12 @@ namespace RoomfillDash
             "if(is71){h+=\"<div class='rrow mid'>\"+spkNode('SL',st)+\"<div class='seat'>YOU</div>\"+spkNode('SR',st)+\"</div>\";h+=\"<div class='rrow'>\"+spkNode('BL',st)+spkNode('BR',st)+\"</div>\";}" +
             "else{h+=\"<div class='rrow'><div class='seat'>YOU</div></div>\";h+=\"<div class='rrow'>\"+spkNode('SL',st)+spkNode('SR',st)+\"</div>\";}" +
             "h+=\"</div>\";return h;}" +
+            "function fixNode(n,x){var v=x.fix[n];if(!v)return '';var t=v[0]>-0.05,d=v[1]<0.05;return \"<div class='spk fix'>\"+(n==='LFE'?'SUB':n)+\"<small\"+(t?'':\" class='t'\")+\">\"+(t?'0':v[0].toFixed(1))+\" dB</small><small\"+(d?'':\" class='d'\")+\">\"+(d?'0':'+'+v[1].toFixed(1))+\" ms</small></div>\";}" +
+            "function seatMap(x){function r(l){var h='';for(var i=0;i<l.length;i++)h+=l[i]?fixNode(l[i],x):\"<div class='seat'>\"+esc(x.name)+\"</div>\";return \"<div class='rrow'>\"+h+\"</div>\";}var h=\"<div class='room'>\"+r(['FL','C','FR'])+r(['LFE'])+(x.fix.BL?r(['SL','','SR'])+r(['BL','BR']):r([''])+r(['SL','SR']))+\"</div><div class='muted'>\"+esc(x.summary)+\"</div>\";for(var i=0;i<x.notes.length;i++)h+=\"<div class='fix'>\"+esc(x.notes[i])+\"</div>\";return h;}" +
+            "var seatHtml='';function renderSeats(d){var l=d.seats||[],a=d.activeSeat,cur=null,h='';$('s-tag').textContent=d.learning?'learning...':'';if(!l.length)h=\"<div class='muted'>No seat measured yet: open the Room check tab.</div>\";" +
+            "else{h=\"<div class='btns'><button class='btn\"+(a===0?' on':'')+\"' onclick='useSeat(0)'>Off</button>\";for(var i=0;i<l.length;i++){if(l[i].id===a)cur=l[i];h+=\"<button class='btn\"+(l[i].id===a?' on':'')+\"' onclick='useSeat(\"+l[i].id+\")'\"+(l[i].ok?'':' disabled')+\">\"+esc(l[i].name)+\"</button>\";}h+='</div>';if(a<0)h+=\"<div class='muted' style='margin-top:8px'>Your own room.txt is in use.</div>\";if(cur&&cur.ok)h+=seatMap(cur);}" +
+            "if(h!==seatHtml){seatHtml=h;$('s-body').innerHTML=h;}}" +
+            "function useSeat(n){$('s-msg').textContent='Switching...';fetch('/api/room/seat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seat:n})}).then(function(r){return r.json();}).then(function(j){$('s-msg').textContent=j.ok?'':(j.error||'failed');if(j.seats)renderSeats(j);if(j.phase)renderRoom(j);}).catch(function(){$('s-msg').textContent='Request failed';});}" +
             "function renderTest(st){testState=st;updateBanner();$('t-tag').textContent=(st.phase||'idle').toUpperCase();var key=st.phase+':'+st.index;if(key!==lastPickKey){picking=false;lastPickKey=key;}" +
             "var b=$('t-body'),h='';" +
             "if(st.phase==='idle'||st.phase==='error'){" +
@@ -1569,9 +1584,9 @@ namespace RoomfillDash
             "renderRoom(j);setTimeout(function(){var pArr=stopCap(),pDb=bandDb(pArr,micSr,0.8),snr=pDb-nDb;" +
             "fetch('/api/room/probe/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({noiseDb:Math.round(nDb*10)/10,probeDb:Math.round(pDb*10)/10,snrDb:Math.round(snr*10)/10})}).then(function(r){return r.json();}).then(function(st){renderRoom(st);if(st.probeResult&&!st.probeResult.ok&&levelDb<-12&&!st.active){runLevelProbe(Math.min(-12,levelDb+6));return;}$('r-msg').textContent=(st.probeResult&&st.probeResult.ok)?'Loud enough. Now start the seat.':'Still too quiet: turn the soundbar up and run the probe again.';}).catch(function(){$('r-msg').textContent='Probe request failed';});},3200);" +
             "}).catch(function(){stopCap();$('r-msg').textContent='Probe request failed';});},1000);}" +
-            "function runSeatSweep(seat){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
+            "function runSeatSweep(seat,name){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
             "$('r-msg').textContent='Starting seat '+seat+' sweep - keep phone still...';startCap();" +
-            "fetch('/api/room/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seat:seat,quick:roomQuick})}).then(function(r){return r.json();}).then(function(j){" +
+            "fetch('/api/room/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seat:seat,quick:roomQuick,name:clean(name)})}).then(function(r){return r.json();}).then(function(j){" +
             "if(!j.ok){stopCap();$('r-msg').textContent='Error: '+(j.error||'play failed');if(j.state)renderRoom(j.state);return;}" +
             "renderRoom(j);var waitTimer=setInterval(function(){fetch('/api/room/state',look()).then(function(r){return r.json();}).then(function(st){renderRoom(st);" +
             "if(st.phase==='aborted'||st.phase==='error'){clearInterval(waitTimer);stopCap();$('r-msg').textContent='Stopped: '+(st.error||st.phase);return;}" +
@@ -1589,26 +1604,20 @@ namespace RoomfillDash
             "if(st.probeResult){h+=\"<div class='pf \"+(st.probeResult.ok?'ok':'err')+\"'>Noise \"+st.probeResult.noiseDb.toFixed(1)+\" dB, probe \"+st.probeResult.probeDb.toFixed(1)+\" dB, SNR \"+st.probeResult.snrDb.toFixed(1)+\" dB \"+(st.probeResult.ok?'(loud enough)':'(too quiet)')+\"</div>\";}" +
             "h+=\"<div class='btns' style='margin-top:8px'><button class='btn' onclick='runLevelProbe(\"+(st.probeLevelDb||-40)+\")'\"+((st.preflightOk&&micProcOff&&!st.active)?'':' disabled')+\">Run probe</button>\"+" +
             "\"<button class='btn warnbtn' onclick='runLevelProbe(\"+nextLvl+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&(st.probeLevelDb||-40)<-12)?'':' disabled')+\">Step +6 dB</button></div></div>\";" +
-            "h+=\"<div class='stepbox'><div class='h'><span>3. SEAT SWEEPS</span><span>\"+(st.seats||[]).length+\" / \"+(st.targetSeats||3)+\" captured</span></div>\";" +
-            "if(st.playing){h+=\"<div class='tbig'>Measuring Seat \"+st.currentSeat+\" (\"+esc(st.activeChannel)+\")</div><div class='bar' style='margin:8px 0'><div class='fill c' style='width:\"+(st.progressPct||0)+\"%'></div></div><div class='btns'><button class='btn wide stopbtn' onclick=\\\"roomPost('/api/room/stop',{})\\\">Stop</button></div>\";}" +
-            "else if(uploadingNow){h+=\"<div class='tsub'>Uploading raw float32 WAV: \"+uploadPct+\"%</div><div class='bar'><div class='fill' style='width:\"+uploadPct+\"%'></div></div>\";}" +
-            "else{h+=\"<label class='chk'><input type='checkbox' \"+(roomQuick?'checked ':'')+\"onchange='roomQuick=this.checked'> Quick sweep (2^17 samples, ~30 s)</label>\"+" +
-            "\"<div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+(st.currentSeat||1)+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&st.probeResult&&(st.probeResult.ok||st.probeLevelDb>=-12))?'':' disabled')+\">Start seat \"+(st.currentSeat||1)+\"</button></div>\"+(st.probeResult?'':\"<div class='muted'>Run the level probe first.</div>\");}" +
-            "if((st.seats||[]).length){h+=\"<div style='margin-top:8px'>\";for(var i=0;i<st.seats.length;i++){var sr=st.seats[i];h+=\"<div class='ev'><b>\"+esc(sr.label)+\":</b> \"+(sr.error?(\"<span class='c-red'>\"+esc(sr.error)+\"</span>\"):(sr.refsMatched+'/'+sr.refsTotal+' refs, drift '+sr.clockDriftPpm.toFixed(1)+' ppm'))+\"</div>\";}h+=\"</div>\";}" +
-            "var oks=(st.seats||[]).filter(function(x){return !x.error;});if(oks.length){h+=\"<div class='muted' style='margin-top:8px'>Correct the sound for:</div><div class='btns' style='margin-top:8px'>\";" +
-            "for(var i=0;i<oks.length;i++)h+=\"<button class='btn' onclick=\\\"roomPost('/api/room/analyze',{seat:\"+oks[i].seat+\"})\\\"\"+(st.active?' disabled':'')+\">Seat \"+oks[i].seat+\"</button>\";" +
-            "if(oks.length>1)h+=\"<button class='btn' onclick=\\\"roomPost('/api/room/analyze',{})\\\"\"+(st.active?' disabled':'')+\">Average of all</button>\";h+=\"</div>\";}h+=\"</div>\";" +
-            "if(st.analysis&&st.analysis.channels){var a=st.analysis;" +
-            "h+=\"<div class='stepbox'><div class='h'><span>4. REVIEW &amp; APPLY</span><span>\"+(a.safetyOk?'SAFE CUT-ONLY':'CHECK')+\"</span></div>\";" +
-            "h+=\"<div class='tsub'>\"+esc(a.summary)+\"</div>\";" +
-            "h+=\"<table class='rtbl'><tr><th>Ch</th><th>Arr ms</th><th>Del ms</th><th>Lvl dB</th><th>Trim dB</th></tr>\";" +
-            "for(var i=0;i<a.channels.length;i++){var c=a.channels[i];h+=\"<tr><td>\"+esc(c.name)+\"</td><td>\"+c.arrivalMs.toFixed(2)+\"</td><td>\"+c.delayMs.toFixed(2)+\"</td><td>\"+c.levelDb.toFixed(1)+\"</td><td>\"+(c.isLfe?'-':c.trimDb.toFixed(2))+\"</td></tr>\";}" +
-            "h+=\"</table>\";" +
-            "for(var i=0;i<(a.notes||[]).length;i++)h+=\"<div class='fix'>\"+esc(a.notes[i])+\"</div>\";" +
-            "h+=\"<pre class='code'>\"+esc(a.proposedRoomTxt)+\"</pre>\";" +
-            "h+=\"<div class='btns'><button class='btn okbtn' onclick=\\\"roomPost('/api/room/apply',{})\\\"\"+(a.safetyOk?'':' disabled')+\">Apply room.txt</button><button class='btn stopbtn' onclick=\\\"roomPost('/api/room/discard',{})\\\">Discard</button></div></div>\";}" +
-            "if(st.phase==='applied'){h+=\"<div class='pf ok'>room.txt applied!\"+(st.backupPath?(' Backup saved.'):'')+\"</div>\";}" +
-            "b.innerHTML=h;}" +
+            "h+=\"<div class='stepbox'><div class='h'><span>3. MEASURE A SEAT</span></div>\";" +
+            "var can=(st.preflightOk&&micProcOff&&!st.active&&st.probeResult&&(st.probeResult.ok||st.probeLevelDb>=-12))?'':' disabled',sl=st.seats||[];" +
+            "if(st.playing){h+=\"<div class='tbig'>Measuring \"+esc(seatName(st))+\" (\"+esc(st.activeChannel)+\")</div><div class='bar' style='margin:8px 0'><div class='fill c' style='width:\"+(st.progressPct||0)+\"%'></div></div><div class='btns'><button class='btn wide stopbtn' onclick=\\\"roomPost('/api/room/stop',{})\\\">Stop</button></div>\";}" +
+            "else if(uploadingNow){h+=\"<div class='tsub'>Sending the recording: \"+uploadPct+\"%</div><div class='bar'><div class='fill' style='width:\"+uploadPct+\"%'></div></div>\";}" +
+            "else{if(!st.probeResult)h+=\"<div class='muted'>Run the level probe first.</div>\";h+=\"<label class='chk'><input type='checkbox' \"+(roomQuick?'checked ':'')+\"onchange='roomQuick=this.checked'> Quick sweep (~30 s, less exact)</label>\";" +
+            "if(sl.length<9)h+=\"<input class='nm' maxlength='16' placeholder='Name of a new seat' value='\"+escA(newSeat)+\"' oninput='newSeat=this.value'><div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+st.currentSeat+\",newSeat)'\"+can+\">Measure this new seat</button></div>\";}h+='</div>';" +
+            "if(sl.length){h+=\"<div class='stepbox'><div class='h'><span>SAVED SEATS</span><span>\"+(st.learning?'learning...':'')+\"</span></div>\";for(var i=0;i<sl.length;i++){var x=sl[i],on=x.id===st.activeSeat;h+=\"<div style='padding:8px 0;border-top:1px solid #20262e'><b>\"+esc(x.name)+\"</b> <span class='\"+(on?'c-green':'muted')+\"'>\"+(on?'in use':esc(x.measured))+\"</span><div class='\"+(x.ok?'muted':'c-red')+\"'>\"+esc(x.ok?x.summary:x.error)+\"</div>\";" +
+            "if(editSeat===x.id)h+=\"<input class='nm' maxlength='16' value='\"+escA(editName)+\"' oninput='editName=this.value'><div class='btns'><button class='btn okbtn' onclick='saveName()'>Save name</button><button class='btn' onclick='done();again()'>Cancel</button><button class='btn wide badbtn' onclick='dropSeat()'>Remove from the list</button></div>\";" +
+            "else h+=\"<div class='btns' style='margin-top:8px'><button class='btn\"+(on?' on':'')+\"' onclick='useSeat(\"+(on?0:x.id)+\")'\"+(x.ok?'':' disabled')+\">\"+(on?'Turn off':'Use')+\"</button><button class='btn' onclick='editIt(\"+x.id+\")'>Rename</button><button class='btn wide' onclick='runSeatSweep(\"+x.id+\")'\"+can+\">Measure again</button></div>\";h+='</div>';}h+='</div>';}" +
+            "if(h!==roomHtml_){var ae=document.activeElement;if(ae&&ae.className==='nm'&&b.contains(ae))return;roomHtml_=h;b.innerHTML=h;}}" +
+            "var newSeat='',editSeat=0,editName='',roomHtml_='';function escA(s){return esc(s).replace(/'/g,'&#39;').replace(/\"/g,'&quot;');}function done(){var e=document.activeElement;if(e&&e.blur)e.blur();editSeat=0;}function again(){roomHtml_='';if(roomState)renderRoom(roomState);}" +
+            "function seatName(st){for(var i=0;i<st.seats.length;i++)if(st.seats[i].id===st.currentSeat)return st.seats[i].name;return newSeat||('Seat '+st.currentSeat);}" +
+            "function editIt(n){editSeat=n;for(var i=0;i<roomState.seats.length;i++)if(roomState.seats[i].id===n)editName=roomState.seats[i].name;again();}" +
+            "function clean(s){return String(s||'').replace(/[\"\\\\]/g,'').trim();}function saveName(){var n=editSeat;done();roomPost('/api/room/name',{seat:n,name:clean(editName)});}function dropSeat(){var n=editSeat;done();roomPost('/api/room/remove',{seat:n});}" +
             "var rBusy=false;function pollRoom(){if(rBusy||document.hidden)return;rBusy=true;fetch('/api/room/state',look()).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderRoom).catch(function(){}).then(function(){rBusy=false;});}" +
             "function send(cmd){$('msg').textContent='Sending '+cmd+'...';fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json().then(function(j){$('msg').textContent=j.ok?('Sent: '+cmd):('Error: '+(j.error||r.status));poll();});}).catch(function(e){$('msg').textContent='Request failed';});}" +
             "var busy=false;function poll(){if(busy||document.hidden)return;busy=true;fetch('/api/state',look()).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(render).catch(function(){$('conn').className='card';}).then(function(){busy=false;});}" +

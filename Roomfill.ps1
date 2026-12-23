@@ -2226,6 +2226,7 @@ namespace RoomfillDash
         public void NL() { Lines.Add(cur); cur = new List<Seg>(); }
         public int CurLen { get { return Len(cur); } }
         public void Pad(int n) { if (n > 0) W(new string(' ', n)); }
+        public static string Text(List<Seg> l) { return string.Concat(l.Select(x => x.T).ToArray()); }
         public static int Len(List<Seg> l) { int n = 0; foreach (var s in l) n += s.T.Length; return n; }
         public void Add(Fb other) { if (cur.Count > 0) NL(); Lines.AddRange(other.Lines); }
     }
@@ -2273,6 +2274,7 @@ namespace RoomfillDash
         public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo(); public WebInfo Web;
         public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
         public bool AiInstalled;
+        public string Seat = "";        // the seat the sound is corrected for
         public bool Suspended;          // Roomfill.ps1 suspend: everything is off on purpose
         public UpdateInfo Update = new UpdateInfo();
         public double Night, Boost;     // tuning.txt, 0..1
@@ -2653,7 +2655,7 @@ namespace RoomfillDash
             foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" }, new[] { "N", "night" }, new[] { "V", "voices" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" ROOM   ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "correction" }, new[] { "T", "speakers" }, new[] { "D", "dialogue" }, new[] { "B", "blind A/B" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "seat: " + (c.Seat.Length > 0 ? c.Seat : "off") }, new[] { "T", "speakers" }, new[] { "D", "dialogue" }, new[] { "B", "blind A/B" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
             bool webOn = c.Web != null && c.Web.Running;
@@ -2668,6 +2670,8 @@ namespace RoomfillDash
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
         }
+
+        static string Cut(string s, int n) { return s.Length <= n ? s : s.Substring(0, Math.Max(0, n - 3)) + "..."; }
 
         static void SpkBox(Fb f, string name, SpeakerTestSnapshot st)
         {
@@ -2893,7 +2897,39 @@ namespace RoomfillDash
             return f.Lines;
         }
 
-        public static List<List<Seg>> BuildRoomProbe(RoomProbeSnapshot st, bool webOn, string version, string msg, int W)
+        /// <summary>The room with what the correction does to each speaker: how much quieter, how much later.</summary>
+        public static void SeatMap(Fb f, RoomAnalysis a, string who, int W)
+        {
+            const int cw = 13, iw = 53; int pad = Math.Max(2, (W - iw - 2) / 2);
+            Action<string[]> row = delegate(string[] names)
+            {
+                int gap = (iw - names.Length * cw) / (names.Length + 1);
+                for (int k = 0; k < 3; k++)
+                {
+                    f.Pad(pad); f.W(Glyph.V, Col.DarkGray); int used = 0;
+                    foreach (string n in names)
+                    {
+                        var c = a.Channels.FirstOrDefault(x => x.Name == n);
+                        bool you = n == "you", still = c == null || (k == 1 ? c.TrimDb > -0.05 : c.DelayMs < 0.05);
+                        string t = you ? (k == 0 ? who : "") : c == null ? "" : k == 0 ? (n == "LFE" ? "SUB" : n) : k == 1 ? (still ? "0 dB" : F("{0:0.0} dB", c.TrimDb)) : (still ? "0 ms" : F("+{0:0.0} ms", c.DelayMs));
+                        int w = you ? cw + 4 : cw, l = Math.Max(0, (w - t.Length) / 2), g = you ? gap - 2 : gap;
+                        if (used > 0 && names[Array.IndexOf(names, n) - 1] == "you") g = gap - 2;
+                        f.Pad(g + l); f.W(t, you ? Col.White : k == 0 ? Col.Cyan : still ? Col.DarkGray : k == 1 ? Col.Yellow : Col.Green); f.Pad(Math.Max(0, w - l - t.Length));
+                        used += g + w;
+                    }
+                    f.Pad(Math.Max(0, iw - used)); f.W(Glyph.V, Col.DarkGray); f.NL();
+                    if (names.Length == 1 && names[0] == "you") break;
+                }
+            };
+            f.Pad(pad); f.W(Glyph.TL + Glyph.Rep(Glyph.H, iw) + Glyph.TR, Col.DarkGray); f.NL();
+            row(new[] { "FL", "C", "FR" }); row(new[] { "LFE" });
+            if (a.LayoutCh == 8) { row(new[] { "SL", "you", "SR" }); row(new[] { "BL", "BR" }); }
+            else { row(new[] { "you" }); row(new[] { "SL", "SR" }); }
+            f.Pad(pad); f.W(Glyph.BL + Glyph.Rep(Glyph.H, iw) + Glyph.BR, Col.DarkGray); f.NL();
+        }
+
+        /// <param name="naming">the name being typed, or null</param>
+        public static List<List<Seg>> BuildRoomProbe(RoomProbeSnapshot st, bool webOn, string version, string msg, int W, string naming = null)
         {
             var f = new Fb();
             if (st == null) st = new RoomProbeSnapshot();
@@ -2915,10 +2951,10 @@ namespace RoomfillDash
             }
 
             // Room.txt status strip
-            f.W("  room.txt    ", Col.DarkGray);
-            if (!st.RoomTxtExists) f.W("not calibrated yet", Col.DarkGray);
-            else if (st.RoomTxtActive) f.W(Glyph.On + " ACTIVE (cut-only levels + delays, PC PCM only)", Col.Green);
-            else f.W(Glyph.Off + " bypassed  [C] enable", Col.Yellow);
+            f.W("  correction  ", Col.DarkGray);
+            if (st.InUse != null) f.W(Glyph.On + " " + st.InUse.Name + "  (PC sound only)", Col.Green);
+            else if (st.ActiveSeat < 0) f.W(Glyph.On + " your own room.txt", Col.Green);
+            else f.W("off", Col.DarkGray);
             f.NL();
 
             // Preflight + Mic
@@ -2943,7 +2979,7 @@ namespace RoomfillDash
             {
                 f.W("  level probe ", Col.DarkGray);
                 f.W(F("{0:0} dBFS  noise {1:0.0} dB  probe {2:0.0} dB  SNR {3:0.0} dB ", st.ProbeResult.LevelDb, st.ProbeResult.NoiseDb, st.ProbeResult.ProbeDb, st.ProbeResult.SnrDb), st.ProbeResult.Ok ? Col.Green : Col.Yellow);
-                f.W(st.ProbeResult.Ok ? "(OK >= 30 dB)" : "(low: step +6 dB)", st.ProbeResult.Ok ? Col.Green : Col.Yellow);
+                f.W(st.ProbeResult.Ok ? "(loud enough)" : "(too quiet)", st.ProbeResult.Ok ? Col.Green : Col.Yellow);
                 f.NL();
             }
             f.NL();
@@ -2966,56 +3002,37 @@ namespace RoomfillDash
                 Frac(f, pct, Math.Max(10, W - 44), Col.Green); f.NL(); f.NL();
             }
 
-            // Seats summary
-            Title(f, "CAPTURED SEATS (" + st.Seats.Count + "/" + st.TargetSeats + ")", W);
-            if (st.Seats.Count == 0) { f.W("  no seats captured yet (use the Room check tab on the phone)", Col.DarkGray); f.NL(); }
-            else
+            Title(f, "SEATS", W, st.Learning ? "learning from the recordings..." : "");
+            if (st.Seats.Count == 0) { f.W("  none measured yet: open the Room check tab in the phone app", Col.DarkGray); f.NL(); }
+            foreach (var s in st.Seats)
             {
-                foreach (var s in st.Seats)
-                {
-                    if (!string.IsNullOrEmpty(s.Error)) { f.W("  Seat " + s.Seat + ": " + s.Error, Col.Yellow); f.NL(); }
-                    else
-                    {
-                        f.W("  Seat " + s.Seat + "  ", Col.White);
-                        f.W(F("{0}/{1} refs  offset {2:0.0} ms  drift {3:+0.0;-0.0;0.0} ppm  rms {4:0.00} ms", s.RefsMatched, s.RefsTotal, s.ClockOffsetMs, s.ClockDriftPpm, s.ClockRmsMs), Col.DarkCyan);
-                        f.NL();
-                    }
-                }
+                bool on = s.Id == st.ActiveSeat;
+                f.W("  "); f.W("[" + s.Id + "]", Col.Cyan); f.W(" " + s.Name.PadRight(17), on ? Col.Green : Col.White);
+                f.W(on ? Glyph.On + " in use   " : "           ", Col.Green);
+                if (!s.Fix.Ok) f.W(Cut(s.Fix.Error, W - 36), Col.Yellow);
+                else f.W("measured " + s.Measured.ToString("yyyy-MM-dd HH:mm") + F("   trims {0:0.0} dB, delays {1:0.0} ms at most", s.Fix.Channels.Min(x => x.TrimDb), s.Fix.MaxDelayMs), Col.DarkGray);
+                f.NL();
             }
             f.NL();
-
-            // Analysis / Review
-            if (st.Analysis != null && st.Analysis.Channels != null && st.Analysis.Channels.Count > 0)
+            if (st.InUse != null && st.InUse.Fix.Ok)
             {
-                var a = st.Analysis;
-                Title(f, "ANALYSIS & PROPOSED ROOM.TXT", W, a.SafetyOk ? "CUT-ONLY VERIFIED" : "CHECK");
-                f.W("  CH     ARRIVAL ms   SPREAD ms   LEVEL dB   DELAY ms   TRIM dB   SNR dB", Col.DarkGray); f.NL();
-                foreach (var c in a.Channels)
-                {
-                    string del = F("{0,6:0.00}", c.DelayMs);
-                    string trm = c.IsLfe ? "     -" : F("{0,6:0.00}", c.TrimDb);
-                    Col rc = c.SeatsValid == 0 ? Col.Red : (c.DelayMs > 15.0 ? Col.Yellow : Col.White);
-                    f.W(F("  {0,-5}  {1,10:0.00}   {2,9:0.00}   {3,8:0.0}     {4}    {5}   {6,6:0.0}", c.Name, c.ArrivalMs, c.ArrivalSpreadMs, c.LevelDb, del, trm, c.SnrDb), rc);
-                    f.NL();
-                }
-                foreach (string n in a.Notes)
-                {
-                    foreach (string l in Wrap(Glyph.Warn + " " + n, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
-                }
+                var a = st.InUse.Fix;
+                SeatMap(f, a, st.InUse.Name.Length > 13 ? st.InUse.Name : "( " + st.InUse.Name + " )", W);
+                f.W("  " + a.Summary, Col.DarkCyan); f.NL();
+                foreach (string n in a.Notes) foreach (string l in Wrap(Glyph.Warn + " " + n, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
                 f.NL();
             }
-
-            if (phase == "applied")
-            {
-                f.W("  " + Glyph.On + " Applied room.txt" + (string.IsNullOrEmpty(st.BackupPath) ? "." : " (backup: " + st.BackupPath + ")"), Col.Green); f.NL();
-                f.NL();
-            }
+            if (naming != null) { f.W("  New name: ", Col.White); f.W(naming + "_", Col.Cyan); f.NL(); }
 
             f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
             f.W(" ", Col.DarkGray);
-            if (phase == "review") { f.W("[Y]", Col.Cyan); f.W(" apply room.txt   "); f.W("[N]", Col.Cyan); f.W(" discard   "); }
-            else if (phase == "playing" || phase == "probing") { f.W("[Esc]", Col.Cyan); f.W(" abort sound   "); }
-            else { if (st.Seats.Count > 0) { f.W("[1-9]", Col.Cyan); f.W(" analyze that seat   "); f.W("[Enter]", Col.Cyan); f.W(" all   "); } f.W("[C]", Col.Cyan); f.W(" toggle corr   "); }
+            if (naming != null) { f.W("[Enter]", Col.Cyan); f.W(" save   "); f.W("[Esc]", Col.Cyan); f.W(" cancel"); f.NL(); return f.Lines; }
+            if (phase == "playing" || phase == "probing") { f.W("[Esc]", Col.Cyan); f.W(" abort sound   "); }
+            else if (st.Seats.Count > 0)
+            {
+                f.W("[C]", Col.Cyan); f.W(" next seat   "); f.W("[0]", Col.Cyan); f.W(" off   ");
+                if (st.InUse != null) { f.W("[N]", Col.Cyan); f.W(" rename   "); }
+            }
             if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
             f.W("[F]", Col.Cyan); f.W(" firewall   ");
             f.W("[Esc]/[Q]", Col.Cyan); f.W(" back"); f.NL();
@@ -3151,8 +3168,13 @@ namespace RoomfillDash
         {
             foreach (string p in Directory.GetFiles(dir, "seat-*.wav").OrderBy(x => x))
             {
-                int sr; var r = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(6, false, true, -18), RoomDsp.ReadWavMono(p, out sr), sr, 1, "", p);
+                int sr; var r = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(6, false, true, -18), RoomDsp.ReadWavMono(p, out sr), sr, 1, p);
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0}: {1}/{2} chirps, drift {3:0.0} ppm, rms {4:0.000} ms  {5}", Path.GetFileName(p), r.RefsMatched, r.RefsTotal, r.ClockDriftPpm, r.ClockRmsMs, r.Error));
+                var fx = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { r });
+                var map = new Fb(); if (fx.Ok) Dashboard.SeatMap(map, fx, "( you )", 80); foreach (var l in map.Lines) Console.WriteLine(Fb.Text(l));
+                File.WriteAllText(Path.ChangeExtension(Path.GetFileName(p), ".room.txt"), fx.ProposedRoomTxt);
+                Console.WriteLine("  " + fx.Summary + " " + string.Join(" ", fx.Notes.ToArray()));
+                foreach (var c in fx.Channels) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-4} {1,6:0.0} dB {2,5:0.0} ms   direct/echo {3:0.0} dB", c.Name, c.TrimDb, c.DelayMs, c.DirectDb));
                 foreach (var m in r.Channels) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-6} {1,7:0.00} ms {2,7:0.0} dB  snr {3,5:0.0}  {4} {5}", m.Name, m.ArrivalMs, m.LevelDb, m.SnrDb, m.Valid ? "ok" : "-", m.Note));
             }
             return 0;
@@ -3298,16 +3320,6 @@ namespace RoomfillDash
             }
             return summary;
         }
-        static string ToggleRoomCorrection()
-        {
-            string rtPath = RoomTxtStore.PathFor(eq);
-            bool ex, act;
-            RoomTxtStore.Inspect(rtPath, out ex, out act);
-            if (!ex) return "no room.txt yet: run [M] room check first";
-            string err;
-            if (!RoomTxtStore.SetEnabled(rtPath, !act, out err)) return "room.txt toggle failed: " + err;
-            return !act ? "room correction ENABLED (PC PCM only)" : "room correction BYPASSED";
-        }
         static void StopWeb()
         {
             if (web != null) { web.Stop(); web = null; }
@@ -3450,6 +3462,7 @@ namespace RoomfillDash
             Console.CursorVisible = false; Console.Clear();
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
+            string naming = null; int namingId = 0;
             bool qrView = false, testView = false, roomView = false, dlgView = false, abView = false, pickingWrong = false;
             var tap = new DialogueTap(); var input = new ConsoleInput(); bool restart = false; DateTime seen = DateTime.MinValue;
             string self = System.Reflection.Assembly.GetExecutingAssembly().Location; DateTime built = Built(self), look = DateTime.MinValue;
@@ -3457,6 +3470,7 @@ namespace RoomfillDash
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data);
             roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data, delegate { return RoomTxtStore.PathFor(eq); });
+            roomProbe.Load();
             speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : abTest.Locked ? "blind A/B test is running" : ""; };
             roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : abTest.Locked ? "blind A/B test is running" : ""; };
             string incPath = eq == null ? "" : Path.Combine(eq, @"config\roomfill.txt");
@@ -3498,6 +3512,7 @@ namespace RoomfillDash
                     }
                     var spkSnap = speakerTest.Snapshot();
                     var roomSnap = roomProbe.Snapshot();
+                    c.Seat = roomSnap.InUse != null ? roomSnap.InUse.Name : roomSnap.ActiveSeat < 0 ? "own" : "";
                     var abSnap = abTest.Snapshot();
                     if (abSnap.Active && !abView) { abView = true; testView = roomView = dlgView = false; tap.Stop(); Console.Clear(); }   // the main screen would give the mode away
                     string spkKey = spkSnap.Phase + ":" + spkSnap.Index;
@@ -3541,7 +3556,7 @@ namespace RoomfillDash
                     bool webRunning = web != null && web.Running;
                     var frame = qrView ? Dashboard.BuildQrModal(c.Web, showMsg, W)
                               : testView ? Dashboard.BuildSpeakerTest(spkSnap, pickingWrong, pickIdx, webRunning, c.Version, showMsg, W)
-                              : roomView ? Dashboard.BuildRoomProbe(roomSnap, webRunning, c.Version, showMsg, W)
+                              : roomView ? Dashboard.BuildRoomProbe(roomSnap, webRunning, c.Version, showMsg, W, naming)
                               : abView ? AbView.Build(abSnap, showMsg, W)
                               : dlgView ? DialogueView.Build(c, tap.Snapshot(DialogueView.Columns(W)), vt, showMsg, W)
                               : dash.Build(c, showMsg, W, maxEv);
@@ -3597,6 +3612,15 @@ namespace RoomfillDash
                     if (roomView)
                     {
                         msgUntil = DateTime.Now.AddSeconds(6);
+                        if (naming != null)
+                        {
+                            string err;
+                            if (key.Value.Key == ConsoleKey.Escape) naming = null;
+                            else if (key.Value.Key == ConsoleKey.Enter) { msg = roomProbe.RenameSeat(namingId, naming, out err) ? "seat renamed" : err; naming = null; }
+                            else if (key.Value.Key == ConsoleKey.Backspace) naming = naming.Substring(0, Math.Max(0, naming.Length - 1));
+                            else if (key.Value.KeyChar >= ' ' && naming.Length < 16) naming += key.Value.KeyChar;
+                            continue;
+                        }
                         if (key.Value.Key == ConsoleKey.Escape)
                         {
                             if (roomSnap.Active) { roomProbe.Abort("tui"); msg = "room probe aborted"; }
@@ -3611,23 +3635,14 @@ namespace RoomfillDash
                             continue;
                         }
                         if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
-                        if (ch == 'c') { string held = TestLock(); msg = held.Length > 0 ? held : ToggleRoomCorrection(); continue; }
-                        if (ch == 'y' && roomSnap.Phase == "review")
+                        if (roomSnap.Active) continue;
+                        if (ch == 'c') msg = roomProbe.NextSeat("dashboard");
+                        else if (ch >= '0' && ch <= '9')
                         {
                             string err; int code;
-                            msg = roomProbe.ApplyProposed("tui", out err, out code) ? "room.txt applied (backup saved)" : err;
-                            continue;
+                            msg = !roomProbe.UseSeat(ch - '0', "dashboard", out err, out code) ? err : ch == '0' ? "seat correction off" : "";
                         }
-                        if (ch == 'n' && roomSnap.Phase == "review")
-                        {
-                            roomProbe.Discard("tui"); msg = "proposed room.txt discarded"; continue;
-                        }
-                        if ((key.Value.Key == ConsoleKey.Enter || (ch >= '1' && ch <= '9')) && roomSnap.Seats.Count > 0 && !roomSnap.Active)
-                        {
-                            string err; int code;
-                            msg = roomProbe.RunAnalyze(ch >= '1' && ch <= '9' ? ch - '0' : 0, out err, out code) ? "analysis ready: review and press [Y] to apply" : err;
-                            continue;
-                        }
+                        else if (ch == 'n' && roomSnap.InUse != null) { naming = roomSnap.InUse.Name; namingId = roomSnap.InUse.Id; }
                         continue;
                     }
                     if (testView)
@@ -3748,7 +3763,7 @@ namespace RoomfillDash
                         case 'd': dlgView = true; tap.Start(); Console.Clear(); break;
                         case 'b': abView = true; Console.Clear(); break;
                         case 'm': roomView = true; Console.Clear(); break;
-                        case 'c': msg = ToggleRoomCorrection(); break;
+                        case 'c': msg = roomProbe.NextSeat("dashboard"); break;
                         case 'f': msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); break;
                         case 'l': RunScript(c.Layout == "stereo" ? "surround" : "stereo", ref msg); break;
                         case 'o':
@@ -3920,7 +3935,15 @@ namespace RoomfillDash
             // room probe TUI view width checks
             var rpIdle = new RoomProbeSnapshot { Phase = "idle", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true };
             var rpPlay = new RoomProbeSnapshot { Phase = "playing", Playing = true, LayoutCh = 6, MaskHex = "0x60F", CurrentSeat = 1, ActiveChannel = "FR", ProgressPct = 42, PreflightOk = true };
-            var rpRev = new RoomProbeSnapshot { Phase = "review", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true, Analysis = new RoomAnalysis { Ok = true, SafetyOk = true, Summary = "room check: 3 seat(s), max delay 5.2 ms, level spread 4.5 dB", Channels = new List<RoomChannelSummary> { new RoomChannelSummary { Name = "FL", ArrivalMs = 0.0, DelayMs = 5.2, LevelDb = -2.0, TrimDb = -4.0, SeatsValid = 3, SnrDb = 38.0 } }, Notes = new List<string> { "channel level spread is 4.5 dB (> 4 dB): adjust soundbar trims first if possible." } } };
+            var rpFix = new RoomAnalysis { Ok = true, Summary = "Uncorrected, the rears are 5.5 ms late and 9.3 dB quieter here.", Notes = new List<string> { "the rears stay 4 dB too quiet here: raise the rear level on the bar, then measure again." } };
+            foreach (var sp in TestSignal.OrderFor(8)) rpFix.Channels.Add(new RoomChannelSummary { Name = sp.Name, IsLfe = sp.Name == "LFE", DelayMs = 12.3, TrimDb = -10.4, SeatsValid = 1 });
+            var rpFix71 = new RoomAnalysis { Ok = true, LayoutCh = 8, Summary = "x", Channels = rpFix.Channels };
+            var rpRev = new RoomProbeSnapshot { Phase = "ready", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true, ActiveSeat = 1, Seats = new List<SavedSeat> { new SavedSeat { Id = 1, Name = "Sixteen letters!", Fix = rpFix }, new SavedSeat { Id = 2, Name = "Bed", Fix = new RoomAnalysis { Error = new string('x', 200) } } } };
+            var rpMap = Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Select(Fb.Text).ToList();
+            int mapTop = rpMap.FindIndex(l => l.Contains(" FL ")), mapW = rpMap[mapTop].TrimEnd().Length;
+            if (Enumerable.Range(mapTop, 10).All(k => rpMap[k].TrimEnd().Length == mapW) && rpMap.Count(l => l.Contains("-10.4 dB")) == 4 && rpMap.Count(l => l.Contains("+12.3 ms")) == 3 && rpMap.Any(l => l.Contains("Sixteen letters!") && l.Trim().Length == mapW - (rpMap[mapTop].Length - rpMap[mapTop].TrimStart().Length))) Console.WriteLine("PASS  room map: straight edges, every speaker's change shown"); else { Console.WriteLine("FAIL  room map: straight edges, every speaker's change shown"); fail++; }
+            rpRev.Seats[0].Fix = rpFix71; var rp71 = Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Select(Fb.Text).ToList(); rpRev.Seats[0].Fix = rpFix;
+            if (rp71.Any(l => l.IndexOf(" SL ") >= 0 && l.IndexOf(" SL ") < l.IndexOf("Sixteen") && l.IndexOf("Sixteen") < l.IndexOf(" SR ")) && rp71.Any(l => l.Contains(" BL "))) Console.WriteLine("PASS  room map: 7.1 has the seat between the sides"); else { Console.WriteLine("FAIL  room map: 7.1 has the seat between the sides"); fail++; }
             int wRp = Dashboard.BuildRoomProbe(rpIdle, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
                     + Dashboard.BuildRoomProbe(rpPlay, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
                     + Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Count(l => Fb.Len(l) > 104);
@@ -4942,6 +4965,13 @@ namespace RoomfillDash
             return null;
         }
 
+        // A seat's name may be in any language; the page leaves quotes and backslashes out.
+        static string ParseName(string body)
+        {
+            var m = Regex.Match(body ?? "", "\"name\"\\s*:\\s*\"([^\"\\\\]*)\"");
+            return m.Success ? m.Groups[1].Value : "";
+        }
+
         static int? ParseJsonInt(string body, string key)
         {
             if (string.IsNullOrEmpty(body)) return null;
@@ -5022,7 +5052,7 @@ namespace RoomfillDash
                 return new WebResponse { Status = 200, ContentType = "application/json; charset=utf-8", Body = RoomProbeJson.ToJson(rp.Snapshot()), SetCookie = setCookie };
             }
 
-            if (method == "POST" && (p == "/api/room/probe" || p == "/api/room/play" || p == "/api/room/analyze" || p == "/api/room/apply" || p == "/api/room/discard"))
+            if (method == "POST" && (p == "/api/room/probe" || p == "/api/room/play" || p == "/api/room/seat" || p == "/api/room/name" || p == "/api/room/remove"))
             {
                 if (!AllowCommand(now))
                     return new WebResponse { Status = 429, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":\"rate limited\"}", SetCookie = setCookie };
@@ -5033,14 +5063,12 @@ namespace RoomfillDash
                 {
                     int seat = ParseJsonInt(body, "seat") ?? 1;
                     bool quick = ParseJsonBool(body, "quick") ?? false;
-                    ok = rp.StartSeatPlay(seat, quick, "phone", out err, out code);
+                    ok = rp.StartSeatPlay(seat, quick, "phone", out err, out code, ParseName(body));
                 }
-                else if (p == "/api/room/analyze")
-                    ok = rp.RunAnalyze(ParseJsonInt(body, "seat") ?? 0, out err, out code);
-                else if (p == "/api/room/apply")
-                    ok = rp.ApplyProposed("phone", out err, out code);
-                else if (p == "/api/room/discard")
-                    rp.Discard("phone");
+                else if (p == "/api/room/seat")
+                    ok = rp.UseSeat(ParseJsonInt(body, "seat") ?? -1, "phone", out err, out code);
+                else if (p == "/api/room/name") { ok = rp.RenameSeat(ParseJsonInt(body, "seat") ?? 0, ParseName(body), out err); code = ok ? 200 : 404; }
+                else if (p == "/api/room/remove") { ok = rp.RemoveSeat(ParseJsonInt(body, "seat") ?? 0, "phone", out err); code = ok ? 200 : 409; }
 
                 string state = RoomProbeJson.ToJson(rp.Snapshot());
                 if (ok)
@@ -5460,6 +5488,7 @@ namespace RoomfillDash
 
             sb.Append(",\"roomActive\":").Append(room != null && room.Active ? "true" : "false")
               .Append(",\"roomPhase\":").Append(Esc(room != null ? room.Phase : "idle"));
+            RoomProbeJson.Seats(sb, room ?? new RoomProbeSnapshot());
             sb.Append(",\"night\":").Append(Num(c.Night)).Append(",\"boost\":").Append(Num(c.Boost)).Append(",\"nightDb\":").Append(Num(live ? shm.NightDb : 0));
             sb.Append(",\"abActive\":").Append(abActive ? "true" : "false");
 
@@ -5838,6 +5867,8 @@ namespace RoomfillDash
             ".spk.ok{background:#123426;border-color:var(--green);color:#9ef5c0}" +
             ".spk.wrong{background:#3a2f12;border-color:var(--yellow);color:#f9de8a}" +
             ".spk.silent{background:#3b1616;border-color:var(--red);color:#ffb0b0}" +
+            ".spk small{display:block;font-weight:500;font-size:11px;color:var(--dim)}.spk.fix{color:var(--cyan)}.spk small.t{color:var(--yellow)}.spk small.d{color:var(--green)}" +
+            "input.nm{width:100%;min-height:44px;border-radius:10px;border:1px solid var(--line);background:#0f1318;color:var(--fg);font-family:inherit;font-size:16px;padding:8px 12px;margin:8px 0}" +
             ".seat{font-size:11px;color:var(--dim);border:1px dashed var(--line);border-radius:99px;padding:5px 14px;letter-spacing:.04em}" +
             "@keyframes pulse{from{transform:scale(1)}to{transform:scale(1.08)}}" +
             ".btn.okbtn{background:#123426;border-color:var(--green);color:#c7f9db}" +
@@ -5875,6 +5906,7 @@ namespace RoomfillDash
             "<section id='t-status'>" +
             "<div class='card'><div class='h'><span>SIGNAL PATH</span><span id='ts'></span></div>" +
             "<div id='head' class='head'>Loading...</div><div id='notes'></div><div id='stages' class='stages'></div></div>" +
+            "<div class='card'><div class='h'><span>SEAT</span><span id='s-tag'></span></div><div id='s-body'><div class='muted'>Loading...</div></div><div id='s-msg' class='msg'></div></div>" +
             "<div class='card'><div class='h'><span>LEVELS</span><span id='lvlSrc'></span></div><div id='levels'></div></div>" +
             "<div class='card'><div class='h'><span>SOURCES</span></div><div id='sources'></div></div>" +
             "<div class='card'><div class='h'><span>UPMIX &amp; AI</span><span id='aiTag'></span></div><div id='upmix'></div><div id='scenes'></div></div>" +
@@ -5954,7 +5986,7 @@ namespace RoomfillDash
             "$('b-sur').className='btn'+(d.layout!=='stereo'?' on':'');$('b-ste').className='btn'+(d.layout==='stereo'?' on':'');" +
             "$('b-n0').className='btn'+(!d.night?' on':'');$('b-n1').className='btn'+(d.night?' on':'');$('b-v0').className='btn wide'+(d.boost<0.25?' on':'');$('b-v1').className='btn'+(d.boost>=0.25&&d.boost<0.75?' on':'');$('b-v2').className='btn'+(d.boost>=0.75?' on':'');" +
             "$('curNight').textContent=(d.night||d.boost)&&d.mode==='off'?'waits for the upmix':d.nightDb<-0.5?'holding back '+(-d.nightDb).toFixed(0)+' dB':'';" +
-            "$('b-tv').disabled=!(d.target&&d.target.active);" +
+            "renderSeats(d);$('b-tv').disabled=!(d.target&&d.target.active);" +
             "if(d.testActive&&curTab!=='test'){$('tban').className='banner';}else if(!d.testActive){$('tban').className='banner hide';}" +
             "$('aban').className=d.abActive&&curTab!=='ab'?'banner':'banner hide';" +
             "if(d.roomActive&&curTab!=='room'){$('rban').className='banner';}else if(!d.roomActive){$('rban').className='banner hide';}" +
@@ -5966,6 +5998,12 @@ namespace RoomfillDash
             "if(is71){h+=\"<div class='rrow mid'>\"+spkNode('SL',st)+\"<div class='seat'>YOU</div>\"+spkNode('SR',st)+\"</div>\";h+=\"<div class='rrow'>\"+spkNode('BL',st)+spkNode('BR',st)+\"</div>\";}" +
             "else{h+=\"<div class='rrow'><div class='seat'>YOU</div></div>\";h+=\"<div class='rrow'>\"+spkNode('SL',st)+spkNode('SR',st)+\"</div>\";}" +
             "h+=\"</div>\";return h;}" +
+            "function fixNode(n,x){var v=x.fix[n];if(!v)return '';var t=v[0]>-0.05,d=v[1]<0.05;return \"<div class='spk fix'>\"+(n==='LFE'?'SUB':n)+\"<small\"+(t?'':\" class='t'\")+\">\"+(t?'0':v[0].toFixed(1))+\" dB</small><small\"+(d?'':\" class='d'\")+\">\"+(d?'0':'+'+v[1].toFixed(1))+\" ms</small></div>\";}" +
+            "function seatMap(x){function r(l){var h='';for(var i=0;i<l.length;i++)h+=l[i]?fixNode(l[i],x):\"<div class='seat'>\"+esc(x.name)+\"</div>\";return \"<div class='rrow'>\"+h+\"</div>\";}var h=\"<div class='room'>\"+r(['FL','C','FR'])+r(['LFE'])+(x.fix.BL?r(['SL','','SR'])+r(['BL','BR']):r([''])+r(['SL','SR']))+\"</div><div class='muted'>\"+esc(x.summary)+\"</div>\";for(var i=0;i<x.notes.length;i++)h+=\"<div class='fix'>\"+esc(x.notes[i])+\"</div>\";return h;}" +
+            "var seatHtml='';function renderSeats(d){var l=d.seats||[],a=d.activeSeat,cur=null,h='';$('s-tag').textContent=d.learning?'learning...':'';if(!l.length)h=\"<div class='muted'>No seat measured yet: open the Room check tab.</div>\";" +
+            "else{h=\"<div class='btns'><button class='btn\"+(a===0?' on':'')+\"' onclick='useSeat(0)'>Off</button>\";for(var i=0;i<l.length;i++){if(l[i].id===a)cur=l[i];h+=\"<button class='btn\"+(l[i].id===a?' on':'')+\"' onclick='useSeat(\"+l[i].id+\")'\"+(l[i].ok?'':' disabled')+\">\"+esc(l[i].name)+\"</button>\";}h+='</div>';if(a<0)h+=\"<div class='muted' style='margin-top:8px'>Your own room.txt is in use.</div>\";if(cur&&cur.ok)h+=seatMap(cur);}" +
+            "if(h!==seatHtml){seatHtml=h;$('s-body').innerHTML=h;}}" +
+            "function useSeat(n){$('s-msg').textContent='Switching...';fetch('/api/room/seat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seat:n})}).then(function(r){return r.json();}).then(function(j){$('s-msg').textContent=j.ok?'':(j.error||'failed');if(j.seats)renderSeats(j);if(j.phase)renderRoom(j);}).catch(function(){$('s-msg').textContent='Request failed';});}" +
             "function renderTest(st){testState=st;updateBanner();$('t-tag').textContent=(st.phase||'idle').toUpperCase();var key=st.phase+':'+st.index;if(key!==lastPickKey){picking=false;lastPickKey=key;}" +
             "var b=$('t-body'),h='';" +
             "if(st.phase==='idle'||st.phase==='error'){" +
@@ -6082,9 +6120,9 @@ namespace RoomfillDash
             "renderRoom(j);setTimeout(function(){var pArr=stopCap(),pDb=bandDb(pArr,micSr,0.8),snr=pDb-nDb;" +
             "fetch('/api/room/probe/result',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({noiseDb:Math.round(nDb*10)/10,probeDb:Math.round(pDb*10)/10,snrDb:Math.round(snr*10)/10})}).then(function(r){return r.json();}).then(function(st){renderRoom(st);if(st.probeResult&&!st.probeResult.ok&&levelDb<-12&&!st.active){runLevelProbe(Math.min(-12,levelDb+6));return;}$('r-msg').textContent=(st.probeResult&&st.probeResult.ok)?'Loud enough. Now start the seat.':'Still too quiet: turn the soundbar up and run the probe again.';}).catch(function(){$('r-msg').textContent='Probe request failed';});},3200);" +
             "}).catch(function(){stopCap();$('r-msg').textContent='Probe request failed';});},1000);}" +
-            "function runSeatSweep(seat){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
+            "function runSeatSweep(seat,name){if(!micOk||!micProcOff){$('r-msg').textContent='Enable raw mic first.';return;}" +
             "$('r-msg').textContent='Starting seat '+seat+' sweep - keep phone still...';startCap();" +
-            "fetch('/api/room/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seat:seat,quick:roomQuick})}).then(function(r){return r.json();}).then(function(j){" +
+            "fetch('/api/room/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seat:seat,quick:roomQuick,name:clean(name)})}).then(function(r){return r.json();}).then(function(j){" +
             "if(!j.ok){stopCap();$('r-msg').textContent='Error: '+(j.error||'play failed');if(j.state)renderRoom(j.state);return;}" +
             "renderRoom(j);var waitTimer=setInterval(function(){fetch('/api/room/state',look()).then(function(r){return r.json();}).then(function(st){renderRoom(st);" +
             "if(st.phase==='aborted'||st.phase==='error'){clearInterval(waitTimer);stopCap();$('r-msg').textContent='Stopped: '+(st.error||st.phase);return;}" +
@@ -6102,26 +6140,20 @@ namespace RoomfillDash
             "if(st.probeResult){h+=\"<div class='pf \"+(st.probeResult.ok?'ok':'err')+\"'>Noise \"+st.probeResult.noiseDb.toFixed(1)+\" dB, probe \"+st.probeResult.probeDb.toFixed(1)+\" dB, SNR \"+st.probeResult.snrDb.toFixed(1)+\" dB \"+(st.probeResult.ok?'(loud enough)':'(too quiet)')+\"</div>\";}" +
             "h+=\"<div class='btns' style='margin-top:8px'><button class='btn' onclick='runLevelProbe(\"+(st.probeLevelDb||-40)+\")'\"+((st.preflightOk&&micProcOff&&!st.active)?'':' disabled')+\">Run probe</button>\"+" +
             "\"<button class='btn warnbtn' onclick='runLevelProbe(\"+nextLvl+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&(st.probeLevelDb||-40)<-12)?'':' disabled')+\">Step +6 dB</button></div></div>\";" +
-            "h+=\"<div class='stepbox'><div class='h'><span>3. SEAT SWEEPS</span><span>\"+(st.seats||[]).length+\" / \"+(st.targetSeats||3)+\" captured</span></div>\";" +
-            "if(st.playing){h+=\"<div class='tbig'>Measuring Seat \"+st.currentSeat+\" (\"+esc(st.activeChannel)+\")</div><div class='bar' style='margin:8px 0'><div class='fill c' style='width:\"+(st.progressPct||0)+\"%'></div></div><div class='btns'><button class='btn wide stopbtn' onclick=\\\"roomPost('/api/room/stop',{})\\\">Stop</button></div>\";}" +
-            "else if(uploadingNow){h+=\"<div class='tsub'>Uploading raw float32 WAV: \"+uploadPct+\"%</div><div class='bar'><div class='fill' style='width:\"+uploadPct+\"%'></div></div>\";}" +
-            "else{h+=\"<label class='chk'><input type='checkbox' \"+(roomQuick?'checked ':'')+\"onchange='roomQuick=this.checked'> Quick sweep (2^17 samples, ~30 s)</label>\"+" +
-            "\"<div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+(st.currentSeat||1)+\")'\"+((st.preflightOk&&micProcOff&&!st.active&&st.probeResult&&(st.probeResult.ok||st.probeLevelDb>=-12))?'':' disabled')+\">Start seat \"+(st.currentSeat||1)+\"</button></div>\"+(st.probeResult?'':\"<div class='muted'>Run the level probe first.</div>\");}" +
-            "if((st.seats||[]).length){h+=\"<div style='margin-top:8px'>\";for(var i=0;i<st.seats.length;i++){var sr=st.seats[i];h+=\"<div class='ev'><b>\"+esc(sr.label)+\":</b> \"+(sr.error?(\"<span class='c-red'>\"+esc(sr.error)+\"</span>\"):(sr.refsMatched+'/'+sr.refsTotal+' refs, drift '+sr.clockDriftPpm.toFixed(1)+' ppm'))+\"</div>\";}h+=\"</div>\";}" +
-            "var oks=(st.seats||[]).filter(function(x){return !x.error;});if(oks.length){h+=\"<div class='muted' style='margin-top:8px'>Correct the sound for:</div><div class='btns' style='margin-top:8px'>\";" +
-            "for(var i=0;i<oks.length;i++)h+=\"<button class='btn' onclick=\\\"roomPost('/api/room/analyze',{seat:\"+oks[i].seat+\"})\\\"\"+(st.active?' disabled':'')+\">Seat \"+oks[i].seat+\"</button>\";" +
-            "if(oks.length>1)h+=\"<button class='btn' onclick=\\\"roomPost('/api/room/analyze',{})\\\"\"+(st.active?' disabled':'')+\">Average of all</button>\";h+=\"</div>\";}h+=\"</div>\";" +
-            "if(st.analysis&&st.analysis.channels){var a=st.analysis;" +
-            "h+=\"<div class='stepbox'><div class='h'><span>4. REVIEW &amp; APPLY</span><span>\"+(a.safetyOk?'SAFE CUT-ONLY':'CHECK')+\"</span></div>\";" +
-            "h+=\"<div class='tsub'>\"+esc(a.summary)+\"</div>\";" +
-            "h+=\"<table class='rtbl'><tr><th>Ch</th><th>Arr ms</th><th>Del ms</th><th>Lvl dB</th><th>Trim dB</th></tr>\";" +
-            "for(var i=0;i<a.channels.length;i++){var c=a.channels[i];h+=\"<tr><td>\"+esc(c.name)+\"</td><td>\"+c.arrivalMs.toFixed(2)+\"</td><td>\"+c.delayMs.toFixed(2)+\"</td><td>\"+c.levelDb.toFixed(1)+\"</td><td>\"+(c.isLfe?'-':c.trimDb.toFixed(2))+\"</td></tr>\";}" +
-            "h+=\"</table>\";" +
-            "for(var i=0;i<(a.notes||[]).length;i++)h+=\"<div class='fix'>\"+esc(a.notes[i])+\"</div>\";" +
-            "h+=\"<pre class='code'>\"+esc(a.proposedRoomTxt)+\"</pre>\";" +
-            "h+=\"<div class='btns'><button class='btn okbtn' onclick=\\\"roomPost('/api/room/apply',{})\\\"\"+(a.safetyOk?'':' disabled')+\">Apply room.txt</button><button class='btn stopbtn' onclick=\\\"roomPost('/api/room/discard',{})\\\">Discard</button></div></div>\";}" +
-            "if(st.phase==='applied'){h+=\"<div class='pf ok'>room.txt applied!\"+(st.backupPath?(' Backup saved.'):'')+\"</div>\";}" +
-            "b.innerHTML=h;}" +
+            "h+=\"<div class='stepbox'><div class='h'><span>3. MEASURE A SEAT</span></div>\";" +
+            "var can=(st.preflightOk&&micProcOff&&!st.active&&st.probeResult&&(st.probeResult.ok||st.probeLevelDb>=-12))?'':' disabled',sl=st.seats||[];" +
+            "if(st.playing){h+=\"<div class='tbig'>Measuring \"+esc(seatName(st))+\" (\"+esc(st.activeChannel)+\")</div><div class='bar' style='margin:8px 0'><div class='fill c' style='width:\"+(st.progressPct||0)+\"%'></div></div><div class='btns'><button class='btn wide stopbtn' onclick=\\\"roomPost('/api/room/stop',{})\\\">Stop</button></div>\";}" +
+            "else if(uploadingNow){h+=\"<div class='tsub'>Sending the recording: \"+uploadPct+\"%</div><div class='bar'><div class='fill' style='width:\"+uploadPct+\"%'></div></div>\";}" +
+            "else{if(!st.probeResult)h+=\"<div class='muted'>Run the level probe first.</div>\";h+=\"<label class='chk'><input type='checkbox' \"+(roomQuick?'checked ':'')+\"onchange='roomQuick=this.checked'> Quick sweep (~30 s, less exact)</label>\";" +
+            "if(sl.length<9)h+=\"<input class='nm' maxlength='16' placeholder='Name of a new seat' value='\"+escA(newSeat)+\"' oninput='newSeat=this.value'><div class='btns'><button class='btn wide okbtn' onclick='runSeatSweep(\"+st.currentSeat+\",newSeat)'\"+can+\">Measure this new seat</button></div>\";}h+='</div>';" +
+            "if(sl.length){h+=\"<div class='stepbox'><div class='h'><span>SAVED SEATS</span><span>\"+(st.learning?'learning...':'')+\"</span></div>\";for(var i=0;i<sl.length;i++){var x=sl[i],on=x.id===st.activeSeat;h+=\"<div style='padding:8px 0;border-top:1px solid #20262e'><b>\"+esc(x.name)+\"</b> <span class='\"+(on?'c-green':'muted')+\"'>\"+(on?'in use':esc(x.measured))+\"</span><div class='\"+(x.ok?'muted':'c-red')+\"'>\"+esc(x.ok?x.summary:x.error)+\"</div>\";" +
+            "if(editSeat===x.id)h+=\"<input class='nm' maxlength='16' value='\"+escA(editName)+\"' oninput='editName=this.value'><div class='btns'><button class='btn okbtn' onclick='saveName()'>Save name</button><button class='btn' onclick='done();again()'>Cancel</button><button class='btn wide badbtn' onclick='dropSeat()'>Remove from the list</button></div>\";" +
+            "else h+=\"<div class='btns' style='margin-top:8px'><button class='btn\"+(on?' on':'')+\"' onclick='useSeat(\"+(on?0:x.id)+\")'\"+(x.ok?'':' disabled')+\">\"+(on?'Turn off':'Use')+\"</button><button class='btn' onclick='editIt(\"+x.id+\")'>Rename</button><button class='btn wide' onclick='runSeatSweep(\"+x.id+\")'\"+can+\">Measure again</button></div>\";h+='</div>';}h+='</div>';}" +
+            "if(h!==roomHtml_){var ae=document.activeElement;if(ae&&ae.className==='nm'&&b.contains(ae))return;roomHtml_=h;b.innerHTML=h;}}" +
+            "var newSeat='',editSeat=0,editName='',roomHtml_='';function escA(s){return esc(s).replace(/'/g,'&#39;').replace(/\"/g,'&quot;');}function done(){var e=document.activeElement;if(e&&e.blur)e.blur();editSeat=0;}function again(){roomHtml_='';if(roomState)renderRoom(roomState);}" +
+            "function seatName(st){for(var i=0;i<st.seats.length;i++)if(st.seats[i].id===st.currentSeat)return st.seats[i].name;return newSeat||('Seat '+st.currentSeat);}" +
+            "function editIt(n){editSeat=n;for(var i=0;i<roomState.seats.length;i++)if(roomState.seats[i].id===n)editName=roomState.seats[i].name;again();}" +
+            "function clean(s){return String(s||'').replace(/[\"\\\\]/g,'').trim();}function saveName(){var n=editSeat;done();roomPost('/api/room/name',{seat:n,name:clean(editName)});}function dropSeat(){var n=editSeat;done();roomPost('/api/room/remove',{seat:n});}" +
             "var rBusy=false;function pollRoom(){if(rBusy||document.hidden)return;rBusy=true;fetch('/api/room/state',look()).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderRoom).catch(function(){}).then(function(){rBusy=false;});}" +
             "function send(cmd){$('msg').textContent='Sending '+cmd+'...';fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json().then(function(j){$('msg').textContent=j.ok?('Sent: '+cmd):('Error: '+(j.error||r.status));poll();});}).catch(function(e){$('msg').textContent='Request failed';});}" +
             "var busy=false;function poll(){if(busy||document.hidden)return;busy=true;fetch('/api/state',look()).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(render).catch(function(){$('conn').className='card';}).then(function(){busy=false;});}" +
@@ -7817,6 +7849,8 @@ namespace RoomfillDash
 
     public class ProbeChannelMeas
     {
+        /// <summary>Direct sound against the strongest echo within 15 ms (dB). Low: the speaker is turned away or blocked.</summary>
+        public double DirectDb = 99;
         public string Name = "";
         public bool IsPair;
         public bool IsLfe;
@@ -7830,7 +7864,6 @@ namespace RoomfillDash
     public class ProbeSeatRecord
     {
         public int Seat;
-        public string Label = "";
         public string UploadedAt = "";
         public string WavPath = "";
         public int SampleRate;
@@ -7856,7 +7889,24 @@ namespace RoomfillDash
         public double TrimDb;
         public int SeatsValid;
         public double SnrDb;
+        public double DirectDb = 99;
         public string Note = "";
+    }
+
+    /// <summary>A named place to sit: its recording, what was heard there, and the correction for it.</summary>
+    public class SavedSeat
+    {
+        public int Id;
+        public string Name = "";
+        public string Wav = "";
+        public DateTime Measured;
+        public int LayoutCh = 6;
+        public bool Quick;
+        public double PeakDb = -18;
+        /// <summary>What was heard; null until the recording is (again) read.</summary>
+        public ProbeSeatRecord Heard;
+        public RoomAnalysis Fix = new RoomAnalysis { Error = "learning from the recording..." };
+        public SavedSeat Named(string name) { var c = (SavedSeat)MemberwiseClone(); c.Name = name; return c; }
     }
 
     public class RoomAnalysis
@@ -7867,8 +7917,8 @@ namespace RoomfillDash
         public int SeatCount;
         public double MaxDelayMs;
         public double LevelSpreadDb;
-        public bool BarTrimRecommended;
-        public bool HighDelayWarning;
+        /// <summary>How much too quiet the rears stay after the correction.</summary>
+        public double RearShortDb;
         public bool SafetyOk;
         public List<string> SafetyIssues = new List<string>();
         public List<RoomChannelSummary> Channels = new List<RoomChannelSummary>();
@@ -7879,13 +7929,12 @@ namespace RoomfillDash
 
     public class RoomProbeSnapshot
     {
-        public string Phase = "idle"; // idle | probing | ready | playing | uploading | analyzing | review | applied | aborted | error
+        public string Phase = "idle"; // idle | probing | ready | playing | uploading | analyzing | aborted | error
         public bool Active { get { return Phase == "probing" || Phase == "playing" || Phase == "analyzing"; } }
         public int Seq;
         public string SessionId = "";
         public int LayoutCh = 6;
         public string MaskHex = "0x60F";
-        public int TargetSeats = 3;
         public int CurrentSeat = 1;
         public double ProbeLevelDb = -40.0;
         public double SweepPeakDb = -18.0;
@@ -7900,12 +7949,14 @@ namespace RoomfillDash
         public List<string> PreflightIssues = new List<string>();
         public ProbeMicStatus Mic = new ProbeMicStatus();
         public ProbeLevelResult ProbeResult;
-        public List<ProbeSeatRecord> Seats = new List<ProbeSeatRecord>();
-        public RoomAnalysis Analysis;
+        public List<SavedSeat> Seats = new List<SavedSeat>();
+        /// <summary>The seat the sound is corrected for; 0 = off, -1 = a room.txt made by hand.</summary>
+        public int ActiveSeat;
+        public bool Learning;
+        public SavedSeat InUse { get { return Seats.FirstOrDefault(x => x.Id == ActiveSeat); } }
         public bool RoomTxtExists;
         public bool RoomTxtActive;
         public string RoomTxtPath = "";
-        public string BackupPath = "";
         public string LastBy = "";
         public string Error = "";
         public long UploadedBytes;
@@ -8406,32 +8457,30 @@ namespace RoomfillDash
             return pcm;
         }
 
-        public static string BuildRoomTxt(RoomAnalysis a, DateTime when)
+        /// <summary>Equalizer APO's own channel names; it skips one it does not know without a word.</summary>
+        static string ApoName(string n) { return n == "FL" ? "L" : n == "FR" ? "R" : n == "BL" ? "RL" : n == "BR" ? "RR" : n; }
+
+        public static string BuildRoomTxt(RoomAnalysis a, DateTime when, int seat = 0, string name = "")
         {
             var sb = new StringBuilder();
             sb.AppendLine("# Roomfill room correction (generated by RoomfillDash R1, cut-only levels + delays)");
             sb.AppendLine("# Date: " + when.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
             sb.AppendLine("# roomfill-room-enabled=1");
-            sb.AppendLine("# Layout: " + a.LayoutCh + " ch, Seats: " + a.SeatCount);
+            sb.AppendLine("# Seat: " + seat + " " + name);
+            sb.AppendLine("# Optimizer: " + RoomProbeAnalyzer.Version);
             sb.AppendLine("# Note: covers PC PCM through Equalizer APO only (not TV apps / bitstream passthrough).");
             sb.AppendLine("Stage: post-mix");
+            sb.AppendLine("If: inputChannelCount == " + a.LayoutCh);
             foreach (var ch in a.Channels)
             {
-                if (ch.IsLfe)
-                {
-                    sb.AppendLine("# LFE measured only (phone mic rolloff below ~80 Hz): arrival " +
-                        ch.ArrivalMs.ToString("0.00", CultureInfo.InvariantCulture) + " ms, level " +
-                        ch.LevelDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB; delayed with the front speakers");
-                    sb.AppendLine("Channel: LFE");
-                    sb.AppendLine("Delay: " + Math.Max(0.0, Math.Min(20.0, ch.DelayMs)).ToString("0.00", CultureInfo.InvariantCulture) + " ms");
-                    continue;
-                }
                 double trim = Math.Max(-12.0, Math.Min(0.0, ch.TrimDb));
                 double delay = Math.Max(0.0, Math.Min(20.0, ch.DelayMs));
-                sb.AppendLine("Channel: " + ch.Name);
-                sb.AppendLine("Preamp: " + trim.ToString("0.00", CultureInfo.InvariantCulture) + " dB");
+                sb.AppendLine("Channel: " + ApoName(ch.Name));
+                sb.AppendLine("Preamp: " + trim.ToString("0.00;-0.00;0.00", CultureInfo.InvariantCulture) + " dB");
                 sb.AppendLine("Delay: " + delay.ToString("0.00", CultureInfo.InvariantCulture) + " ms");
             }
+            sb.AppendLine("Channel: all");
+            sb.AppendLine("EndIf:");
             return sb.ToString().Replace("\r\n", "\n").Replace("\n", "\r\n");
         }
 
@@ -8475,12 +8524,11 @@ namespace RoomfillDash
 
     public static class RoomProbeAnalyzer
     {
-        public static ProbeSeatRecord AnalyzeSeat(ProbePlan plan, float[] phoneRaw, int phoneSr, int seatNum, string label, string wavPath)
+        public static ProbeSeatRecord AnalyzeSeat(ProbePlan plan, float[] phoneRaw, int phoneSr, int seatNum, string wavPath)
         {
             var rec = new ProbeSeatRecord
             {
                 Seat = seatNum,
-                Label = label ?? ("Seat " + seatNum),
                 UploadedAt = DateTime.Now.ToString("HH:mm:ss"),
                 WavPath = wavPath ?? "",
                 SampleRate = phoneSr,
@@ -8621,6 +8669,18 @@ namespace RoomfillDash
                     double exactDelaySamples = (onsetIdx - prePad) + (segStart + prePad - expectedStart);
                     m.ArrivalMs = (exactDelaySamples / sr) * 1000.0;
 
+                    if (!b.IsLfe)
+                    {
+                        int on = (int)Math.Round(onsetIdx), w3 = (int)(0.003 * sr); double direct = 1e-30, echo = 1e-30;
+                        for (int i = on - (int)(0.0005 * sr); i < on + (int)(0.0025 * sr); i++) direct += bpOnset[i] * bpOnset[i];
+                        for (int q = on + (int)(0.0025 * sr); q < on + (int)(0.012 * sr); q += w3 / 6)
+                        {
+                            double e = 0; for (int i = q; i < q + w3; i++) e += bpOnset[i] * bpOnset[i];
+                            echo = Math.Max(echo, e);
+                        }
+                        m.DirectDb = 10.0 * Math.Log10(direct / echo);
+                    }
+
                     // Band energy for level (500 Hz - 2 kHz; LFE: 40 - 120 Hz)
                     double lvlLo = b.IsLfe ? 40.0 : 500.0;
                     double lvlHi = b.IsLfe ? 120.0 : 2000.0;
@@ -8668,6 +8728,12 @@ namespace RoomfillDash
             return sides > 0;
         }
 
+        /// <summary>Goes up when recordings are read, or corrections worked out, differently: saved seats are then learned anew from their recordings.</summary>
+        public const int Version = 3;
+        /// <summary>The most the bar is turned down (average of its three) so that weak rears can keep up. The rest is for the
+        /// rears' own volume: more would only make everything quiet.</summary>
+        const double MaxFrontCutDb = 6.0;
+
         public static RoomAnalysis Aggregate(int layoutCh, List<ProbeSeatRecord> seats)
         {
             var a = new RoomAnalysis { LayoutCh = layoutCh == 8 ? 8 : 6 };
@@ -8696,6 +8762,7 @@ namespace RoomfillDash
                     cs.LevelDb = meas.Average(m => m.LevelDb);
                     cs.LevelSpreadDb = meas.Count > 1 ? (meas.Max(m => m.LevelDb) - meas.Min(m => m.LevelDb)) : 0.0;
                     cs.SnrDb = meas.Average(m => m.SnrDb);
+                    cs.DirectDb = meas.Min(m => m.DirectDb);
                 }
                 else
                 {
@@ -8723,49 +8790,48 @@ namespace RoomfillDash
             }
 
             double maxArr = mains.Max(c => c.ArrivalMs);
-            double minLvl = mains.Min(c => c.LevelDb);
-            double maxLvl = mains.Max(c => c.LevelDb);
-            a.LevelSpreadDb = maxLvl - minLvl;
-
+            a.LevelSpreadDb = mains.Max(c => c.LevelDb) - mains.Min(c => c.LevelDb);
             double maxDelay = 0;
             foreach (var c in mains)
             {
                 c.DelayMs = Math.Max(0.0, Math.Min(20.0, maxArr - c.ArrivalMs));
-                if (c.DelayMs > maxDelay) maxDelay = c.DelayMs;
-                if (maxArr - c.ArrivalMs > 15.0)
-                {
-                    a.HighDelayWarning = true;
-                    c.Note = "delay > 15 ms: confirm wireless rear latency";
-                }
-                double rawTrim = minLvl - c.LevelDb; // <= 0 dB (cut-only)
-                c.TrimDb = Math.Max(-10.0, Math.Min(0.0, rawTrim));
+                maxDelay = Math.Max(maxDelay, c.DelayMs);
             }
             a.MaxDelayMs = maxDelay;
+            if (maxArr - mains.Min(c => c.ArrivalMs) > 15.0)
+                a.Notes.Add("Some speakers arrive more than 15 ms apart: check the wireless rears, then measure again.");
 
-            // The phone can't time the sub well, so it follows the front speakers: never later than the earliest of them.
-            var lfe = a.Channels.FirstOrDefault(c => c.IsLfe);
+            // Levels, only ever down: the bar's three alike, the rears alike, then the louder group down to the other.
             var fronts = mains.Where(c => c.Name == "FL" || c.Name == "C" || c.Name == "FR").ToList();
-            if (lfe != null && fronts.Count > 0) lfe.DelayMs = fronts.Min(c => c.DelayMs);
+            var rears = mains.Except(fronts).ToList();
+            double frontLvl = fronts.Min(c => c.LevelDb), rearLvl = rears.Min(c => c.LevelDb);
+            foreach (var c in fronts) c.TrimDb = frontLvl - c.LevelDb;
+            foreach (var c in rears) c.TrimDb = rearLvl - c.LevelDb;
+            double gap = frontLvl - rearLvl;      // > 0: the rears are the weak ones
+            double cut = Math.Min(Math.Max(0, gap), Math.Max(0, MaxFrontCutDb + fronts.Average(c => c.TrimDb)));
+            foreach (var c in fronts) c.TrimDb -= cut;
+            if (gap < 0) foreach (var c in rears) c.TrimDb += gap;
+            foreach (var c in mains) c.TrimDb = Math.Max(-12.0, Math.Min(0.0, c.TrimDb));
+            a.RearShortDb = Math.Max(0, gap - cut);
 
-            if (a.LevelSpreadDb > 4.0)
-            {
-                a.BarTrimRecommended = true;
-                a.Notes.Add("channel level spread is " + a.LevelSpreadDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB (> 4 dB): adjust soundbar trims first if possible.");
-            }
-            if (a.HighDelayWarning)
-                a.Notes.Add("one or more delays exceed 15 ms: double-check before applying.");
-            if (a.SeatCount > 1 && mains.Any(c => c.ArrivalSpreadMs > 2.0))
-                a.Notes.Add("these seats hear the speakers more than 2 ms apart, so an average fits none of them: analyze the one you sit in.");
-            a.Notes.Add("correction covers PC PCM through Equalizer APO only (not TV apps / bitstream passthrough).");
+            // The phone can't time the sub well, so it follows the front speakers: never later than the earliest of them, and as
+            // much quieter as they are. The bar already balances the two, and that balance stays.
+            var lfe = a.Channels.FirstOrDefault(c => c.IsLfe);
+            if (lfe != null) { lfe.DelayMs = fronts.Min(c => c.DelayMs); lfe.TrimDb = Math.Max(-12.0, fronts.Average(c => c.TrimDb)); }
+
+            double late = rears.Average(c => c.ArrivalMs) - fronts.Average(c => c.ArrivalMs), loud = rears.Average(c => c.LevelDb) - fronts.Average(c => c.LevelDb);
+            a.Summary = string.Format(CultureInfo.InvariantCulture, "Uncorrected, the rears are {0:0.0} ms {1} and {2:0.0} dB {3} here.",
+                Math.Abs(late), late < 0 ? "early" : "late", Math.Abs(loud), loud > 0 ? "louder" : "quieter");
+            if (a.RearShortDb >= 1.0)
+                a.Notes.Add("The rears stay " + a.RearShortDb.ToString("0", CultureInfo.InvariantCulture) + " dB too quiet here: raise the rear level on the bar, then measure again.");
+            foreach (var c in rears.Where(x => x.DirectDb < -3.0))      // the bar itself can't be turned
+                a.Notes.Add(c.Name + " reaches this seat mostly as echo: turn it towards the seat or clear what is in front of it.");
 
             a.ProposedRoomTxt = ProbeSignal.BuildRoomTxt(a, DateTime.Now);
             List<string> issues;
             a.SafetyOk = ProbeSignal.ValidateRoomTxt(a.ProposedRoomTxt, out issues);
             a.SafetyIssues = issues;
             a.Ok = a.SafetyOk;
-            a.Summary = string.Format(CultureInfo.InvariantCulture,
-                "room check: {0} seat(s), max delay {1:0.0} ms, level spread {2:0.0} dB",
-                a.SeatCount, a.MaxDelayMs, a.LevelSpreadDb);
             return a;
         }
     }
@@ -8790,6 +8856,20 @@ namespace RoomfillDash
                 active = Regex.IsMatch(txt, @"^\s*(Preamp|Delay):", RegexOptions.Multiline | RegexOptions.IgnoreCase);
             }
             catch { }
+        }
+
+        /// <summary>Which seat room.txt is for (0: none, or made by hand) and which optimizer wrote it.</summary>
+        public static int SeatIn(string roomTxtPath, out int optimizer)
+        {
+            optimizer = 0; int seat = 0;
+            try
+            {
+                string txt = File.Exists(roomTxtPath) ? File.ReadAllText(roomTxtPath) : "";
+                var m = Regex.Match(txt, @"^# Seat: (\d+)", RegexOptions.Multiline); if (m.Success) seat = int.Parse(m.Groups[1].Value);
+                m = Regex.Match(txt, @"^# Optimizer: (\d+)", RegexOptions.Multiline); if (m.Success) optimizer = int.Parse(m.Groups[1].Value);
+            }
+            catch { }
+            return seat;
         }
 
         public static bool SetEnabled(string roomTxtPath, bool enabled, out string error)
@@ -8850,7 +8930,8 @@ namespace RoomfillDash
             {
                 string dir = Path.GetDirectoryName(roomTxtPath);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                if (File.Exists(roomTxtPath))
+                int opt; bool ex, act; Inspect(roomTxtPath, out ex, out act);
+                if (ex && act && SeatIn(roomTxtPath, out opt) == 0)      // someone's own; a seat's can be made again
                 {
                     backupPath = roomTxtPath + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
                     File.Copy(roomTxtPath, backupPath, true);
@@ -8888,7 +8969,6 @@ namespace RoomfillDash
         string sessionDir = "";
         int layoutCh = 6;
         uint mask = 0x60Fu;
-        int targetSeats = 3;
         int currentSeat = 1;
         double probeLevelDb = -40.0;
         double sweepPeakDb = -18.0;
@@ -8903,14 +8983,14 @@ namespace RoomfillDash
         string restoreMode = "off";
         string lastBy = "";
         string error = "";
-        string backupPath = "";
         long uploadedBytes;
         long uploadTotalBytes;
         ProbeMicStatus mic = new ProbeMicStatus();
         ProbeLevelResult probeResult;
         ProbePlan currentPlan;
-        List<ProbeSeatRecord> seats = new List<ProbeSeatRecord>();
-        RoomAnalysis analysis;
+        List<SavedSeat> seats = new List<SavedSeat>();      // replaced, never changed
+        bool learning;
+        string newName = "";
         volatile bool cancelPlay;
         volatile bool cancelRun;
         int runGen;
@@ -8938,6 +9018,7 @@ namespace RoomfillDash
             try { if (getRoomTxtPath != null) rtPath = getRoomTxtPath() ?? ""; } catch { }
             bool rtExists, rtActive;
             RoomTxtStore.Inspect(rtPath, out rtExists, out rtActive);
+            int opt, inFile = RoomTxtStore.SeatIn(rtPath, out opt);
 
             lock (gate)
             {
@@ -8948,7 +9029,6 @@ namespace RoomfillDash
                     SessionId = sessionId,
                     LayoutCh = pf.LayoutCh == 8 || pf.LayoutCh == 6 ? pf.LayoutCh : layoutCh,
                     MaskHex = "0x" + TestSignal.MaskFor(pf.LayoutCh == 8 || pf.LayoutCh == 6 ? pf.LayoutCh : layoutCh).ToString("X"),
-                    TargetSeats = targetSeats,
                     CurrentSeat = currentSeat,
                     ProbeLevelDb = probeLevelDb,
                     SweepPeakDb = sweepPeakDb,
@@ -8975,17 +9055,179 @@ namespace RoomfillDash
                     },
                     ProbeResult = probeResult,
                     Seats = seats.ToList(),
-                    Analysis = analysis,
+                    Learning = learning,
+                    ActiveSeat = rtActive || roomBypassed ? (inFile > 0 ? inFile : -1) : 0,
                     RoomTxtExists = rtExists,
                     RoomTxtActive = rtActive,
                     RoomTxtPath = rtPath,
-                    BackupPath = backupPath,
                     LastBy = lastBy,
                     Error = error,
                     UploadedBytes = uploadedBytes,
                     UploadTotalBytes = uploadTotalBytes
                 };
             }
+        }
+
+        string SeatsFile { get { return string.IsNullOrEmpty(dataDir) ? "" : Path.Combine(dataDir, "seats.txt"); } }
+
+        /// <summary>A name fit for the file, the screen and its [buttons].</summary>
+        public static string CleanName(string name, int id)
+        {
+            string n = Regex.Replace(name ?? "", @"[\p{C}\[\]""\\<>|]", " ").Trim();
+            if (n.Length > 16) n = n.Substring(0, 16).Trim();
+            return n.Length > 0 ? n : "Seat " + id;
+        }
+
+        /// <summary>Works the correction out from the recording (about 4 s).</summary>
+        static void Learn(SavedSeat s)
+        {
+            try
+            {
+                int sr; float[] mono = RoomDsp.ReadWavMono(s.Wav, out sr);
+                s.Heard = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(s.LayoutCh, s.Quick, true, s.PeakDb), mono, sr, s.Id, s.Wav);
+                s.Fix = RoomProbeAnalyzer.Aggregate(s.LayoutCh, new List<ProbeSeatRecord> { s.Heard });
+            }
+            catch (Exception ex) { s.Heard = null; s.Fix = new RoomAnalysis { Error = "the recording can't be read: " + ex.Message }; }
+        }
+
+        static string Num(double v) { return v.ToString("0.###", CultureInfo.InvariantCulture); }
+
+        /// <summary>What was heard, as one field of seats.txt: name,arrival,level,direct,snr;...</summary>
+        static string HeardText(SavedSeat s)
+        {
+            if (s.Heard == null || !s.Fix.Ok) return "0\t";
+            return RoomProbeAnalyzer.Version + "\t" + string.Join(";", s.Heard.Channels.Where(c => c.Valid && !c.IsPair).Select(c => string.Join(",", new[] { c.Name, Num(c.ArrivalMs), Num(c.LevelDb), Num(c.DirectDb), Num(c.SnrDb) })).ToArray());
+        }
+
+        static ProbeSeatRecord HeardFrom(string text, int id)
+        {
+            var r = new ProbeSeatRecord { Seat = id };
+            foreach (string part in text.Split(';'))
+            {
+                var f = part.Split(','); var v = new double[4]; if (f.Length != 5) return null;
+                for (int i = 0; i < 4; i++) if (!double.TryParse(f[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out v[i])) return null;
+                r.Channels.Add(new ProbeChannelMeas { Name = f[0], IsLfe = f[0] == "LFE", ArrivalMs = v[0], LevelDb = v[1], DirectDb = v[2], SnrDb = v[3], Valid = true });
+            }
+            return r;
+        }
+
+        /// <summary>Reads the saved seats. Those measured by an older version are learned anew from their recordings, in the background.</summary>
+        public void Load()
+        {
+            var l = new List<SavedSeat>();
+            try
+            {
+                foreach (string line in File.Exists(SeatsFile) ? File.ReadAllLines(SeatsFile, Encoding.UTF8) : new string[0])
+                {
+                    var f = line.Split('\t'); int id; DateTime at; double pk;
+                    if (line.StartsWith("#") || f.Length < 7 || !int.TryParse(f[0], out id) || id < 1 || id > 9 || l.Any(x => x.Id == id)) continue;
+                    DateTime.TryParse(f[3], CultureInfo.InvariantCulture, DateTimeStyles.None, out at);
+                    if (!double.TryParse(f[6], NumberStyles.Float, CultureInfo.InvariantCulture, out pk)) pk = -18;
+                    var s = new SavedSeat { Id = id, Name = CleanName(f[1], id), Wav = f[2], Measured = at, LayoutCh = f[4] == "8" ? 8 : 6, Quick = f[5] == "quick", PeakDb = pk };
+                    if (f.Length > 8 && f[7] == RoomProbeAnalyzer.Version.ToString() && (s.Heard = HeardFrom(f[8], id)) != null) s.Fix = RoomProbeAnalyzer.Aggregate(s.LayoutCh, new List<ProbeSeatRecord> { s.Heard });
+                    l.Add(s);
+                }
+            }
+            catch (Exception ex) { Emit("saved seats can't be read: " + ex.Message, Col.Red); }
+            l = l.OrderBy(x => x.Id).ToList();
+            lock (gate) { seats = l; learning = l.Any(x => x.Heard == null); currentSeat = FreeSeat(); seq++; }
+            if (l.Count == 0) return;
+            new Thread((ThreadStart)delegate
+            {
+                var old = l.Where(x => x.Heard == null).ToList();
+                foreach (var o in old)
+                {
+                    var s = o.Named(o.Name); Learn(s);
+                    lock (gate) { seats = seats.Select(x => { if (x.Id != s.Id || x.Wav != s.Wav) return x; s.Name = x.Name; return s; }).ToList(); seq++; }
+                }
+                List<SavedSeat> now; lock (gate) { learning = false; now = seats; seq++; }
+                if (old.Count > 0) { Save(now); Emit(old.Count + " seat" + (old.Count == 1 ? "" : "s") + " learned from the recordings", Col.DarkCyan); }
+                string rt = getRoomTxtPath != null ? getRoomTxtPath() : "", err; int opt, id = RoomTxtStore.SeatIn(rt, out opt), code; bool ex2, act;
+                RoomTxtStore.Inspect(rt, out ex2, out act);
+                if (act && id > 0 && opt < RoomProbeAnalyzer.Version && UseSeat(id, "relearned", out err, out code)) { }
+            }) { IsBackground = true, Name = "RoomfillLearn", Priority = ThreadPriority.BelowNormal }.Start();
+        }
+
+        // Call under gate.
+        int FreeSeat() { for (int i = 1; i <= 9; i++) if (!seats.Any(x => x.Id == i)) return i; return 9; }
+
+        void Save(List<SavedSeat> l)
+        {
+            if (SeatsFile.Length == 0) return;
+            try
+            {
+                var sb = new StringBuilder("# Roomfill's seats: number, name, recording, measured, channels, sweep, level, analysis version, what was heard. Deleting a line's last two fields makes Roomfill learn it from the recording again.\r\n");
+                foreach (var s in l) sb.Append(string.Join("\t", new[] { s.Id.ToString(), s.Name, s.Wav, s.Measured.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), s.LayoutCh.ToString(), s.Quick ? "quick" : "full", s.PeakDb.ToString("0.0", CultureInfo.InvariantCulture), HeardText(s) })).Append("\r\n");
+                File.WriteAllText(SeatsFile + ".new", sb.ToString(), new UTF8Encoding(false));
+                if (File.Exists(SeatsFile)) File.Delete(SeatsFile);
+                File.Move(SeatsFile + ".new", SeatsFile);
+            }
+            catch (Exception ex) { Emit("seats not saved: " + ex.Message, Col.Red); }
+        }
+
+        /// <summary>Corrects the sound for one seat, or for none (0).</summary>
+        public bool UseSeat(int id, string by, out string err, out int code)
+        {
+            err = ""; code = 409;
+            Ctx c = null; try { if (getCtx != null) c = getCtx(); } catch { }
+            if (Locked) { err = "sound probe is busy"; return false; }
+            string other = OtherBusyReason(); if (other.Length > 0) { err = other; return false; }
+            string rt = getRoomTxtPath != null ? getRoomTxtPath() : "";
+            if (id == 0)
+            {
+                bool ex, act; RoomTxtStore.Inspect(rt, out ex, out act);
+                if (act && !RoomTxtStore.SetEnabled(rt, false, out err)) return false;
+                Emit("seat correction off (" + by + ")", Col.Yellow);
+                code = 200; return true;
+            }
+            SavedSeat s; lock (gate) s = seats.FirstOrDefault(x => x.Id == id);
+            if (s == null) { err = "seat " + id + " is not measured yet"; code = 404; return false; }
+            if (!s.Fix.Ok) { err = s.Name + ": " + s.Fix.Error; return false; }
+            if (c != null && c.Suspended) { err = "Roomfill is suspended"; return false; }
+            int now = TestSignal.EvaluatePreflight(c).LayoutCh;
+            if ((now == 6 || now == 8) && now != s.LayoutCh) { err = s.Name + " was measured in " + (s.LayoutCh == 8 ? "7.1" : "5.1") + ": measure it again"; return false; }
+            string bak;
+            lock (pathGate) if (!RoomTxtStore.Apply(rt, ProbeSignal.BuildRoomTxt(s.Fix, DateTime.Now, s.Id, s.Name), out bak, out err)) return false;
+            lock (gate) { lastBy = by; seq++; }
+            Emit("sound corrected for " + s.Name + " (" + by + ")", Col.Green);
+            code = 200; return true;
+        }
+
+        /// <summary>Off, then each usable seat in turn. Says what it did.</summary>
+        public string NextSeat(string by)
+        {
+            var st = Snapshot(); string err; int code;
+            var ok = st.Seats.Where(x => x.Fix.Ok).ToList();
+            if (ok.Count == 0) return st.Learning ? "learning the saved seats, a moment..." : "no measured seat yet: [M] room check first";
+            var next = st.ActiveSeat < 0 ? null : ok.FirstOrDefault(x => x.Id > st.ActiveSeat);
+            if (!UseSeat(next != null ? next.Id : 0, by, out err, out code)) return err;
+            return next != null ? "corrected for " + next.Name + " (PC sound only)" : "seat correction off";
+        }
+
+        public bool RenameSeat(int id, string name, out string err)
+        {
+            err = ""; List<SavedSeat> l;
+            lock (gate)
+            {
+                if (!seats.Any(x => x.Id == id)) { err = "no such seat"; return false; }
+                name = CleanName(name, id);
+                seats = l = seats.Select(x => x.Id == id ? x.Named(name) : x).ToList(); seq++;
+            }
+            Save(l); return true;
+        }
+
+        /// <summary>Takes a seat off the list. Its recording stays on the disk.</summary>
+        public bool RemoveSeat(int id, string by, out string err)
+        {
+            int code; err = "";
+            if (Snapshot().ActiveSeat == id && !UseSeat(0, by, out err, out code)) return false;
+            List<SavedSeat> l;
+            lock (gate)
+            {
+                if (!seats.Any(x => x.Id == id)) { err = "no such seat"; return false; }
+                seats = l = seats.Where(x => x.Id != id).ToList(); currentSeat = FreeSeat(); seq++;
+            }
+            Save(l); return true;
         }
 
         /// <summary>True while a run plays or still has the mode / room.txt switched away.</summary>
@@ -9140,7 +9382,7 @@ namespace RoomfillDash
             Emit("room probe SNR: " + snrDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB" + (snrDb >= GoodSnrDb ? " (good)" : " (low, step up +6 dB)"), snrDb >= GoodSnrDb ? Col.Green : Col.Yellow);
         }
 
-        public bool StartSeatPlay(int seatNum, bool quick, string by, out string err, out int code)
+        public bool StartSeatPlay(int seatNum, bool quick, string by, out string err, out int code, string name = "")
         {
             err = ""; code = 200;
             if (seatNum < 1 || seatNum > 9) { err = "seat must be 1..9"; code = 400; return false; }
@@ -9166,6 +9408,7 @@ namespace RoomfillDash
                 mask = TestSignal.MaskFor(layoutCh);
                 quickMode = quick;
                 currentSeat = seatNum;
+                newName = name ?? "";
                 plan = ProbeSignal.BuildPlan(layoutCh, quickMode, true, sweepPeakDb);
                 currentPlan = plan;
                 CapturePrevMode(pf.CurrentMode);
@@ -9352,7 +9595,7 @@ namespace RoomfillDash
                 if (offset == 0 || !activeUploads.TryGetValue(seatNum, out fs))
                 {
                     if (activeUploads.TryGetValue(seatNum, out fs)) { try { fs.Dispose(); } catch { } activeUploads.Remove(seatNum); }
-                    path = Path.Combine(sessionDir, "seat-" + seatNum + ".wav");
+                    path = Path.Combine(sessionDir, "seat-" + seatNum + "-" + DateTime.Now.ToString("HHmmss") + ".wav");      // never over an earlier one
                     fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
                     activeUploads[seatNum] = fs;
                     uploadPaths[seatNum] = path;
@@ -9382,120 +9625,30 @@ namespace RoomfillDash
                 string finalPath = path;
                 ProbePlan plan = planCopy ?? ProbeSignal.BuildPlan(layoutCh, quickMode, true, sweepPeakDb);
                 Emit("room probe: received seat " + seatNum + " (" + (uploadedBytes / 1024) + " KB), analyzing...", Col.Cyan);
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    ProbeSeatRecord rec;
-                    try
-                    {
-                        int sr;
-                        float[] mono = RoomDsp.ReadWavMono(finalPath, out sr);
-                        rec = RoomProbeAnalyzer.AnalyzeSeat(plan, mono, sr, seatNum, "Seat " + seatNum, finalPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        rec = new ProbeSeatRecord { Seat = seatNum, Label = "Seat " + seatNum, WavPath = finalPath, Error = ex.Message };
-                    }
-                    lock (gate)
-                    {
-                        seats.RemoveAll(s => s.Seat == seatNum);
-                        seats.Add(rec);
-                        seats = seats.OrderBy(s => s.Seat).ToList();
-                        currentSeat = Math.Min(9, seatNum + 1);
-                        phase = "ready";
-                        seq++;
-                    }
-                    if (!string.IsNullOrEmpty(rec.Error))
-                        Emit("room probe seat " + seatNum + " error: " + rec.Error, Col.Yellow);
-                    else
-                        Emit("room probe seat " + seatNum + ": " + rec.RefsMatched + "/" + rec.RefsTotal + " refs, drift " + rec.ClockDriftPpm.ToString("0.0", CultureInfo.InvariantCulture) + " ppm", Col.Green);
-                });
+                ThreadPool.QueueUserWorkItem(delegate { Measured(seatNum, finalPath, plan); });
             }
             return true;
         }
 
-        /// <param name="seat">the seat to correct for; 0 = the average of all</param>
-        public bool RunAnalyze(int seat, out string err, out int code)
+        /// <summary>A new recording: replaces the seat's earlier one only if it can be used.</summary>
+        void Measured(int id, string path, ProbePlan plan)
         {
-            err = ""; code = 200;
-            List<ProbeSeatRecord> copy;
-            int chCount;
+            var s = new SavedSeat { Id = id, Wav = path, Measured = DateTime.Now, LayoutCh = plan.Channels, Quick = plan.SweepFrames == ProbeSignal.QuickSweepFrames, PeakDb = plan.SweepPeakDb };
+            Learn(s);
+            List<SavedSeat> l = null; bool had;
             lock (gate)
             {
-                if (phase == "probing" || phase == "playing" || phase == "analyzing") { err = "sound probe is busy"; code = 409; return false; }
-                if (seats.Count == 0) { err = "capture at least one seat first"; code = 409; return false; }
-                copy = seats.Where(x => seat == 0 || x.Seat == seat).ToList();
-                if (copy.Count == 0) { err = "seat " + seat + " is not measured yet"; code = 409; return false; }
-                phase = "analyzing";
-                chCount = layoutCh;
-                seq++;
+                var old = seats.FirstOrDefault(x => x.Id == id); had = old != null;
+                s.Name = had ? old.Name : CleanName(newName, id);
+                if (s.Fix.Ok) { seats = l = seats.Where(x => x.Id != id).Concat(new[] { s }).OrderBy(x => x.Id).ToList(); currentSeat = FreeSeat(); }
+                else error = s.Name + ": " + s.Fix.Error + (had ? ". The earlier measurement stays." : "");
+                phase = "ready"; seq++;
             }
-            var a = RoomProbeAnalyzer.Aggregate(chCount, copy);
-            lock (gate)
-            {
-                analysis = a;
-                phase = a.Ok ? "review" : "error";
-                error = a.Ok ? "" : a.Error;
-                seq++;
-            }
-            if (!a.Ok) err = a.Error;
-            Emit(a.Ok ? a.Summary : "room analysis failed: " + a.Error, a.Ok ? Col.Green : Col.Yellow);
-            return a.Ok;
-        }
-
-        public bool ApplyProposed(string by, out string err, out int code)
-        {
-            err = ""; code = 200;
-            RoomAnalysis a;
-            lock (gate)
-            {
-                if (phase == "probing" || phase == "playing" || phase == "analyzing") { err = "sound probe is busy"; code = 409; return false; }
-                a = analysis;
-            }
-            if (a == null || !a.Ok || string.IsNullOrEmpty(a.ProposedRoomTxt))
-            {
-                err = "no valid proposed room.txt to apply"; code = 409; return false;
-            }
-            string rtPath = getRoomTxtPath != null ? getRoomTxtPath() : "";
-            string bak;
-            lock (pathGate)     // wait for a finished run to put the old room.txt back first
-            {
-                if (!RoomTxtStore.Apply(rtPath, a.ProposedRoomTxt, out bak, out err))
-                {
-                    code = 400; return false;
-                }
-            }
-            lock (gate)
-            {
-                backupPath = bak;
-                phase = "applied";
-                lastBy = by ?? "tui";
-                seq++;
-            }
-            Emit("room.txt applied (" + lastBy + ")", Col.Green);
-            return true;
-        }
-
-        public void Discard(string by)
-        {
-            bool stop;
-            lock (gate)
-            {
-                stop = playing;
-                if (stop) { cancelRun = true; cancelPlay = true; playing = false; activeChannel = ""; }
-                analysis = null;
-                seats.Clear();
-                currentSeat = 1;
-                probeResult = null;
-                error = "";
-                backupPath = "";
-                sessionId = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-                sessionDir = "";
-                phase = "idle";
-                lastBy = by ?? "tui";
-                seq++;
-            }
-            if (stop) player.Stop();
-            Emit("room probe discarded (" + (by ?? "tui") + ")", Col.DarkGray);
+            if (l == null) { Emit(s.Name + " not measured: " + s.Fix.Error, Col.Yellow); return; }
+            Save(l);
+            Emit(s.Name + " measured. " + s.Fix.Summary, Col.Green);
+            string err; int code;
+            if (Snapshot().ActiveSeat == id && !UseSeat(id, "measured again", out err, out code)) Emit(err, Col.Yellow);
         }
 
         public void Abort(string by)
@@ -9540,6 +9693,28 @@ namespace RoomfillDash
 
     public static class RoomProbeJson
     {
+        /// <summary>The seats and what each correction does, for the switcher and its map.</summary>
+        public static void Seats(StringBuilder sb, RoomProbeSnapshot s)
+        {
+            sb.Append(",\"activeSeat\":").Append(s.ActiveSeat).Append(",\"learning\":").Append(s.Learning ? "true" : "false").Append(",\"seats\":[");
+            for (int i = 0; i < s.Seats.Count; i++)
+            {
+                var t = s.Seats[i]; var a = t.Fix;
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"id\":").Append(t.Id).Append(",\"name\":").Append(Json.Esc(t.Name)).Append(",\"measured\":").Append(Json.Esc(t.Measured.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)))
+                  .Append(",\"ok\":").Append(a.Ok ? "true" : "false").Append(",\"error\":").Append(Json.Esc(a.Error)).Append(",\"summary\":").Append(Json.Esc(a.Summary)).Append(",\"notes\":[");
+                for (int j = 0; j < a.Notes.Count; j++) { if (j > 0) sb.Append(','); sb.Append(Json.Esc(a.Notes[j])); }
+                sb.Append("],\"fix\":{");
+                for (int j = 0; j < a.Channels.Count; j++)
+                {
+                    if (j > 0) sb.Append(',');
+                    sb.Append(Json.Esc(a.Channels[j].Name)).Append(":[").Append(Json.Num(a.Channels[j].TrimDb)).Append(',').Append(Json.Num(a.Channels[j].DelayMs)).Append(']');
+                }
+                sb.Append("}}");
+            }
+            sb.Append(']');
+        }
+
         public static string ToJson(RoomProbeSnapshot s)
         {
             if (s == null) return "{\"ok\":true,\"phase\":\"idle\",\"active\":false}";
@@ -9551,7 +9726,6 @@ namespace RoomfillDash
             sb.Append(",\"sessionId\":").Append(Json.Esc(s.SessionId));
             sb.Append(",\"layoutCh\":").Append(s.LayoutCh);
             sb.Append(",\"mask\":").Append(Json.Esc(s.MaskHex));
-            sb.Append(",\"targetSeats\":").Append(s.TargetSeats);
             sb.Append(",\"currentSeat\":").Append(s.CurrentSeat);
             sb.Append(",\"probeLevelDb\":").Append(Json.Num(s.ProbeLevelDb));
             sb.Append(",\"sweepPeakDb\":").Append(Json.Num(s.SweepPeakDb));
@@ -9566,7 +9740,6 @@ namespace RoomfillDash
             for (int i = 0; i < s.PreflightIssues.Count; i++) { if (i > 0) sb.Append(','); sb.Append(Json.Esc(s.PreflightIssues[i])); }
             sb.Append("],\"roomTxtExists\":").Append(s.RoomTxtExists ? "true" : "false");
             sb.Append(",\"roomTxtActive\":").Append(s.RoomTxtActive ? "true" : "false");
-            sb.Append(",\"backupPath\":").Append(Json.Esc(s.BackupPath));
             sb.Append(",\"error\":").Append(Json.Esc(s.Error));
             sb.Append(",\"uploadedBytes\":").Append(s.UploadedBytes);
             sb.Append(",\"uploadTotalBytes\":").Append(s.UploadTotalBytes);
@@ -9592,72 +9765,7 @@ namespace RoomfillDash
             }
             else sb.Append(",\"probeResult\":null");
 
-            sb.Append(",\"seats\":[");
-            for (int i = 0; i < s.Seats.Count; i++)
-            {
-                if (i > 0) sb.Append(',');
-                var st = s.Seats[i];
-                sb.Append("{\"seat\":").Append(st.Seat)
-                  .Append(",\"label\":").Append(Json.Esc(st.Label))
-                  .Append(",\"uploadedAt\":").Append(Json.Esc(st.UploadedAt))
-                  .Append(",\"clockOffsetMs\":").Append(Json.Num(st.ClockOffsetMs))
-                  .Append(",\"clockDriftPpm\":").Append(Json.Num(st.ClockDriftPpm))
-                  .Append(",\"clockRmsMs\":").Append(Json.Num(st.ClockRmsMs))
-                  .Append(",\"refsMatched\":").Append(st.RefsMatched)
-                  .Append(",\"refsTotal\":").Append(st.RefsTotal)
-                  .Append(",\"error\":").Append(Json.Esc(st.Error))
-                  .Append(",\"channels\":[");
-                for (int j = 0; j < st.Channels.Count; j++)
-                {
-                    if (j > 0) sb.Append(',');
-                    var c = st.Channels[j];
-                    sb.Append("{\"name\":").Append(Json.Esc(c.Name))
-                      .Append(",\"arrivalMs\":").Append(Json.Num(c.ArrivalMs))
-                      .Append(",\"levelDb\":").Append(Json.Num(c.LevelDb))
-                      .Append(",\"snrDb\":").Append(Json.Num(c.SnrDb))
-                      .Append(",\"valid\":").Append(c.Valid ? "true" : "false")
-                      .Append(",\"isPair\":").Append(c.IsPair ? "true" : "false")
-                      .Append(",\"isLfe\":").Append(c.IsLfe ? "true" : "false").Append('}');
-                }
-                sb.Append("]}");
-            }
-            sb.Append(']');
-
-            if (s.Analysis != null)
-            {
-                var a = s.Analysis;
-                sb.Append(",\"analysis\":{\"ok\":").Append(a.Ok ? "true" : "false")
-                  .Append(",\"error\":").Append(Json.Esc(a.Error))
-                  .Append(",\"seatCount\":").Append(a.SeatCount)
-                  .Append(",\"maxDelayMs\":").Append(Json.Num(a.MaxDelayMs))
-                  .Append(",\"levelSpreadDb\":").Append(Json.Num(a.LevelSpreadDb))
-                  .Append(",\"barTrimRecommended\":").Append(a.BarTrimRecommended ? "true" : "false")
-                  .Append(",\"highDelayWarning\":").Append(a.HighDelayWarning ? "true" : "false")
-                  .Append(",\"safetyOk\":").Append(a.SafetyOk ? "true" : "false")
-                  .Append(",\"summary\":").Append(Json.Esc(a.Summary))
-                  .Append(",\"proposedRoomTxt\":").Append(Json.Esc(a.ProposedRoomTxt))
-                  .Append(",\"notes\":[");
-                for (int i = 0; i < a.Notes.Count; i++) { if (i > 0) sb.Append(','); sb.Append(Json.Esc(a.Notes[i])); }
-                sb.Append("],\"channels\":[");
-                for (int i = 0; i < a.Channels.Count; i++)
-                {
-                    if (i > 0) sb.Append(',');
-                    var c = a.Channels[i];
-                    sb.Append("{\"name\":").Append(Json.Esc(c.Name))
-                      .Append(",\"isLfe\":").Append(c.IsLfe ? "true" : "false")
-                      .Append(",\"arrivalMs\":").Append(Json.Num(c.ArrivalMs))
-                      .Append(",\"arrivalSpreadMs\":").Append(Json.Num(c.ArrivalSpreadMs))
-                      .Append(",\"levelDb\":").Append(Json.Num(c.LevelDb))
-                      .Append(",\"levelSpreadDb\":").Append(Json.Num(c.LevelSpreadDb))
-                      .Append(",\"delayMs\":").Append(Json.Num(c.DelayMs))
-                      .Append(",\"trimDb\":").Append(Json.Num(c.TrimDb))
-                      .Append(",\"seatsValid\":").Append(c.SeatsValid)
-                      .Append(",\"note\":").Append(Json.Esc(c.Note)).Append('}');
-                }
-                sb.Append("]}");
-            }
-            else sb.Append(",\"analysis\":null");
-
+            Seats(sb, s);
             sb.Append('}');
             return sb.ToString();
         }
@@ -9758,17 +9866,17 @@ namespace RoomfillDash
             return phoneBuf;
             };
             var phoneBuf0 = record(delaysMs, gainsDb, 0);
-            var seatRec = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, phoneBuf0, 48000, 1, "Center", "");
+            var seatRec = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, phoneBuf0, 48000, 1, "");
             Check("room: clock model matched all 6 refs", seatRec.RefsMatched == 6 && string.IsNullOrEmpty(seatRec.Error), ref fail);
             Check("room: recovered clock drift within 20 ppm", Math.Abs(seatRec.ClockDriftPpm - 150.0) < 20.0, ref fail);
 
             var folded = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, record(new Dictionary<string, double> { { "FL", 0 }, { "C", 0 }, { "FR", 0.4 }, { "SR", 0.4 }, { "SL", 0 }, { "LFE", 0 } },
-                new Dictionary<string, double> { { "FL", -2 }, { "C", -5 }, { "FR", -2 }, { "SR", -5 }, { "SL", -5 }, { "LFE", -60 } }, 0), 48000, 1, "", "");
+                new Dictionary<string, double> { { "FL", -2 }, { "C", -5 }, { "FR", -2 }, { "SR", -5 }, { "SL", -5 }, { "LFE", -60 } }, 0), 48000, 1, "");
             Check("room: a stereo downmix is noticed and refused", folded.Error == RoomProbeAnalyzer.StereoError && !RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { folded }).Ok, ref fail);
             int inFr = (int)(offsetSamples + synthPlan.Blocks[2].SweepStart + 10000);
-            var jump = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, record(delaysMs, gainsDb, inFr), 48000, 1, "", "");
+            var jump = RoomProbeAnalyzer.AnalyzeSeat(synthPlan, record(delaysMs, gainsDb, inFr), 48000, 1, "");
             Check("room: a 10 ms skip spoils only the speaker it hit", jump.Error == "" && jump.Channels.Where(x => !x.Valid).Select(x => x.Name).SequenceEqual(new[] { "FR" }) && jump.Channels.All(x => x.Name == "FR" || x.IsLfe || Math.Abs(x.ArrivalMs - delaysMs[x.Name]) < 0.1), ref fail);
-            Check("room: noise alone is refused", RoomProbeAnalyzer.AnalyzeSeat(synthPlan, record(delaysMs, gainsDb.ToDictionary(x => x.Key, x => -120.0), 0), 48000, 1, "", "").Error.Length > 0, ref fail);
+            Check("room: noise alone is refused", RoomProbeAnalyzer.AnalyzeSeat(synthPlan, record(delaysMs, gainsDb.ToDictionary(x => x.Key, x => -120.0), 0), 48000, 1, "").Error.Length > 0, ref fail);
 
             var agg = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { seatRec });
             Check("room: aggregate ok and safety verified", agg.Ok && agg.SafetyOk, ref fail);
@@ -9808,7 +9916,8 @@ namespace RoomfillDash
                 RoomTxtStore.Inspect(tmp, out ex, out act);
                 Check("room: Inspect reports active again", ex && act, ref fail);
                 string bak2;
-                Check("room: re-Apply creates backup", RoomTxtStore.Apply(tmp, agg.ProposedRoomTxt, out bak2, out err) && File.Exists(bak2), ref fail);
+                File.WriteAllText(tmp, "Preamp: -1 dB\r\n");
+                Check("room: a hand-made room.txt is backed up", RoomTxtStore.Apply(tmp, agg.ProposedRoomTxt, out bak2, out err) && File.Exists(bak2), ref fail);
                 if (File.Exists(bak2)) File.Delete(bak2);
             }
             finally { if (File.Exists(tmp)) File.Delete(tmp); }
@@ -9831,11 +9940,67 @@ namespace RoomfillDash
                 seat.Channels.Add(new ProbeChannelMeas { Name = n, IsLfe = n == "LFE", ArrivalMs = rear ? 9 : 0, LevelDb = rear ? -26 : -20, SnrDb = 30, Valid = true });
             }
             var late = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { seat });
-            Check("room: LFE is delayed with the fronts", late.Ok && late.ProposedRoomTxt.Contains("Channel: LFE\r\nDelay: 9.00 ms"), ref fail);
-            Check("room: level spread note reads 6.0 dB", late.Notes.Any(x => x.Contains("spread is 6.0 dB")), ref fail);
+            Check("room: LFE is delayed with the fronts", late.Ok && late.ProposedRoomTxt.Contains("Channel: LFE\r\nPreamp: -6.00 dB\r\nDelay: 9.00 ms"), ref fail);
+            Check("room: says what is wrong at the seat", late.Summary == "Uncorrected, the rears are 9.0 ms late and 6.0 dB quieter here." && late.Notes.Count == 0 && late.RearShortDb < 0.01, ref fail);
+            Func<double[], double[], RoomAnalysis> fix = delegate(double[] at, double[] lvl)
+            {
+                var sr = new ProbeSeatRecord { Seat = 1 };
+                for (int i = 0; i < 6; i++) sr.Channels.Add(new ProbeChannelMeas { Name = names[i], IsLfe = i == 5, ArrivalMs = at[i], LevelDb = lvl[i], SnrDb = 40, Valid = true, DirectDb = names[i] == "SL" && lvl[4] < -83 ? -4.6 : 5 });
+                return RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { sr });
+            };
+            Func<RoomAnalysis, string> trims = a => string.Join(" ", a.Channels.Select(c => c.TrimDb.ToString("0.0;-0.0;0.0", CultureInfo.InvariantCulture)).ToArray());
+            // The owner's three seats, 2026-12-22: rears near and loud, rears a little weak, rears far too weak.
+            var wall = fix(new[] { 0.06, -0.11, -0.02, -4.92, -5.43, 9.33 }, new[] { -78.6, -79.2, -78.6, -76.0, -75.6, -70.6 });
+            var bed = fix(new[] { 0.08, -0.03, 0.08, -1.08, -1.64, 9.13 }, new[] { -77.2, -77.0, -76.5, -80.3, -79.6, -72.2 });
+            var chair = fix(new[] { 0.2, -0.23, -0.16, 5.36, 5.56, 10.55 }, new[] { -76.6, -73.9, -73.3, -84.3, -83.4, -68.1 });
+            Check("room: near rears are turned down, nothing else (" + trims(wall) + ")", trims(wall) == "-0.6 0.0 -0.6 -3.2 -3.6 -0.4" && wall.Notes.Count == 0, ref fail);
+            Check("room: weak rears: the bar and the sub come down (" + trims(bed) + ")", trims(bed) == "-3.1 -3.3 -3.8 0.0 -0.7 -3.4" && bed.RearShortDb < 0.01, ref fail);
+            Check("room: far too weak rears: the bar comes down 6 dB, balanced, and it says the rest (" + trims(chair) + ")", trims(chair) == "-4.0 -6.7 -7.3 0.0 -0.9 -6.0" && Math.Abs(chair.RearShortDb - 3.7) < 0.01
+                && chair.Notes.Count == 2 && chair.Notes[0].Contains("4 dB too quiet") && chair.Notes[1].StartsWith("SL "), ref fail);
+            Check("room: the channel names Equalizer APO knows", System.Text.RegularExpressions.Regex.Matches(chair.ProposedRoomTxt, @"^Channel: (L|C|R|SR|SL|LFE|all)\r$", RegexOptions.Multiline).Count == 7, ref fail);
+            Check("room: written only for the layout it was measured in", chair.ProposedRoomTxt.Contains("If: inputChannelCount == 6") && chair.ProposedRoomTxt.TrimEnd().EndsWith("EndIf:"), ref fail);
             seat.Channels[2].Valid = false;
             var miss = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { seat });
             Check("room: unmeasured FR is refused", !miss.Ok && !miss.SafetyOk && miss.Error.Contains("FR") && string.IsNullOrEmpty(miss.ProposedRoomTxt), ref fail);
+
+            // 7b. Seats: measure, save, switch, name, start anew
+            string dir = Path.Combine(Path.GetTempPath(), "roomfill-seats-" + Guid.NewGuid().ToString("N")), rtx = Path.Combine(dir, "room.txt");
+            Directory.CreateDirectory(dir);
+            try
+            {
+                Func<RoomProbeController> make = delegate { return new RoomProbeController(delegate { return ctx; }, delegate(string m) { return true; }, null, new NullPlayer(), dir, delegate { return rtx; }); };
+                Action<RoomProbeController, Func<RoomProbeSnapshot, bool>> until = delegate(RoomProbeController q, Func<RoomProbeSnapshot, bool> done) { for (int i = 0; i < 3000 && !done(q.Snapshot()); i++) Thread.Sleep(10); };
+                Action<RoomProbeController, int, float> upload = delegate(RoomProbeController q, int id, float gain)
+                {
+                    var pl = ProbeSignal.BuildPlan(6, true, true, -18.0); byte[] p6 = ProbeSignal.BuildSweepPcm16(pl); var mono = new float[pl.TotalFrames + 9600];
+                    int[] lag = { 0, 10, 0, 40, 200, 230 }; float[] g = { 1, 1, 1, 1, 0.5f, 0.5f };      // FL FR C LFE SL SR
+                    for (int i = 0; i < pl.TotalFrames; i++) for (int k = 0; k < 6; k++) { int o = (i * 6 + k) * 2; mono[i + lag[k]] += gain * g[k] * (short)(p6[o] | (p6[o + 1] << 8)) / 32768f; }
+                    string w = Path.Combine(dir, "up.wav"), e; int cd; RoomDsp.WriteWavFloat32(w, mono, 48000); byte[] all = File.ReadAllBytes(w);
+                    for (int o = 0; o < all.Length; o += 1 << 20) { var part = new byte[Math.Min(1 << 20, all.Length - o)]; Array.Copy(all, o, part, 0, part.Length); q.HandleUploadChunk(id, o, all.Length, o + part.Length >= all.Length, part, out e, out cd); }
+                };
+                string er; int cde;
+                var a1 = make(); a1.StartSeatPlay(1, true, "test", out er, out cde, "\u041a\u0440\u0435\u0441\u043b\u043e [1]\t"); until(a1, q => !q.Active); upload(a1, 1, 0.1f); until(a1, q => q.Phase == "ready" && File.Exists(Path.Combine(dir, "seats.txt")));
+                var s1 = a1.Snapshot();
+                Check("seats: measured, named and kept", s1.Seats.Count == 1 && s1.Seats[0].Name == "\u041a\u0440\u0435\u0441\u043b\u043e  1" && s1.Seats[0].Fix.Ok && s1.CurrentSeat == 2 && File.Exists(Path.Combine(dir, "seats.txt")) && s1.ActiveSeat == 0, ref fail);
+                Check("seats: used", a1.UseSeat(1, "test", out er, out cde) && a1.Snapshot().ActiveSeat == 1 && File.ReadAllText(rtx).Contains("Preamp: -6.0"), ref fail);
+                Check("seats: an unknown one is refused", !a1.UseSeat(4, "test", out er, out cde) && cde == 404, ref fail);
+                string first = s1.Seats[0].Wav; upload(a1, 1, 0f); until(a1, q => q.Error.Length > 0);
+                Check("seats: a failed repeat leaves the old one and its recording", a1.Snapshot().Error.Contains("earlier measurement stays") && a1.Snapshot().Seats[0].Wav == first && a1.Snapshot().Seats[0].Fix.Ok && File.Exists(first), ref fail);
+                a1.RenameSeat(1, "Wall", out er);
+                Check("seats: the switch goes round", a1.NextSeat("t").Contains("off") && a1.Snapshot().ActiveSeat == 0 && a1.NextSeat("t").Contains("Wall") && a1.Snapshot().ActiveSeat == 1, ref fail);
+                File.WriteAllText(rtx, File.ReadAllText(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
+                string sf = Path.Combine(dir, "seats.txt"), cur = "\t" + RoomProbeAnalyzer.Version + "\tFL,"; bool kept = File.ReadAllText(sf).Contains(cur);
+                var a3 = make(); a3.Load(); Check("seats: a restart has them at once", kept && !a3.Snapshot().Learning && a3.Snapshot().Seats[0].Fix.Ok && a3.Snapshot().Seats[0].Fix.Summary == s1.Seats[0].Fix.Summary, ref fail);
+                until(a3, q => File.ReadAllText(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version)); File.WriteAllText(rtx, File.ReadAllText(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
+                File.WriteAllText(sf, File.ReadAllText(sf).Replace(cur, "\t1\tFL,"));
+                var a2 = make(); a2.Load(); Check("seats: an older analysis is learned anew", a2.Snapshot().Learning, ref fail); until(a2, q => !q.Learning && File.ReadAllText(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version));
+                Check("seats: ... from the recording, and renews the correction in use", File.ReadAllText(sf).Contains(cur) && a2.Snapshot().Seats.Count == 1 && a2.Snapshot().InUse != null && a2.Snapshot().InUse.Name == "Wall" && a2.Snapshot().Seats[0].Fix.Ok && File.ReadAllText(rtx).Contains("Preamp: -6.0"), ref fail);
+                var js = new StringBuilder(); RoomProbeJson.Seats(js, a2.Snapshot());
+                Check("seats: json for the switcher", js.ToString().Contains("\"activeSeat\":1") && js.ToString().Contains("\"name\":\"Wall\"") && js.ToString().Contains("\"fix\":{\"FL\":[-6"), ref fail);
+                Check("seats: removing the one in use turns it off, the recording stays", a2.RemoveSeat(1, "t", out er) && a2.Snapshot().ActiveSeat == 0 && a2.Snapshot().Seats.Count == 0 && File.Exists(first), ref fail);
+                Check("seats: no litter of backups", Directory.GetFiles(dir, "*.bak-*").Length == 0, ref fail);
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
 
             // 8. Mode and room.txt always come back (slow mode switch, like the real one)
             foreach (string how in new[] { "finish", "abort in switch", "abort in play", "quit in switch", "error", "switch fails", "restart" })

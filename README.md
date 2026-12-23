@@ -131,6 +131,15 @@ Up to 0.3.0, `DialogLock`, `RearDelay` and `Sharpness` never reached the plugin 
 
 **P** shows a code for the phone page: status, modes, speaker test, A/B, room check. It works in any browser, except that browsers keep the microphone from plain `http://` pages. The small [Android app](android/README.md) shows the same page with the microphone and stays paired. After pairing, the page starts together with the dashboard; `companion=off` in `C:\ProgramData\Roomfill\keeper.conf` stops that.
 
+## Seats
+
+Each place you sit gets its own correction: how much quieter and later each speaker plays, so all of them reach you together and balanced. It covers the PC's surround sound only, not the TV's own apps.
+
+- **Measure:** phone, Room check tab: name the seat, put the phone where your head goes, run the level probe, then the sweep.
+- **Switch:** one tap on the Status tab, or `C` in the dashboard (off, then each seat in turn). The map shows what is done to each speaker.
+- **The rules:** speakers are only ever turned down. The nearer or louder ones wait for and come down to the others; the sub follows the front speakers. If the rears are far too weak, the front comes down 6 dB at most and the page says what is left to do on the bar.
+- **Recordings are kept** in `C:\ProgramData\Roomfill\room` and listed in `seats.txt` there. When a new version reads them better, the seats are learned anew by themselves. A repeat that fails leaves the old measurement alone.
+
 ## Healing and updates
 
 The task `Roomfill Care` runs as SYSTEM every 15 minutes:

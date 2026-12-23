@@ -398,6 +398,7 @@ namespace RoomfillDash
         public void NL() { Lines.Add(cur); cur = new List<Seg>(); }
         public int CurLen { get { return Len(cur); } }
         public void Pad(int n) { if (n > 0) W(new string(' ', n)); }
+        public static string Text(List<Seg> l) { return string.Concat(l.Select(x => x.T).ToArray()); }
         public static int Len(List<Seg> l) { int n = 0; foreach (var s in l) n += s.T.Length; return n; }
         public void Add(Fb other) { if (cur.Count > 0) NL(); Lines.AddRange(other.Lines); }
     }
@@ -445,6 +446,7 @@ namespace RoomfillDash
         public ShmView Shm; public Snap Au; public KeeperInfo K = new KeeperInfo(); public WebInfo Web;
         public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
         public bool AiInstalled;
+        public string Seat = "";        // the seat the sound is corrected for
         public bool Suspended;          // Roomfill.ps1 suspend: everything is off on purpose
         public UpdateInfo Update = new UpdateInfo();
         public double Night, Boost;     // tuning.txt, 0..1
@@ -825,7 +827,7 @@ namespace RoomfillDash
             foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" }, new[] { "N", "night" }, new[] { "V", "voices" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" ROOM   ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "correction" }, new[] { "T", "speakers" }, new[] { "D", "dialogue" }, new[] { "B", "blind A/B" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
+            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "seat: " + (c.Seat.Length > 0 ? c.Seat : "off") }, new[] { "T", "speakers" }, new[] { "D", "dialogue" }, new[] { "B", "blind A/B" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
             f.NL();
             f.W(" TOOLS  ", Col.DarkGray);
             bool webOn = c.Web != null && c.Web.Running;
@@ -840,6 +842,8 @@ namespace RoomfillDash
             if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
         }
+
+        static string Cut(string s, int n) { return s.Length <= n ? s : s.Substring(0, Math.Max(0, n - 3)) + "..."; }
 
         static void SpkBox(Fb f, string name, SpeakerTestSnapshot st)
         {
@@ -1065,7 +1069,39 @@ namespace RoomfillDash
             return f.Lines;
         }
 
-        public static List<List<Seg>> BuildRoomProbe(RoomProbeSnapshot st, bool webOn, string version, string msg, int W)
+        /// <summary>The room with what the correction does to each speaker: how much quieter, how much later.</summary>
+        public static void SeatMap(Fb f, RoomAnalysis a, string who, int W)
+        {
+            const int cw = 13, iw = 53; int pad = Math.Max(2, (W - iw - 2) / 2);
+            Action<string[]> row = delegate(string[] names)
+            {
+                int gap = (iw - names.Length * cw) / (names.Length + 1);
+                for (int k = 0; k < 3; k++)
+                {
+                    f.Pad(pad); f.W(Glyph.V, Col.DarkGray); int used = 0;
+                    foreach (string n in names)
+                    {
+                        var c = a.Channels.FirstOrDefault(x => x.Name == n);
+                        bool you = n == "you", still = c == null || (k == 1 ? c.TrimDb > -0.05 : c.DelayMs < 0.05);
+                        string t = you ? (k == 0 ? who : "") : c == null ? "" : k == 0 ? (n == "LFE" ? "SUB" : n) : k == 1 ? (still ? "0 dB" : F("{0:0.0} dB", c.TrimDb)) : (still ? "0 ms" : F("+{0:0.0} ms", c.DelayMs));
+                        int w = you ? cw + 4 : cw, l = Math.Max(0, (w - t.Length) / 2), g = you ? gap - 2 : gap;
+                        if (used > 0 && names[Array.IndexOf(names, n) - 1] == "you") g = gap - 2;
+                        f.Pad(g + l); f.W(t, you ? Col.White : k == 0 ? Col.Cyan : still ? Col.DarkGray : k == 1 ? Col.Yellow : Col.Green); f.Pad(Math.Max(0, w - l - t.Length));
+                        used += g + w;
+                    }
+                    f.Pad(Math.Max(0, iw - used)); f.W(Glyph.V, Col.DarkGray); f.NL();
+                    if (names.Length == 1 && names[0] == "you") break;
+                }
+            };
+            f.Pad(pad); f.W(Glyph.TL + Glyph.Rep(Glyph.H, iw) + Glyph.TR, Col.DarkGray); f.NL();
+            row(new[] { "FL", "C", "FR" }); row(new[] { "LFE" });
+            if (a.LayoutCh == 8) { row(new[] { "SL", "you", "SR" }); row(new[] { "BL", "BR" }); }
+            else { row(new[] { "you" }); row(new[] { "SL", "SR" }); }
+            f.Pad(pad); f.W(Glyph.BL + Glyph.Rep(Glyph.H, iw) + Glyph.BR, Col.DarkGray); f.NL();
+        }
+
+        /// <param name="naming">the name being typed, or null</param>
+        public static List<List<Seg>> BuildRoomProbe(RoomProbeSnapshot st, bool webOn, string version, string msg, int W, string naming = null)
         {
             var f = new Fb();
             if (st == null) st = new RoomProbeSnapshot();
@@ -1087,10 +1123,10 @@ namespace RoomfillDash
             }
 
             // Room.txt status strip
-            f.W("  room.txt    ", Col.DarkGray);
-            if (!st.RoomTxtExists) f.W("not calibrated yet", Col.DarkGray);
-            else if (st.RoomTxtActive) f.W(Glyph.On + " ACTIVE (cut-only levels + delays, PC PCM only)", Col.Green);
-            else f.W(Glyph.Off + " bypassed  [C] enable", Col.Yellow);
+            f.W("  correction  ", Col.DarkGray);
+            if (st.InUse != null) f.W(Glyph.On + " " + st.InUse.Name + "  (PC sound only)", Col.Green);
+            else if (st.ActiveSeat < 0) f.W(Glyph.On + " your own room.txt", Col.Green);
+            else f.W("off", Col.DarkGray);
             f.NL();
 
             // Preflight + Mic
@@ -1115,7 +1151,7 @@ namespace RoomfillDash
             {
                 f.W("  level probe ", Col.DarkGray);
                 f.W(F("{0:0} dBFS  noise {1:0.0} dB  probe {2:0.0} dB  SNR {3:0.0} dB ", st.ProbeResult.LevelDb, st.ProbeResult.NoiseDb, st.ProbeResult.ProbeDb, st.ProbeResult.SnrDb), st.ProbeResult.Ok ? Col.Green : Col.Yellow);
-                f.W(st.ProbeResult.Ok ? "(OK >= 30 dB)" : "(low: step +6 dB)", st.ProbeResult.Ok ? Col.Green : Col.Yellow);
+                f.W(st.ProbeResult.Ok ? "(loud enough)" : "(too quiet)", st.ProbeResult.Ok ? Col.Green : Col.Yellow);
                 f.NL();
             }
             f.NL();
@@ -1138,56 +1174,37 @@ namespace RoomfillDash
                 Frac(f, pct, Math.Max(10, W - 44), Col.Green); f.NL(); f.NL();
             }
 
-            // Seats summary
-            Title(f, "CAPTURED SEATS (" + st.Seats.Count + "/" + st.TargetSeats + ")", W);
-            if (st.Seats.Count == 0) { f.W("  no seats captured yet (use the Room check tab on the phone)", Col.DarkGray); f.NL(); }
-            else
+            Title(f, "SEATS", W, st.Learning ? "learning from the recordings..." : "");
+            if (st.Seats.Count == 0) { f.W("  none measured yet: open the Room check tab in the phone app", Col.DarkGray); f.NL(); }
+            foreach (var s in st.Seats)
             {
-                foreach (var s in st.Seats)
-                {
-                    if (!string.IsNullOrEmpty(s.Error)) { f.W("  Seat " + s.Seat + ": " + s.Error, Col.Yellow); f.NL(); }
-                    else
-                    {
-                        f.W("  Seat " + s.Seat + "  ", Col.White);
-                        f.W(F("{0}/{1} refs  offset {2:0.0} ms  drift {3:+0.0;-0.0;0.0} ppm  rms {4:0.00} ms", s.RefsMatched, s.RefsTotal, s.ClockOffsetMs, s.ClockDriftPpm, s.ClockRmsMs), Col.DarkCyan);
-                        f.NL();
-                    }
-                }
+                bool on = s.Id == st.ActiveSeat;
+                f.W("  "); f.W("[" + s.Id + "]", Col.Cyan); f.W(" " + s.Name.PadRight(17), on ? Col.Green : Col.White);
+                f.W(on ? Glyph.On + " in use   " : "           ", Col.Green);
+                if (!s.Fix.Ok) f.W(Cut(s.Fix.Error, W - 36), Col.Yellow);
+                else f.W("measured " + s.Measured.ToString("yyyy-MM-dd HH:mm") + F("   trims {0:0.0} dB, delays {1:0.0} ms at most", s.Fix.Channels.Min(x => x.TrimDb), s.Fix.MaxDelayMs), Col.DarkGray);
+                f.NL();
             }
             f.NL();
-
-            // Analysis / Review
-            if (st.Analysis != null && st.Analysis.Channels != null && st.Analysis.Channels.Count > 0)
+            if (st.InUse != null && st.InUse.Fix.Ok)
             {
-                var a = st.Analysis;
-                Title(f, "ANALYSIS & PROPOSED ROOM.TXT", W, a.SafetyOk ? "CUT-ONLY VERIFIED" : "CHECK");
-                f.W("  CH     ARRIVAL ms   SPREAD ms   LEVEL dB   DELAY ms   TRIM dB   SNR dB", Col.DarkGray); f.NL();
-                foreach (var c in a.Channels)
-                {
-                    string del = F("{0,6:0.00}", c.DelayMs);
-                    string trm = c.IsLfe ? "     -" : F("{0,6:0.00}", c.TrimDb);
-                    Col rc = c.SeatsValid == 0 ? Col.Red : (c.DelayMs > 15.0 ? Col.Yellow : Col.White);
-                    f.W(F("  {0,-5}  {1,10:0.00}   {2,9:0.00}   {3,8:0.0}     {4}    {5}   {6,6:0.0}", c.Name, c.ArrivalMs, c.ArrivalSpreadMs, c.LevelDb, del, trm, c.SnrDb), rc);
-                    f.NL();
-                }
-                foreach (string n in a.Notes)
-                {
-                    foreach (string l in Wrap(Glyph.Warn + " " + n, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
-                }
+                var a = st.InUse.Fix;
+                SeatMap(f, a, st.InUse.Name.Length > 13 ? st.InUse.Name : "( " + st.InUse.Name + " )", W);
+                f.W("  " + a.Summary, Col.DarkCyan); f.NL();
+                foreach (string n in a.Notes) foreach (string l in Wrap(Glyph.Warn + " " + n, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
                 f.NL();
             }
-
-            if (phase == "applied")
-            {
-                f.W("  " + Glyph.On + " Applied room.txt" + (string.IsNullOrEmpty(st.BackupPath) ? "." : " (backup: " + st.BackupPath + ")"), Col.Green); f.NL();
-                f.NL();
-            }
+            if (naming != null) { f.W("  New name: ", Col.White); f.W(naming + "_", Col.Cyan); f.NL(); }
 
             f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
             f.W(" ", Col.DarkGray);
-            if (phase == "review") { f.W("[Y]", Col.Cyan); f.W(" apply room.txt   "); f.W("[N]", Col.Cyan); f.W(" discard   "); }
-            else if (phase == "playing" || phase == "probing") { f.W("[Esc]", Col.Cyan); f.W(" abort sound   "); }
-            else { if (st.Seats.Count > 0) { f.W("[1-9]", Col.Cyan); f.W(" analyze that seat   "); f.W("[Enter]", Col.Cyan); f.W(" all   "); } f.W("[C]", Col.Cyan); f.W(" toggle corr   "); }
+            if (naming != null) { f.W("[Enter]", Col.Cyan); f.W(" save   "); f.W("[Esc]", Col.Cyan); f.W(" cancel"); f.NL(); return f.Lines; }
+            if (phase == "playing" || phase == "probing") { f.W("[Esc]", Col.Cyan); f.W(" abort sound   "); }
+            else if (st.Seats.Count > 0)
+            {
+                f.W("[C]", Col.Cyan); f.W(" next seat   "); f.W("[0]", Col.Cyan); f.W(" off   ");
+                if (st.InUse != null) { f.W("[N]", Col.Cyan); f.W(" rename   "); }
+            }
             if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
             f.W("[F]", Col.Cyan); f.W(" firewall   ");
             f.W("[Esc]/[Q]", Col.Cyan); f.W(" back"); f.NL();
@@ -1323,8 +1340,13 @@ namespace RoomfillDash
         {
             foreach (string p in Directory.GetFiles(dir, "seat-*.wav").OrderBy(x => x))
             {
-                int sr; var r = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(6, false, true, -18), RoomDsp.ReadWavMono(p, out sr), sr, 1, "", p);
+                int sr; var r = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(6, false, true, -18), RoomDsp.ReadWavMono(p, out sr), sr, 1, p);
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0}: {1}/{2} chirps, drift {3:0.0} ppm, rms {4:0.000} ms  {5}", Path.GetFileName(p), r.RefsMatched, r.RefsTotal, r.ClockDriftPpm, r.ClockRmsMs, r.Error));
+                var fx = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { r });
+                var map = new Fb(); if (fx.Ok) Dashboard.SeatMap(map, fx, "( you )", 80); foreach (var l in map.Lines) Console.WriteLine(Fb.Text(l));
+                File.WriteAllText(Path.ChangeExtension(Path.GetFileName(p), ".room.txt"), fx.ProposedRoomTxt);
+                Console.WriteLine("  " + fx.Summary + " " + string.Join(" ", fx.Notes.ToArray()));
+                foreach (var c in fx.Channels) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-4} {1,6:0.0} dB {2,5:0.0} ms   direct/echo {3:0.0} dB", c.Name, c.TrimDb, c.DelayMs, c.DirectDb));
                 foreach (var m in r.Channels) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-6} {1,7:0.00} ms {2,7:0.0} dB  snr {3,5:0.0}  {4} {5}", m.Name, m.ArrivalMs, m.LevelDb, m.SnrDb, m.Valid ? "ok" : "-", m.Note));
             }
             return 0;
@@ -1470,16 +1492,6 @@ namespace RoomfillDash
             }
             return summary;
         }
-        static string ToggleRoomCorrection()
-        {
-            string rtPath = RoomTxtStore.PathFor(eq);
-            bool ex, act;
-            RoomTxtStore.Inspect(rtPath, out ex, out act);
-            if (!ex) return "no room.txt yet: run [M] room check first";
-            string err;
-            if (!RoomTxtStore.SetEnabled(rtPath, !act, out err)) return "room.txt toggle failed: " + err;
-            return !act ? "room correction ENABLED (PC PCM only)" : "room correction BYPASSED";
-        }
         static void StopWeb()
         {
             if (web != null) { web.Stop(); web = null; }
@@ -1622,6 +1634,7 @@ namespace RoomfillDash
             Console.CursorVisible = false; Console.Clear();
             var dash = new Dashboard();
             string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
+            string naming = null; int namingId = 0;
             bool qrView = false, testView = false, roomView = false, dlgView = false, abView = false, pickingWrong = false;
             var tap = new DialogueTap(); var input = new ConsoleInput(); bool restart = false; DateTime seen = DateTime.MinValue;
             string self = System.Reflection.Assembly.GetExecutingAssembly().Location; DateTime built = Built(self), look = DateTime.MinValue;
@@ -1629,6 +1642,7 @@ namespace RoomfillDash
             string lastSpkKey = "";
             speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data);
             roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data, delegate { return RoomTxtStore.PathFor(eq); });
+            roomProbe.Load();
             speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : abTest.Locked ? "blind A/B test is running" : ""; };
             roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : abTest.Locked ? "blind A/B test is running" : ""; };
             string incPath = eq == null ? "" : Path.Combine(eq, @"config\roomfill.txt");
@@ -1670,6 +1684,7 @@ namespace RoomfillDash
                     }
                     var spkSnap = speakerTest.Snapshot();
                     var roomSnap = roomProbe.Snapshot();
+                    c.Seat = roomSnap.InUse != null ? roomSnap.InUse.Name : roomSnap.ActiveSeat < 0 ? "own" : "";
                     var abSnap = abTest.Snapshot();
                     if (abSnap.Active && !abView) { abView = true; testView = roomView = dlgView = false; tap.Stop(); Console.Clear(); }   // the main screen would give the mode away
                     string spkKey = spkSnap.Phase + ":" + spkSnap.Index;
@@ -1713,7 +1728,7 @@ namespace RoomfillDash
                     bool webRunning = web != null && web.Running;
                     var frame = qrView ? Dashboard.BuildQrModal(c.Web, showMsg, W)
                               : testView ? Dashboard.BuildSpeakerTest(spkSnap, pickingWrong, pickIdx, webRunning, c.Version, showMsg, W)
-                              : roomView ? Dashboard.BuildRoomProbe(roomSnap, webRunning, c.Version, showMsg, W)
+                              : roomView ? Dashboard.BuildRoomProbe(roomSnap, webRunning, c.Version, showMsg, W, naming)
                               : abView ? AbView.Build(abSnap, showMsg, W)
                               : dlgView ? DialogueView.Build(c, tap.Snapshot(DialogueView.Columns(W)), vt, showMsg, W)
                               : dash.Build(c, showMsg, W, maxEv);
@@ -1769,6 +1784,15 @@ namespace RoomfillDash
                     if (roomView)
                     {
                         msgUntil = DateTime.Now.AddSeconds(6);
+                        if (naming != null)
+                        {
+                            string err;
+                            if (key.Value.Key == ConsoleKey.Escape) naming = null;
+                            else if (key.Value.Key == ConsoleKey.Enter) { msg = roomProbe.RenameSeat(namingId, naming, out err) ? "seat renamed" : err; naming = null; }
+                            else if (key.Value.Key == ConsoleKey.Backspace) naming = naming.Substring(0, Math.Max(0, naming.Length - 1));
+                            else if (key.Value.KeyChar >= ' ' && naming.Length < 16) naming += key.Value.KeyChar;
+                            continue;
+                        }
                         if (key.Value.Key == ConsoleKey.Escape)
                         {
                             if (roomSnap.Active) { roomProbe.Abort("tui"); msg = "room probe aborted"; }
@@ -1783,23 +1807,14 @@ namespace RoomfillDash
                             continue;
                         }
                         if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
-                        if (ch == 'c') { string held = TestLock(); msg = held.Length > 0 ? held : ToggleRoomCorrection(); continue; }
-                        if (ch == 'y' && roomSnap.Phase == "review")
+                        if (roomSnap.Active) continue;
+                        if (ch == 'c') msg = roomProbe.NextSeat("dashboard");
+                        else if (ch >= '0' && ch <= '9')
                         {
                             string err; int code;
-                            msg = roomProbe.ApplyProposed("tui", out err, out code) ? "room.txt applied (backup saved)" : err;
-                            continue;
+                            msg = !roomProbe.UseSeat(ch - '0', "dashboard", out err, out code) ? err : ch == '0' ? "seat correction off" : "";
                         }
-                        if (ch == 'n' && roomSnap.Phase == "review")
-                        {
-                            roomProbe.Discard("tui"); msg = "proposed room.txt discarded"; continue;
-                        }
-                        if ((key.Value.Key == ConsoleKey.Enter || (ch >= '1' && ch <= '9')) && roomSnap.Seats.Count > 0 && !roomSnap.Active)
-                        {
-                            string err; int code;
-                            msg = roomProbe.RunAnalyze(ch >= '1' && ch <= '9' ? ch - '0' : 0, out err, out code) ? "analysis ready: review and press [Y] to apply" : err;
-                            continue;
-                        }
+                        else if (ch == 'n' && roomSnap.InUse != null) { naming = roomSnap.InUse.Name; namingId = roomSnap.InUse.Id; }
                         continue;
                     }
                     if (testView)
@@ -1920,7 +1935,7 @@ namespace RoomfillDash
                         case 'd': dlgView = true; tap.Start(); Console.Clear(); break;
                         case 'b': abView = true; Console.Clear(); break;
                         case 'm': roomView = true; Console.Clear(); break;
-                        case 'c': msg = ToggleRoomCorrection(); break;
+                        case 'c': msg = roomProbe.NextSeat("dashboard"); break;
                         case 'f': msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); break;
                         case 'l': RunScript(c.Layout == "stereo" ? "surround" : "stereo", ref msg); break;
                         case 'o':
@@ -2092,7 +2107,15 @@ namespace RoomfillDash
             // room probe TUI view width checks
             var rpIdle = new RoomProbeSnapshot { Phase = "idle", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true };
             var rpPlay = new RoomProbeSnapshot { Phase = "playing", Playing = true, LayoutCh = 6, MaskHex = "0x60F", CurrentSeat = 1, ActiveChannel = "FR", ProgressPct = 42, PreflightOk = true };
-            var rpRev = new RoomProbeSnapshot { Phase = "review", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true, Analysis = new RoomAnalysis { Ok = true, SafetyOk = true, Summary = "room check: 3 seat(s), max delay 5.2 ms, level spread 4.5 dB", Channels = new List<RoomChannelSummary> { new RoomChannelSummary { Name = "FL", ArrivalMs = 0.0, DelayMs = 5.2, LevelDb = -2.0, TrimDb = -4.0, SeatsValid = 3, SnrDb = 38.0 } }, Notes = new List<string> { "channel level spread is 4.5 dB (> 4 dB): adjust soundbar trims first if possible." } } };
+            var rpFix = new RoomAnalysis { Ok = true, Summary = "Uncorrected, the rears are 5.5 ms late and 9.3 dB quieter here.", Notes = new List<string> { "the rears stay 4 dB too quiet here: raise the rear level on the bar, then measure again." } };
+            foreach (var sp in TestSignal.OrderFor(8)) rpFix.Channels.Add(new RoomChannelSummary { Name = sp.Name, IsLfe = sp.Name == "LFE", DelayMs = 12.3, TrimDb = -10.4, SeatsValid = 1 });
+            var rpFix71 = new RoomAnalysis { Ok = true, LayoutCh = 8, Summary = "x", Channels = rpFix.Channels };
+            var rpRev = new RoomProbeSnapshot { Phase = "ready", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true, ActiveSeat = 1, Seats = new List<SavedSeat> { new SavedSeat { Id = 1, Name = "Sixteen letters!", Fix = rpFix }, new SavedSeat { Id = 2, Name = "Bed", Fix = new RoomAnalysis { Error = new string('x', 200) } } } };
+            var rpMap = Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Select(Fb.Text).ToList();
+            int mapTop = rpMap.FindIndex(l => l.Contains(" FL ")), mapW = rpMap[mapTop].TrimEnd().Length;
+            if (Enumerable.Range(mapTop, 10).All(k => rpMap[k].TrimEnd().Length == mapW) && rpMap.Count(l => l.Contains("-10.4 dB")) == 4 && rpMap.Count(l => l.Contains("+12.3 ms")) == 3 && rpMap.Any(l => l.Contains("Sixteen letters!") && l.Trim().Length == mapW - (rpMap[mapTop].Length - rpMap[mapTop].TrimStart().Length))) Console.WriteLine("PASS  room map: straight edges, every speaker's change shown"); else { Console.WriteLine("FAIL  room map: straight edges, every speaker's change shown"); fail++; }
+            rpRev.Seats[0].Fix = rpFix71; var rp71 = Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Select(Fb.Text).ToList(); rpRev.Seats[0].Fix = rpFix;
+            if (rp71.Any(l => l.IndexOf(" SL ") >= 0 && l.IndexOf(" SL ") < l.IndexOf("Sixteen") && l.IndexOf("Sixteen") < l.IndexOf(" SR ")) && rp71.Any(l => l.Contains(" BL "))) Console.WriteLine("PASS  room map: 7.1 has the seat between the sides"); else { Console.WriteLine("FAIL  room map: 7.1 has the seat between the sides"); fail++; }
             int wRp = Dashboard.BuildRoomProbe(rpIdle, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
                     + Dashboard.BuildRoomProbe(rpPlay, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
                     + Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Count(l => Fb.Len(l) > 104);
