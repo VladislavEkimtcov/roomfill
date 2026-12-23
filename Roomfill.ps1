@@ -34,7 +34,7 @@ param(
     [ValidateSet("auto", "7.1", "5.1")][string]$Layout = "auto",
     [ValidateSet("ai", "dsp", "off", "")][string]$Mode = "",
     [int]$Port = 47621,
-    [switch]$AllowPublicLocalSubnet,
+    [switch]$AllowPublicLocalSubnet,      # not needed any more; dashboards up to 0.4.0 pass it
     [switch]$NoAI,
     [switch]$Atmos,
     [switch]$NoDesktop,
@@ -1736,6 +1736,22 @@ function Install-Update {
     "$ver did not work here; back on $Version"
 }
 
+# The phone page's port, open to the local subnet only, whatever Windows calls the network (many home networks are "Public").
+function Set-CompanionRule([int]$port) {
+    Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort $port -Action Allow -Profile Any -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
+}
+function Get-CompanionPort { $p = Get-ConfValue "webport" "47621"; if ($p -match '^\d{1,5}$' -and [int]$p -ge 1 -and [int]$p -le 65535) { [int]$p } else { 47621 } }
+# "" (fine, or switched off by hand) or what is wrong
+function Get-CompanionTrouble([int]$port) {
+    $r = Get-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $r) { return "missing" }
+    if ("$($r.Enabled)" -ne "True") { return "" }
+    if ("$($r.Profile)" -ne "Any") { return "not for every network" }
+    if ("$(($r | Get-NetFirewallPortFilter).LocalPort)" -ne "$port") { return "wrong port" }
+    ""
+}
+
 # What is missing or switched off, as a list of words. Reads only, so the tests can ask it about made-up machines.
 function Get-Ailments($m) {
     if ($m.Suspended) { return @() }
@@ -1747,12 +1763,13 @@ function Get-Ailments($m) {
     if ($m.Mode -eq "ai" -and $m.Ai -eq "Disabled") { $l += "enable Roomfill AI" }
     if ($m.Mode -eq "ai" -and $m.HasAi -and -not $m.Ai -and $l -notcontains "repair") { $l += "repair" }
     if ($m.WakeFix -and $m.Desk -eq "Disabled") { $l += "enable Roomfill Desktop" }
+    if ($m.Rule -and $l -notcontains "repair") { $l += "firewall rule: $($m.Rule)" }
     $l
 }
 function Get-Machine {
     $eq = Get-EqDir; $need = @("RoomfillKeeper.exe", "RoomfillDash.exe") | ForEach-Object { Join-Path $Root $_ }
     if ($eq -and (Get-RoomfillMode) -in "ai", "dsp") { $need += Join-Path $eq "VSTPlugins\Roomfill\Roomfill.dll" }
-    @{ Suspended = (Test-Suspended); Mode = (Get-RoomfillMode); WakeFix = ((Get-ConfValue "wakefix" "0") -eq "1"); HasAi = (Test-Path (Join-Path $Root "roomfill_ai.py"))
+    @{ Suspended = (Test-Suspended); Rule = (Get-CompanionTrouble (Get-CompanionPort)); Mode = (Get-RoomfillMode); WakeFix = ((Get-ConfValue "wakefix" "0") -eq "1"); HasAi = (Test-Path (Join-Path $Root "roomfill_ai.py"))
        Missing = @($need | Where-Object { -not (Test-Path $_) -or (Get-Item $_).Length -eq 0 })
        Keeper = "$((Get-ScheduledTask -TaskName 'Roomfill Keeper' -ErrorAction SilentlyContinue).State)"; Ai = "$((Get-ScheduledTask -TaskName 'Roomfill AI' -ErrorAction SilentlyContinue).State)"; Desk = "$((Get-ScheduledTask -TaskName 'Roomfill Desktop' -ErrorAction SilentlyContinue).State)" }
 }
@@ -1769,6 +1786,9 @@ function Invoke-Care([bool]$look, [bool]$install) {
                 if (((Get-Date) - $last).TotalHours -lt 24) { continue }      # it didn't help before; once a day is enough
                 Set-UpdateState @{ repaired = (Get-Date -Format s) }; Write-Care "parts are missing: repairing"
                 Write-Care ("repair ended with " + (Invoke-Repair (Join-Path $Root "Roomfill.ps1") ""))
+            } elseif ($a -like "firewall rule*") {
+                Write-Care $a
+                try { Set-CompanionRule (Get-CompanionPort) } catch { Write-Care "firewall rule failed: $_" }
             } else {
                 $verb, $t = $a -split ' ', 2; Write-Care $a
                 if ($verb -eq "enable") { Enable-ScheduledTask -TaskName $t | Out-Null }
@@ -3041,11 +3061,11 @@ namespace RoomfillDash
                     else if (!web.Net.ProfileCovered) f.W(Glyph.Warn + " blocked on " + web.Net.NetworkProfile + " (rule allows " + web.Net.FirewallProfiles + " only)", Col.Yellow);
                     else f.W(Glyph.On + " ok (TCP " + web.Port + ", " + web.Net.FirewallProfiles + "/" + web.Net.FirewallRemote + ")", Col.Green);
                     f.NL();
-                    f.W("  NETWORK  ", Col.DarkGray); f.W(web.Net.NetworkProfile + (web.Net.PublicNetwork ? " ([F] allows TCP " + web.Port + " on LocalSubnet only)" : ""), web.Net.PublicNetwork ? Col.Yellow : Col.Gray); f.NL();
+                    f.W("  NETWORK  ", Col.DarkGray); f.W(web.Net.NetworkProfile + (web.Net.FirewallRemote == "LocalSubnet" ? "  (only devices on your own network get in)" : ""), Col.Gray); f.NL();
                 }
-                else if (web.PublicNetwork && !web.LocalhostOnly)
+                else if (!web.LocalhostOnly)
                 {
-                    f.W("  NOTE     ", Col.DarkGray); f.W("active network profile is Public; press [F] to check/add LocalSubnet firewall rule", Col.Yellow); f.NL();
+                    f.W("  NOTE     ", Col.DarkGray); f.W(web.Net == null ? "checking the firewall..." : web.Net.Summary, web.Net == null ? Col.DarkGray : Col.Yellow); f.NL();
                 }
                 f.W("  SECURITY ", Col.DarkGray); f.W("random 128-bit token for this dashboard run only; closes when you quit", Col.DarkGray); f.NL();
             }
@@ -3246,7 +3266,7 @@ namespace RoomfillDash
             }
             WebNetStatus after;
             string summary;
-            bool ok = WebNetSetup.AddAndVerify(webPort, Script, before.PublicNetwork, out after, out summary);
+            bool ok = WebNetSetup.AddAndVerify(webPort, Script, out after, out summary);
             if (web != null)
             {
                 web.SetNetStatus(after);
@@ -4537,6 +4557,8 @@ namespace RoomfillDash
             if (rp.Equals("Any", StringComparison.OrdinalIgnoreCase)) return true;
             if (string.IsNullOrEmpty(activeProfile) || activeProfile.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
                 return rp.IndexOf("Private", StringComparison.OrdinalIgnoreCase) >= 0;
+            var active = activeProfile.Split(new[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (active.Length > 1) return active.All(a => ProfileMatches(ruleProfiles, a));      // several networks at once
             var tokens = rp.Split(new[] { ',', ' ', ';' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string t in tokens)
             {
@@ -4563,6 +4585,7 @@ namespace RoomfillDash
                     string v = line.Substring(4).Trim();
                     if (v.Length > 0) st.NetworkProfile = v;
                 }
+                else if (line.StartsWith("FW_ERROR=")) { st.Checked = false; st.Summary = "the firewall could not be read: " + line.Substring(9).Trim(); return st; }
                 else if (line.StartsWith("FW_EXISTS=")) st.FirewallExists = line.Substring(10).Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
                 else if (line.StartsWith("FW_ENABLED=")) st.FirewallEnabled = line.Substring(11).Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
                 else if (line.StartsWith("FW_PORT="))
@@ -4604,25 +4627,19 @@ namespace RoomfillDash
             try
             {
                 string ps =
-                    "$np = (Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty NetworkCategory); " +
-                    "if ($null -ne $np) { 'NET=' + $np } else { 'NET=Unknown' }; " +
+                    // the firewall's COM interface: Get-NetFirewallRule is denied without administrator rights, which looked like a missing rule
+                    "function N($p) { if ($p -eq 0x7FFFFFFF) { 'Any' } else { (@('Domain','Private','Public') | Where-Object { $p -band @{Domain=1;Private=2;Public=4}[$_] }) -join ',' } }; " +
                     "'---ACL---'; netsh http show urlacl url=http://+:" + port + "/ 2>&1; '---ENDACL---'; " +
-                    "$r = Get-NetFirewallRule -DisplayName '" + RuleName + "' -ErrorAction SilentlyContinue | Select-Object -First 1; " +
-                    "if ($r) { " +
-                    "  $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; " +
-                    "  $af = $r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue; " +
-                    "  'FW_EXISTS=True'; " +
-                    "  'FW_ENABLED=' + ($r.Enabled -eq 'True' -or $r.Enabled -eq $true); " +
-                    "  'FW_PORT=' + ($pf.LocalPort -join ','); " +
-                    "  'FW_PROFILES=' + ($r.Profile -join ','); " +
-                    "  'FW_REMOTE=' + ($af.RemoteAddress -join ',') " +
-                    "} else { 'FW_EXISTS=False' }";
+                    "try { $c = New-Object -ComObject HNetCfg.FwPolicy2; 'NET=' + (N $c.CurrentProfileTypes); " +
+                    "  $r = @($c.Rules | Where-Object { $_.Name -eq '" + RuleName + "' })[0]; " +
+                    "  if ($r) { 'FW_EXISTS=True'; 'FW_ENABLED=' + $r.Enabled; 'FW_PORT=' + $r.LocalPorts; 'FW_PROFILES=' + (N $r.Profiles); 'FW_REMOTE=' + $r.RemoteAddresses } " +
+                    "  else { 'FW_EXISTS=False' } } catch { 'FW_ERROR=' + $_.Exception.Message }";
                 var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
                     "-NoProfile -NonInteractive -Command \"" + ps + "\"")
                 { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
-                    if (!p.WaitForExit(6000)) { try { p.Kill(); } catch { } return new WebNetStatus { Checked = false, Port = port, Summary = "network check timed out" }; }
+                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return new WebNetStatus { Checked = false, Port = port, Summary = "network check timed out" }; }
                     return ParseCheckOutput(p.StandardOutput.ReadToEnd(), port);
                 }
             }
@@ -4632,7 +4649,7 @@ namespace RoomfillDash
             }
         }
 
-        public static bool AddAndVerify(int port, string scriptPath, bool allowPublicLocalSubnet, out WebNetStatus after, out string message)
+        public static bool AddAndVerify(int port, string scriptPath, out WebNetStatus after, out string message)
         {
             after = null;
             message = "";
@@ -4645,7 +4662,6 @@ namespace RoomfillDash
             try
             {
                 string args = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\" setup-companion -Port " + port;
-                if (allowPublicLocalSubnet) args += " -AllowPublicLocalSubnet";
                 var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe", args)
                 { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Normal };
                 using (var p = System.Diagnostics.Process.Start(psi))
@@ -6116,6 +6132,13 @@ namespace RoomfillDash
             Check("net: Public + Private,Public rule -> OkForLan", nsPubOk.OkForLan && nsPubOk.ProfileCovered, ref fail);
             var nsMissing = WebNetSetup.ParseCheckOutput("NET=Private\n---ACL---\nURL Reservations:\n---ENDACL---\nFW_EXISTS=False\n", 47621);
             Check("net: missing ACL + rule -> issues listed", !nsMissing.OkForLan && !nsMissing.UrlAclOk && !nsMissing.FirewallExists && nsMissing.Issues.Count == 2, ref fail);
+            var nsAny = WebNetSetup.ParseCheckOutput("---ACL---\nReserved URL : http://+:47621/\nUser: DESKTOP\\user\n---ENDACL---\nNET=Private,Public\nFW_EXISTS=True\nFW_ENABLED=True\nFW_PORT=47621\nFW_PROFILES=Any\nFW_REMOTE=LocalSubnet\n", 47621);
+            Check("net: two networks, rule for any -> OkForLan", nsAny.OkForLan, ref fail);
+            Check("net: two networks, rule for one -> not covered", !WebNetSetup.ProfileMatches("Private", "Private,Public") && WebNetSetup.ProfileMatches("Private,Public", "Private,Public"), ref fail);
+            var nsDenied = WebNetSetup.ParseCheckOutput("---ACL---\n---ENDACL---\nFW_ERROR=Access is denied\n", 47621);
+            Check("net: an unreadable firewall is unknown, not missing", !nsDenied.Checked && nsDenied.Issues.Count == 0 && nsDenied.Summary.Contains("denied"), ref fail);
+            var nsLive = WebNetSetup.Check(47621);
+            Check("net: this PC's firewall can be read (" + nsLive.NetworkProfile + ")", nsLive.Checked, ref fail);
             var nsWrongPort = WebNetSetup.ParseCheckOutput("NET=Private\n---ACL---\nReserved URL : http://+:47621/\nUser: DESKTOP\\user\n---ENDACL---\nFW_EXISTS=True\nFW_ENABLED=True\nFW_PORT=12345\nFW_PROFILES=Private\nFW_REMOTE=LocalSubnet\n", 47621);
             Check("net: wrong port -> blocked", !nsWrongPort.OkForLan && !nsWrongPort.FirewallPortOk, ref fail);
 
@@ -11591,10 +11614,8 @@ if ($Command -eq "setup-companion") {
     & netsh http delete urlacl "url=$url" 2>&1 | Out-Null
     $ur = Invoke-Native "netsh" @("http", "add", "urlacl", "url=$url", "user=$userName")
     if ($ur.Code -eq 0) { Ok "URL ACL added ($url for $userName)" } else { Warn "URL ACL failed: $($ur.Out | Select-Object -Last 1)" }
-    $profiles = if ($AllowPublicLocalSubnet) { @("Private", "Public") } else { @("Private") }
-    Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
-    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile $profiles -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
-    Ok ("firewall rule added (TCP $Port, " + ($profiles -join ",") + " / LocalSubnet)")
+    Set-CompanionRule $Port
+    Ok "firewall rule added (TCP $Port, local subnet only)"
     # Verify live state
     $aclCheck = (& netsh http show urlacl "url=$url" 2>&1 | Out-String)
     $aclOk = $aclCheck -match [regex]::Escape($url)
@@ -11740,7 +11761,7 @@ $ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path 
 [IO.File]::WriteAllText($mos, $MouseCs, [Text.Encoding]::UTF8)
 $r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$built\RoomfillDash.exe", "/r:System.Core.dll", $ds, $qs, $ws, $sts, $rps, $dvs, $abs, $mos)
 if ($r.Code -eq 0) { Set-Program "$built\RoomfillDash.exe" $dexe; Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
-$wp = Get-ConfValue "webport" "47621"; if ($wp -notmatch '^\d+$') { $wp = "47621" }
+$wp = Get-CompanionPort
 $url = "http://+:$wp/"
 $userName = $null
 try { $userName = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName } catch { }
@@ -11748,15 +11769,7 @@ if (-not $userName) { $userName = [Security.Principal.WindowsIdentity]::GetCurre
 & netsh http delete urlacl "url=$url" 2>&1 | Out-Null
 $ur = Invoke-Native "netsh" @("http", "add", "urlacl", "url=$url", "user=$userName")
 if ($ur.Code -eq 0) { Ok "companion URL ACL added ($url for $userName)" } else { Warn "companion URL ACL failed: $($ur.Out | Select-Object -Last 1)" }
-$fwOld = Get-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue | Select-Object -First 1
-$fwOn = if ($fwOld -and "$($fwOld.Profile)" -match "Public") { @("Private", "Public") } else { @("Private") }      # [F] may have allowed it on a public network
-Remove-NetFirewallRule -DisplayName "Roomfill Companion" -ErrorAction SilentlyContinue
-try {
-    New-NetFirewallRule -DisplayName "Roomfill Companion" -Direction Inbound -Protocol TCP -LocalPort ([int]$wp) -Action Allow -Profile $fwOn -RemoteAddress LocalSubnet -ErrorAction Stop | Out-Null
-    Ok "companion firewall rule added (TCP $wp, $($fwOn -join "+")/LocalSubnet)"
-} catch { Warn "companion firewall rule failed: $_" }
-$pubNets = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { $_.NetworkCategory -eq "Public" })
-if ($pubNets.Count -gt 0 -and $fwOn -notcontains "Public") { Warn "network profile is Public ($($pubNets[0].Name)): firewall rule only allows Private networks" }
+try { Set-CompanionRule ([int]$wp); Ok "companion firewall rule added (TCP $wp, local subnet only)" } catch { Warn "companion firewall rule failed: $_" }
 
 Step "5/7 AI (DeepFilterNet3 dialogue + YAMNet scenes, DirectML)"
 $aiOk = $false

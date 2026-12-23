@@ -20,6 +20,8 @@ try {
     Check "the AI stays off when it isn't used" ((With @{ Mode = "dsp"; Ai = "Disabled" }) -eq "")
     Check "missing files or tasks: one repair" ((With @{ Missing = @("x"); Ai = "" }) -eq "repair" -and (With @{ Keeper = "" }) -eq "repair" -and (With @{ Ai = "" }) -eq "repair" -and (With @{ HasAi = $false; Mode = "dsp"; Ai = "" }) -eq "")
 
+    Check "a lost firewall rule is put back, but not while suspended" ((With @{ Rule = "missing" }) -eq "firewall rule: missing" -and (With @{ Rule = "missing"; Suspended = $true }) -eq "" -and (With @{ Rule = "missing"; Keeper = "" }) -eq "repair")
+
     # updates, from a folder instead of GitHub
     $good = "`$Version = `"0.5.0`"`r`n" + ("# filler`r`n" * 12000); $Source = Join-Path $T "new"; $src = Join-Path $Source "Roomfill.ps1"
     [IO.File]::WriteAllText($src, $good)

@@ -1233,11 +1233,11 @@ namespace RoomfillDash
                     else if (!web.Net.ProfileCovered) f.W(Glyph.Warn + " blocked on " + web.Net.NetworkProfile + " (rule allows " + web.Net.FirewallProfiles + " only)", Col.Yellow);
                     else f.W(Glyph.On + " ok (TCP " + web.Port + ", " + web.Net.FirewallProfiles + "/" + web.Net.FirewallRemote + ")", Col.Green);
                     f.NL();
-                    f.W("  NETWORK  ", Col.DarkGray); f.W(web.Net.NetworkProfile + (web.Net.PublicNetwork ? " ([F] allows TCP " + web.Port + " on LocalSubnet only)" : ""), web.Net.PublicNetwork ? Col.Yellow : Col.Gray); f.NL();
+                    f.W("  NETWORK  ", Col.DarkGray); f.W(web.Net.NetworkProfile + (web.Net.FirewallRemote == "LocalSubnet" ? "  (only devices on your own network get in)" : ""), Col.Gray); f.NL();
                 }
-                else if (web.PublicNetwork && !web.LocalhostOnly)
+                else if (!web.LocalhostOnly)
                 {
-                    f.W("  NOTE     ", Col.DarkGray); f.W("active network profile is Public; press [F] to check/add LocalSubnet firewall rule", Col.Yellow); f.NL();
+                    f.W("  NOTE     ", Col.DarkGray); f.W(web.Net == null ? "checking the firewall..." : web.Net.Summary, web.Net == null ? Col.DarkGray : Col.Yellow); f.NL();
                 }
                 f.W("  SECURITY ", Col.DarkGray); f.W("random 128-bit token for this dashboard run only; closes when you quit", Col.DarkGray); f.NL();
             }
@@ -1438,7 +1438,7 @@ namespace RoomfillDash
             }
             WebNetStatus after;
             string summary;
-            bool ok = WebNetSetup.AddAndVerify(webPort, Script, before.PublicNetwork, out after, out summary);
+            bool ok = WebNetSetup.AddAndVerify(webPort, Script, out after, out summary);
             if (web != null)
             {
                 web.SetNetStatus(after);

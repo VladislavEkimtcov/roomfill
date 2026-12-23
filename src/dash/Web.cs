@@ -69,6 +69,8 @@ namespace RoomfillDash
             if (rp.Equals("Any", StringComparison.OrdinalIgnoreCase)) return true;
             if (string.IsNullOrEmpty(activeProfile) || activeProfile.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
                 return rp.IndexOf("Private", StringComparison.OrdinalIgnoreCase) >= 0;
+            var active = activeProfile.Split(new[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (active.Length > 1) return active.All(a => ProfileMatches(ruleProfiles, a));      // several networks at once
             var tokens = rp.Split(new[] { ',', ' ', ';' }, StringSplitOptions.RemoveEmptyEntries);
             foreach (string t in tokens)
             {
@@ -95,6 +97,7 @@ namespace RoomfillDash
                     string v = line.Substring(4).Trim();
                     if (v.Length > 0) st.NetworkProfile = v;
                 }
+                else if (line.StartsWith("FW_ERROR=")) { st.Checked = false; st.Summary = "the firewall could not be read: " + line.Substring(9).Trim(); return st; }
                 else if (line.StartsWith("FW_EXISTS=")) st.FirewallExists = line.Substring(10).Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
                 else if (line.StartsWith("FW_ENABLED=")) st.FirewallEnabled = line.Substring(11).Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
                 else if (line.StartsWith("FW_PORT="))
@@ -136,25 +139,19 @@ namespace RoomfillDash
             try
             {
                 string ps =
-                    "$np = (Get-NetConnectionProfile -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty NetworkCategory); " +
-                    "if ($null -ne $np) { 'NET=' + $np } else { 'NET=Unknown' }; " +
+                    // the firewall's COM interface: Get-NetFirewallRule is denied without administrator rights, which looked like a missing rule
+                    "function N($p) { if ($p -eq 0x7FFFFFFF) { 'Any' } else { (@('Domain','Private','Public') | Where-Object { $p -band @{Domain=1;Private=2;Public=4}[$_] }) -join ',' } }; " +
                     "'---ACL---'; netsh http show urlacl url=http://+:" + port + "/ 2>&1; '---ENDACL---'; " +
-                    "$r = Get-NetFirewallRule -DisplayName '" + RuleName + "' -ErrorAction SilentlyContinue | Select-Object -First 1; " +
-                    "if ($r) { " +
-                    "  $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue; " +
-                    "  $af = $r | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue; " +
-                    "  'FW_EXISTS=True'; " +
-                    "  'FW_ENABLED=' + ($r.Enabled -eq 'True' -or $r.Enabled -eq $true); " +
-                    "  'FW_PORT=' + ($pf.LocalPort -join ','); " +
-                    "  'FW_PROFILES=' + ($r.Profile -join ','); " +
-                    "  'FW_REMOTE=' + ($af.RemoteAddress -join ',') " +
-                    "} else { 'FW_EXISTS=False' }";
+                    "try { $c = New-Object -ComObject HNetCfg.FwPolicy2; 'NET=' + (N $c.CurrentProfileTypes); " +
+                    "  $r = @($c.Rules | Where-Object { $_.Name -eq '" + RuleName + "' })[0]; " +
+                    "  if ($r) { 'FW_EXISTS=True'; 'FW_ENABLED=' + $r.Enabled; 'FW_PORT=' + $r.LocalPorts; 'FW_PROFILES=' + (N $r.Profiles); 'FW_REMOTE=' + $r.RemoteAddresses } " +
+                    "  else { 'FW_EXISTS=False' } } catch { 'FW_ERROR=' + $_.Exception.Message }";
                 var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe",
                     "-NoProfile -NonInteractive -Command \"" + ps + "\"")
                 { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
-                    if (!p.WaitForExit(6000)) { try { p.Kill(); } catch { } return new WebNetStatus { Checked = false, Port = port, Summary = "network check timed out" }; }
+                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return new WebNetStatus { Checked = false, Port = port, Summary = "network check timed out" }; }
                     return ParseCheckOutput(p.StandardOutput.ReadToEnd(), port);
                 }
             }
@@ -164,7 +161,7 @@ namespace RoomfillDash
             }
         }
 
-        public static bool AddAndVerify(int port, string scriptPath, bool allowPublicLocalSubnet, out WebNetStatus after, out string message)
+        public static bool AddAndVerify(int port, string scriptPath, out WebNetStatus after, out string message)
         {
             after = null;
             message = "";
@@ -177,7 +174,6 @@ namespace RoomfillDash
             try
             {
                 string args = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\" setup-companion -Port " + port;
-                if (allowPublicLocalSubnet) args += " -AllowPublicLocalSubnet";
                 var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe", args)
                 { UseShellExecute = true, Verb = "runas", WindowStyle = System.Diagnostics.ProcessWindowStyle.Normal };
                 using (var p = System.Diagnostics.Process.Start(psi))
@@ -1648,6 +1644,13 @@ namespace RoomfillDash
             Check("net: Public + Private,Public rule -> OkForLan", nsPubOk.OkForLan && nsPubOk.ProfileCovered, ref fail);
             var nsMissing = WebNetSetup.ParseCheckOutput("NET=Private\n---ACL---\nURL Reservations:\n---ENDACL---\nFW_EXISTS=False\n", 47621);
             Check("net: missing ACL + rule -> issues listed", !nsMissing.OkForLan && !nsMissing.UrlAclOk && !nsMissing.FirewallExists && nsMissing.Issues.Count == 2, ref fail);
+            var nsAny = WebNetSetup.ParseCheckOutput("---ACL---\nReserved URL : http://+:47621/\nUser: DESKTOP\\user\n---ENDACL---\nNET=Private,Public\nFW_EXISTS=True\nFW_ENABLED=True\nFW_PORT=47621\nFW_PROFILES=Any\nFW_REMOTE=LocalSubnet\n", 47621);
+            Check("net: two networks, rule for any -> OkForLan", nsAny.OkForLan, ref fail);
+            Check("net: two networks, rule for one -> not covered", !WebNetSetup.ProfileMatches("Private", "Private,Public") && WebNetSetup.ProfileMatches("Private,Public", "Private,Public"), ref fail);
+            var nsDenied = WebNetSetup.ParseCheckOutput("---ACL---\n---ENDACL---\nFW_ERROR=Access is denied\n", 47621);
+            Check("net: an unreadable firewall is unknown, not missing", !nsDenied.Checked && nsDenied.Issues.Count == 0 && nsDenied.Summary.Contains("denied"), ref fail);
+            var nsLive = WebNetSetup.Check(47621);
+            Check("net: this PC's firewall can be read (" + nsLive.NetworkProfile + ")", nsLive.Checked, ref fail);
             var nsWrongPort = WebNetSetup.ParseCheckOutput("NET=Private\n---ACL---\nReserved URL : http://+:47621/\nUser: DESKTOP\\user\n---ENDACL---\nFW_EXISTS=True\nFW_ENABLED=True\nFW_PORT=12345\nFW_PROFILES=Private\nFW_REMOTE=LocalSubnet\n", 47621);
             Check("net: wrong port -> blocked", !nsWrongPort.OkForLan && !nsWrongPort.FirewallPortOk, ref fail);
 

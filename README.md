@@ -131,7 +131,7 @@ Up to 0.3.0, `DialogLock`, `RearDelay` and `Sharpness` never reached the plugin 
 
 The task `Roomfill Care` runs as SYSTEM every 15 minutes:
 
-- **Healing:** it starts a keeper that stopped, switches disabled tasks back on, and runs a repair (at most once a day) if files or tasks are missing. A repair keeps your mode and layout. `suspend` (or **S**) turns everything off until `resume` (**R**), and healing leaves that alone.
+- **Healing:** it starts a keeper that stopped, switches disabled tasks back on, and runs a repair (at most once a day) if files or tasks are missing. It also puts back the firewall rule for the phone page (TCP 47621, local subnet only, on private and public networks alike) if it is lost; a rule you switched off by hand stays off. A repair keeps your mode and layout. `suspend` (or **S**) turns everything off until `resume` (**R**), and healing leaves that alone.
 - **Updates:** every 4 hours it asks GitHub which release is the latest: one anonymous request. A newer `Roomfill.ps1` is checked and staged in `C:\Program Files\Roomfill\update`, and installed once nothing has played for 10 seconds, or at once with **U**. An open dashboard restarts itself as the new one. If the new version doesn't come up, the previous one is put back and that release is skipped. `Roomfill.ps1 updates off` stops the looking; healing stays.
 
 What it did is in `C:\Program Files\Roomfill\update\care.log`.
