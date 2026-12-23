@@ -699,6 +699,7 @@ if ($Command -eq "uninstall") {
     if ($wp -match '^\d+$') { & netsh http delete urlacl "url=http://+:$wp/" 2>&1 | Out-Null }
     Remove-Item $Root -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item $Data -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $env:LOCALAPPDATA "Roomfill\phone.key") -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $Desktop "Roomfill*.cmd"), (Join-Path $Desktop "Roomfill.lnk") -Force -ErrorAction SilentlyContinue
     Ok "removed (Equalizer APO $(if ($RemoveEqualizerAPO) { 'removed too' } else { 'kept' }))"
     return

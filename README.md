@@ -127,6 +127,10 @@ The script lives in `C:\Program Files\Roomfill\Roomfill.ps1` after install. Tuni
 
 Up to 0.3.0, `DialogLock`, `RearDelay` and `Sharpness` never reached the plugin and always ran at their defaults (it reports parameter names cut to 8 characters and Equalizer APO didn't match them). They work now, so check those lines if you changed them.
 
+## Phone
+
+**P** shows a code for the phone page: status, modes, speaker test, A/B, room check. It works in any browser, except that browsers keep the microphone from plain `http://` pages. The small [Android app](android/README.md) shows the same page with the microphone and stays paired. After pairing, the page starts together with the dashboard; `companion=off` in `C:\ProgramData\Roomfill\keeper.conf` stops that.
+
 ## Healing and updates
 
 The task `Roomfill Care` runs as SYSTEM every 15 minutes:

@@ -1239,7 +1239,11 @@ namespace RoomfillDash
                 {
                     f.W("  NOTE     ", Col.DarkGray); f.W(web.Net == null ? "checking the firewall..." : web.Net.Summary, web.Net == null ? Col.DarkGray : Col.Yellow); f.NL();
                 }
-                f.W("  SECURITY ", Col.DarkGray); f.W("random 128-bit token for this dashboard run only; closes when you quit", Col.DarkGray); f.NL();
+                f.W("  SECURITY ", Col.DarkGray); f.W("the link works until this dashboard quits; the app keeps its own key", Col.DarkGray); f.NL();
+                f.W("  APP      ", Col.DarkGray);
+                if (web.Paired) { f.W("paired: reconnects by itself while the dashboard is open  ", Col.Gray); f.W("[X]", Col.Cyan); f.W(" forget phones"); }
+                else f.W("scan, then tap 'Open in the Roomfill app' (once)", Col.DarkGray);
+                f.NL();
             }
             f.NL();
             f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
@@ -1423,6 +1427,8 @@ namespace RoomfillDash
             if (speakerTest != null) web.Router.AttachSpeakerTest(speakerTest);
             if (roomProbe != null) web.Router.AttachRoomProbe(roomProbe);
             if (abTest != null) web.Router.AttachAbTest(abTest);
+            web.Router.NewPhoneKey = delegate { return PhoneKey.LoadOrCreate(PhoneKey.File); };
+            web.Router.SetPhoneKey(PhoneKey.Load(PhoneKey.File));
             if (web.Running) return "phone web already running: " + web.Url;
             string err;
             if (!web.Start(out err)) return "phone web failed: " + err;
@@ -1619,7 +1625,7 @@ namespace RoomfillDash
             SetConsoleCtrlHandler(onClose, true);
             var clock = Stopwatch.StartNew(); int frames = 0;
             if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
-            if (forceWeb || string.Equals(Setting("companion", "off"), "on", StringComparison.OrdinalIgnoreCase))
+            if (forceWeb || string.Equals(Setting("companion", PhoneKey.Load(PhoneKey.File) != null ? "on" : "off"), "on", StringComparison.OrdinalIgnoreCase))
             {
                 msg = StartWeb();
                 msgUntil = DateTime.Now.AddSeconds(6);
@@ -1716,6 +1722,11 @@ namespace RoomfillDash
                     {
                         if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 'p') { qrView = false; Console.Clear(); continue; }
                         if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
+                        if (ch == 'x' && web != null && web.Router.Paired)
+                        {
+                            try { PhoneKey.Forget(PhoneKey.File); web.Router.SetPhoneKey(null); msg = "phones forgotten: scan the code to pair again"; } catch (Exception ex) { msg = "could not forget: " + ex.Message; }
+                            msgUntil = DateTime.Now.AddSeconds(8); continue;
+                        }
                         if (ch == 'w') { StopWeb(); qrView = false; msg = "phone web stopped"; msgUntil = DateTime.Now.AddSeconds(6); Console.Clear(); }
                         continue;
                     }
@@ -2043,7 +2054,7 @@ namespace RoomfillDash
                 && Program.NextBoost(0) == "boost 3" && Program.NextBoost(.5) == "boost 6" && Program.NextBoost(1) == "boost 0";
             Console.WriteLine((tk ? "PASS  " : "FAIL  ") + "night mode / voices are read from tuning.txt, [V] goes off, +3, +6"); if (!tk) fail++;
             // companion rendering width checks
-            var wi = new WebInfo { Running = true, Host = "10.0.0.15", Port = 47621, Url = "http://10.0.0.15:47621/?t=0123456789abcdef0123456789abcdef", ConnectedPhones = 1, LastSeenSec = 2, PublicNetwork = true };
+            var wi = new WebInfo { Running = true, Host = "10.0.0.15", Port = 47621, Url = "http://10.0.0.15:47621/?t=0123456789abcdef0123456789abcdef", ConnectedPhones = 1, LastSeenSec = 2, PublicNetwork = true, Paired = true };
             cc.Web = wi;
             int wDash = new Dashboard().Build(cc, "", 104, 5).Count(l => Fb.Len(l) > 104);
             int wQr = Dashboard.BuildQrModal(wi, "", 104).Count(l => Fb.Len(l) > 104);

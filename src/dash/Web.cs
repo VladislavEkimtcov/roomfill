@@ -207,11 +207,37 @@ namespace RoomfillDash
         public int ConnectedPhones;
         public int LastSeenSec = -1;
         public bool PublicNetwork;
+        public bool Paired;
         public WebNetStatus Net;
+    }
+
+    /// <summary>What a paired phone app signs in with, so it needs no new QR code after every start. In the user's own profile.</summary>
+    public static class PhoneKey
+    {
+        public static string File { get { return Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Roomfill"), "phone.key"); } }
+        public static bool Valid(string k) { return k != null && Regex.IsMatch(k, "^[0-9a-f]{64}$"); }
+        public static string Load(string path)
+        {
+            try { string k = System.IO.File.ReadAllText(path).Trim(); return Valid(k) ? k : null; } catch { return null; }
+        }
+        public static string LoadOrCreate(string path)
+        {
+            string k = Load(path); if (k != null) return k;
+            byte[] b = new byte[32]; using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(b);
+            k = string.Concat(b.Select(x => x.ToString("x2")).ToArray());
+            Directory.CreateDirectory(Path.GetDirectoryName(path)); System.IO.File.WriteAllText(path, k);
+            return k;
+        }
+        public static void Forget(string path) { if (System.IO.File.Exists(path)) System.IO.File.Delete(path); }
     }
 
     public class WebRouter
     {
+        string phoneKey;
+        /// <summary>Makes (or reads) the key for POST /api/pair; null = pairing is not offered.</summary>
+        public Func<string> NewPhoneKey;
+        public bool Paired { get { lock (gate) return phoneKey != null; } }
+        public void SetPhoneKey(string k) { lock (gate) phoneKey = PhoneKey.Valid(k) ? k : null; }
         public readonly string Token;
         readonly object gate = new object();
         readonly Queue<Tuple<string, string>> cmdQueue = new Queue<Tuple<string, string>>();
@@ -340,15 +366,19 @@ namespace RoomfillDash
             return null;
         }
 
-        bool CheckToken(string query, string cookieHeader, string headerToken, out bool fromQuery)
+        bool Known(string t)
         {
-            fromQuery = false;
+            string k; lock (gate) k = phoneKey;
+            return t != null && (ConstantTimeEquals(t, Token) || (k != null && ConstantTimeEquals(t, k)));
+        }
+
+        /// <param name="fromQuery">the token to keep as a cookie, when it came in the link</param>
+        bool CheckToken(string query, string cookieHeader, string headerToken, out string fromQuery)
+        {
+            fromQuery = null;
             string qTok = QueryParam(query, "t");
-            if (qTok != null && ConstantTimeEquals(qTok, Token)) { fromQuery = true; return true; }
-            string cTok = CookieValue(cookieHeader, "rf_token");
-            if (cTok != null && ConstantTimeEquals(cTok, Token)) return true;
-            if (headerToken != null && ConstantTimeEquals(headerToken.Trim(), Token)) return true;
-            return false;
+            if (Known(qTok)) { fromQuery = qTok; return true; }
+            return Known(CookieValue(cookieHeader, "rf_token")) || (headerToken != null && Known(headerToken.Trim()));
         }
 
         bool AllowCommand(DateTime now)
@@ -594,7 +624,7 @@ namespace RoomfillDash
 
         public WebResponse HandleBytes(string method, string path, string query, string cookieHeader, string headerToken, string body, byte[] rawBody, string remoteIp, DateTime now)
         {
-            bool fromQuery;
+            string fromQuery;
             if (!CheckToken(query, cookieHeader, headerToken, out fromQuery))
             {
                 return new WebResponse
@@ -605,7 +635,7 @@ namespace RoomfillDash
                 };
             }
 
-            string setCookie = fromQuery ? "rf_token=" + Token + "; Path=/; HttpOnly; SameSite=Strict" : null;
+            string setCookie = fromQuery != null ? "rf_token=" + fromQuery + "; Path=/; HttpOnly; SameSite=Strict" : null;
             TouchClient(remoteIp, now);
 
             string p = string.IsNullOrEmpty(path) ? "/" : path;
@@ -613,6 +643,17 @@ namespace RoomfillDash
                 return new WebResponse { Status = 200, ContentType = "text/html; charset=utf-8", Body = WebPage.Html, SetCookie = setCookie };
             if (method == "GET" && p == "/favicon.ico")
                 return new WebResponse { Status = 204, ContentType = "image/x-icon", Body = "", SetCookie = setCookie };
+            if (method == "POST" && p == "/api/pair")
+            {
+                try
+                {
+                    if (NewPhoneKey == null) throw new InvalidOperationException("pairing is not available");
+                    bool first = !Paired; string k = NewPhoneKey(); SetPhoneKey(k);
+                    if (first) lock (gate) eventQueue.Enqueue(Tuple.Create("phone app paired (" + remoteIp + ")", Col.Cyan));
+                    return new WebResponse { ContentType = "application/json; charset=utf-8", Body = "{\"ok\":true,\"key\":\"" + k + "\"}" };
+                }
+                catch (Exception ex) { return new WebResponse { Status = 503, ContentType = "application/json; charset=utf-8", Body = "{\"ok\":false,\"error\":" + Json.Esc(ex.Message) + "}" }; }
+            }
             if (method == "GET" && p == "/api/state")
             {
                 string json;
@@ -1114,6 +1155,7 @@ namespace RoomfillDash
                 ConnectedPhones = count,
                 LastSeenSec = lastSec,
                 PublicNetwork = PublicNetwork,
+                Paired = Router.Paired,
                 Net = NetStatus
             };
         }
@@ -1312,7 +1354,7 @@ namespace RoomfillDash
             "<button data-t='ab'>A/B</button>" +
             "<button data-t='room'>Room check</button>" +
             "<button data-t='dlg'>Dialogue</button>" +
-            "</nav></header><main>" +
+            "</nav></header><main><div id='appbar' style='margin-bottom:12px'></div>" +
             "<div id='conn' class='card hide'><div class='head c-red'>Disconnected from RoomfillDash</div><div class='muted'>Retrying automatically. Keep Roomfill open on the PC.</div></div>" +
             "<div id='tban' class='banner hide' onclick=\"openTab('test')\"><span><b>Speaker test running</b></span><span class='c-cyan'>Open &gt;</span></div>" +
             "<div id='rban' class='banner hide' onclick=\"openTab('room')\"><span><b>Room sound probe running</b></span><span class='c-cyan'>Open &gt;</span></div>" +
@@ -1365,6 +1407,7 @@ namespace RoomfillDash
             "</section>" +
             "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>On the PC for now: press D in the Roomfill dashboard.</p></div></section>" +
             "</main><script>" +
+            "var app=window.RoomfillApp||null,linkTok=(/[?&]t=([0-9a-f]+)/.exec(location.search)||[])[1]||'';" +
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
             "var $=function(id){return document.getElementById(id)};" +
             "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],pause:['PAUSED','pause'],stop:['STOPPED','stop'],idle:['READY','']};" +
@@ -1451,7 +1494,7 @@ namespace RoomfillDash
             "function testRepeat(){testPost('/api/test/repeat',{});}" +
             "function testStop(){testPost('/api/test/stop',{});}" +
             "function testAnswer(ans,heard){if(!testState)return;testPost('/api/test/answer',{answer:ans,heardAt:heard,step:testState.index});}" +
-            "var tBusy=false;function pollTest(){if(tBusy||document.hidden)return;tBusy=true;fetch('/api/test/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderTest).catch(function(){}).then(function(){tBusy=false;});}" +
+            "var tBusy=false;function pollTest(){if(tBusy||document.hidden)return;tBusy=true;fetch('/api/test/state',look()).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderTest).catch(function(){}).then(function(){tBusy=false;});}" +
             "function abPairs(t,l){if(!l||!l.length)return '';var h=\"<div class='stepbox'><div class='h'><span>\"+t+\"</span></div>\";for(var i=0;i<l.length;i++)h+=\"<div class='ev'><b>\"+esc(l[i].text)+\"</b><br>\"+esc(l[i].verdict)+\"</div>\";return h+'</div>';}" +
             "function abSide(st,x){var on=st.side===x,hd=x==='A'?st.heardA:st.heardB;return \"<button class='btn\"+(on?' on':'')+\"' style='min-height:96px;font-size:22px' onclick=\\\"abPost('listen',{side:'\"+x+\"'})\\\">\"+x+\"<div class='muted'>\"+(on?'playing':hd?'heard':'tap to play')+\"</div></button>\";}" +
             "function renderAb(st){abState=st;updateBanner();$('a-tag').textContent=st.active&&st.phase==='trial'?'TRIAL '+(st.index+1)+' OF '+st.total:(st.phase||'').toUpperCase();var h='';" +
@@ -1470,12 +1513,15 @@ namespace RoomfillDash
             "if(h!==abHtml){abHtml=h;$('a-body').innerHTML=h;}}" +
             "function abPost(a,d){$('a-msg').textContent='';fetch('/api/ab/'+a,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json().then(function(j){if(j.phase)renderAb(j);else if(j.state)renderAb(j.state);if(!j.ok)$('a-msg').textContent=j.error||('Error '+r.status);});}).catch(function(){$('a-msg').textContent='Request failed';});}" +
             "function abVote(p){if(abState)abPost('vote',{pick:p,trial:abState.index});}" +
-            "var aBusy=false;function pollAb(){if(aBusy||document.hidden)return;aBusy=true;fetch('/api/ab/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderAb).catch(function(){}).then(function(){aBusy=false;});}" +
-            "function hasMicApi(){return !!(window.isSecureContext&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);}" +
+            "var aBusy=false;function pollAb(){if(aBusy||document.hidden)return;aBusy=true;fetch('/api/ab/state',look()).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderAb).catch(function(){}).then(function(){aBusy=false;});}" +
+            "function appLink(){return linkTok&&!app&&/Android/.test(navigator.userAgent)?\"<a class='btn wide' style='display:block;text-align:center;text-decoration:none' href='roomfill://\"+esc(location.host)+\"/?t=\"+linkTok+\"'>Open in the Roomfill app</a>\":'';}" +
+            "$('appbar').innerHTML=appLink();if(!$('appbar').innerHTML)$('appbar').className='hide';" +
+            "function look(){return {cache:'no-store',signal:window.AbortSignal&&AbortSignal.timeout?AbortSignal.timeout(4000):undefined};}" +
+            "function hasMicApi(){return !!app||!!(window.isSecureContext&&navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);}" +
             "function copyTxt(s){if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(s);}" +
             "function renderMicBox(){" +
             "var sec=$('r-sec'),mb=$('r-mic');if(!sec||!mb)return;" +
-            "if(!hasMicApi()){sec.className='stepbox';sec.innerHTML=\"<div class='pf err'>Microphone blocked: Chrome requires a secure origin for raw mic capture.</div><div class='muted' style='margin:4px 0'>On Pixel Chrome, open:</div><div class='mono'>chrome://flags/#unsafely-treat-insecure-origin-as-secure</div><div class='muted' style='margin:4px 0'>Add this origin, set Enabled, and relaunch Chrome:</div><div class='mono' style='color:#4fd1e8'>\"+esc(location.origin)+\"</div><div class='btns' style='margin-top:8px'><button class='btn wide' onclick=\\\"copyTxt('\"+esc(location.origin)+\"')\\\">Copy origin</button></div>\";}" +
+            "if(!hasMicApi()){sec.className='stepbox';sec.innerHTML=\"<div class='pf err'>Microphone blocked: a browser only gives it to secure pages.</div><div class='muted' style='margin:4px 0'>Use the Roomfill app for Android (scan the code again if the button is missing):</div>\"+appLink()+\"<div class='muted' style='margin:12px 0 4px'>Or, in Chrome, open:</div><div class='mono'>chrome://flags/#unsafely-treat-insecure-origin-as-secure</div><div class='muted' style='margin:4px 0'>Add this origin, set Enabled, and relaunch Chrome:</div><div class='mono' style='color:#4fd1e8'>\"+esc(location.origin)+\"</div><div class='btns' style='margin-top:8px'><button class='btn wide' onclick=\\\"copyTxt('\"+esc(location.origin)+\"')\\\">Copy origin</button></div>\";}" +
             "else{sec.className='hide';}" +
             "var h=\"<div class='h'><span>1. PHONE MICROPHONE</span><span>\"+(micOk?(micProcOff?'RAW READY':'BLOCKED'):'OFF')+\"</span></div>\";" +
             "if(!micOk){h+=\"<div class='muted'>Requests raw mono PCM (48 kHz) with echo cancellation, noise suppression, and AGC disabled.</div><div class='btns' style='margin-top:8px'><button class='btn wide okbtn' onclick='enableMic()'\"+(hasMicApi()?'':' disabled')+\">Enable mic &amp; check</button></div>\";}" +
@@ -1483,8 +1529,8 @@ namespace RoomfillDash
             "else{h+=meter('mic',micRmsDb,micClip?'r':(micRmsDb>-12?'y':''));h+=\"<div class='pf ok'>Raw mic active (\"+micSr+\" Hz, EC/NS/AGC off)\"+(micClip?' - CLIPPING!':'')+\"</div>\";}" +
             "mb.innerHTML=h;}" +
             "function postMic(){fetch('/api/room/mic',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secure:hasMicApi(),micOk:micOk,sampleRate:micSr,processingOff:micProcOff,badFlags:micBad,rmsDb:Math.round(micRmsDb*10)/10,clipping:micClip})}).catch(function(){});}" +
-            "function disableMic(){if(micStream){var tr=micStream.getTracks();for(var i=0;i<tr.length;i++)tr[i].stop();micStream=null;}if(micNode){try{micNode.disconnect();}catch(e){}micNode=null;}if(micCtx){try{micCtx.close();}catch(e){}micCtx=null;}micOk=false;micProcOff=false;micBad='';micRmsDb=-120;renderMicBox();postMic();}" +
-            "function enableMic(){$('r-msg').textContent='';if(!hasMicApi()){renderMicBox();return;}navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1,sampleRate:48000}}).then(function(stream){" +
+            "function disableMic(){if(app)app.micStop();if(micStream){var tr=micStream.getTracks();for(var i=0;i<tr.length;i++)tr[i].stop();micStream=null;}if(micNode){try{micNode.disconnect();}catch(e){}micNode=null;}if(micCtx){try{micCtx.close();}catch(e){}micCtx=null;}micOk=false;micProcOff=false;micBad='';micRmsDb=-120;renderMicBox();postMic();}" +
+            "function enableMic(){$('r-msg').textContent='';if(!hasMicApi()){renderMicBox();return;}if(app){app.micStart();return;}navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1,sampleRate:48000}}).then(function(stream){" +
             "micStream=stream;var tr=stream.getAudioTracks()[0],ts=tr&&tr.getSettings?tr.getSettings():{};var bad=[];" +
             "if(ts.echoCancellation===true)bad.push('echoCancellation');if(ts.noiseSuppression===true)bad.push('noiseSuppression');if(ts.autoGainControl===true)bad.push('autoGainControl');" +
             "micOk=true;micBad=bad.join(', ');micProcOff=bad.length===0;micSr=ts.sampleRate||48000;" +
@@ -1493,9 +1539,14 @@ namespace RoomfillDash
             "var code=\"class PcmCap extends AudioWorkletProcessor{process(ins){var x=ins[0];if(x&&x[0]&&x[0].length)this.port.postMessage(x[0].slice(0));return true;}}registerProcessor('pcm-cap',PcmCap);\";" +
             "var url=URL.createObjectURL(new Blob([code],{type:'application/javascript'}));" +
             "return micCtx.audioWorklet.addModule(url).then(function(){URL.revokeObjectURL(url);var src=micCtx.createMediaStreamSource(stream);micNode=new AudioWorkletNode(micCtx,'pcm-cap');" +
-            "micNode.port.onmessage=function(ev){var a=ev.data,sq=0,pk=0;for(var i=0;i<a.length;i++){var v=a[i];sq+=v*v;var av=v<0?-v:v;if(av>pk)pk=av;}var rms=Math.sqrt(sq/Math.max(1,a.length));micRmsDb=rms<=1e-6?-120:20*Math.log(rms)/Math.LN10;micClip=pk>=0.98;if(recActive){recChunks.push(a);recLen+=a.length;}};" +
+            "micNode.port.onmessage=function(ev){micFrame(ev.data);};" +
             "src.connect(micNode);renderMicBox();postMic();});" +
             "}).catch(function(e){$('r-msg').textContent='Mic error: '+(e&&e.message?e.message:e);renderMicBox();});}" +
+            // the Android app records by itself and calls these three
+            "window.rfMicOn=function(sr,raw,why){micOk=true;micSr=sr;micProcOff=!!raw;micBad=why||'';renderMicBox();postMic();};" +
+            "window.rfMicPcm=function(b){var s=atob(b),u=new Uint8Array(s.length);for(var i=0;i<s.length;i++)u[i]=s.charCodeAt(i);micFrame(new Float32Array(u.buffer));};" +
+            "window.rfMicOff=function(why){var cut=recActive;micOk=false;micProcOff=false;micRmsDb=-120;renderMicBox();postMic();if(cut){stopCap();if(roomState&&roomState.active)roomPost('/api/room/stop',{});}if(why)$('r-msg').textContent=why;};" +
+            "function micFrame(a){var sq=0,pk=0;for(var i=0;i<a.length;i++){var v=a[i];sq+=v*v;var av=v<0?-v:v;if(av>pk)pk=av;}var rms=Math.sqrt(sq/Math.max(1,a.length));micRmsDb=rms<=1e-6?-120:20*Math.log(rms)/Math.LN10;micClip=pk>=0.98;if(recActive){recChunks.push(a);recLen+=a.length;}}" +
             "function startCap(){recChunks=[];recLen=0;recActive=true;}" +
             "function stopCap(){recActive=false;var out=new Float32Array(recLen),off=0;for(var i=0;i<recChunks.length;i++){out.set(recChunks[i],off);off+=recChunks[i].length;}recChunks=[];recLen=0;return out;}" +
             "function capRmsDb(arr){if(!arr||!arr.length)return -120;var sq=0;for(var i=0;i<arr.length;i++)sq+=arr[i]*arr[i];var rms=Math.sqrt(sq/arr.length);return rms<=1e-6?-120:20*Math.log(rms)/Math.LN10;}" +
@@ -1520,7 +1571,7 @@ namespace RoomfillDash
             "$('r-msg').textContent='Starting seat '+seat+' sweep - keep phone still...';startCap();" +
             "fetch('/api/room/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({seat:seat,quick:roomQuick})}).then(function(r){return r.json();}).then(function(j){" +
             "if(!j.ok){stopCap();$('r-msg').textContent='Error: '+(j.error||'play failed');if(j.state)renderRoom(j.state);return;}" +
-            "renderRoom(j);var waitTimer=setInterval(function(){fetch('/api/room/state',{cache:'no-store'}).then(function(r){return r.json();}).then(function(st){renderRoom(st);" +
+            "renderRoom(j);var waitTimer=setInterval(function(){fetch('/api/room/state',look()).then(function(r){return r.json();}).then(function(st){renderRoom(st);" +
             "if(st.phase==='aborted'||st.phase==='error'){clearInterval(waitTimer);stopCap();$('r-msg').textContent='Stopped: '+(st.error||st.phase);return;}" +
             "if(!st.playing&&(st.phase==='uploading'||st.phase==='ready')){clearInterval(waitTimer);$('r-msg').textContent='Capturing decay tail...';setTimeout(function(){var raw=stopCap(),wav=buildWavFloat32(raw,micSr);$('r-msg').textContent='Uploading seat '+seat+' ('+Math.round(wav.length/1024)+' KB)...';uploadWav(seat,wav);},600);}" +
             "});},350);" +
@@ -1554,9 +1605,9 @@ namespace RoomfillDash
             "h+=\"<div class='btns'><button class='btn okbtn' onclick=\\\"roomPost('/api/room/apply',{})\\\"\"+(a.safetyOk?'':' disabled')+\">Apply room.txt</button><button class='btn stopbtn' onclick=\\\"roomPost('/api/room/discard',{})\\\">Discard</button></div></div>\";}" +
             "if(st.phase==='applied'){h+=\"<div class='pf ok'>room.txt applied!\"+(st.backupPath?(' Backup saved.'):'')+\"</div>\";}" +
             "b.innerHTML=h;}" +
-            "var rBusy=false;function pollRoom(){if(rBusy||document.hidden)return;rBusy=true;fetch('/api/room/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderRoom).catch(function(){}).then(function(){rBusy=false;});}" +
+            "var rBusy=false;function pollRoom(){if(rBusy||document.hidden)return;rBusy=true;fetch('/api/room/state',look()).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(renderRoom).catch(function(){}).then(function(){rBusy=false;});}" +
             "function send(cmd){$('msg').textContent='Sending '+cmd+'...';fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json().then(function(j){$('msg').textContent=j.ok?('Sent: '+cmd):('Error: '+(j.error||r.status));poll();});}).catch(function(e){$('msg').textContent='Request failed';});}" +
-            "var busy=false;function poll(){if(busy||document.hidden)return;busy=true;fetch('/api/state',{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(render).catch(function(){$('conn').className='card';}).then(function(){busy=false;});}" +
+            "var busy=false;function poll(){if(busy||document.hidden)return;busy=true;fetch('/api/state',look()).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(render).catch(function(){$('conn').className='card';}).then(function(){busy=false;});}" +
             "poll();setInterval(poll,500);setInterval(function(){if(curTab==='test'||(testState&&testState.active))pollTest();if(curTab==='ab'||(abState&&abState.active))pollAb();if(curTab==='room'||(roomState&&roomState.active)){if(micOk&&micProcOff){renderMicBox();postMic();}if(!uploadingNow)pollRoom();}},350);" +
             "document.addEventListener('visibilitychange',function(){if(!document.hidden){poll();if(curTab==='test')pollTest();if(curTab==='ab')pollAb();if(curTab==='room')pollRoom();}});" +
             "</script></body></html>";
@@ -1607,6 +1658,26 @@ namespace RoomfillDash
             // 8. Oversized body -> 413
             res = r.Handle("POST", "/api/cmd", "", "rf_token=" + r.Token, null, new string('x', 5000), "10.0.0.20", t0.AddSeconds(2.3));
             Check("web: oversized body -> 413", res.Status == 413, ref fail);
+
+            // 8b. the phone app: pair once, then its own key works, also after a restart, until it is forgotten
+            string kf = Path.Combine(Path.GetTempPath(), "rfkey" + Guid.NewGuid().ToString("N"), "phone.key");
+            try
+            {
+                Check("pair: not offered -> 503", r.Handle("POST", "/api/pair", "", null, r.Token, "", "10.0.0.20", t0.AddSeconds(2.31)).Status == 503, ref fail);
+                r.NewPhoneKey = delegate { return PhoneKey.LoadOrCreate(kf); };
+                Check("pair: needs the link's token", r.Handle("POST", "/api/pair", "", null, "x", "", "10.0.0.20", t0.AddSeconds(2.31)).Status == 403 && !System.IO.File.Exists(kf), ref fail);
+                res = r.Handle("POST", "/api/pair", "", null, r.Token, "", "10.0.0.20", t0.AddSeconds(2.32));
+                string pk = PhoneKey.Load(kf);
+                Check("pair: hands out the saved key", res.Status == 200 && pk != null && res.Body.Contains(pk) && r.Paired, ref fail);
+                Check("pair: pairing again gives the same key", r.Handle("POST", "/api/pair", "", null, r.Token, "", "10.0.0.20", t0.AddSeconds(2.33)).Body.Contains(pk), ref fail);
+                var r2 = new WebRouter("ffffffffffffffffffffffffffffffff"); r2.SetPhoneKey(PhoneKey.Load(kf));
+                res = r2.Handle("GET", "/", "?t=" + pk, null, null, "", "10.0.0.20", t0);
+                Check("pair: works after a restart and stays in the cookie", res.Status == 200 && res.SetCookie.Contains("rf_token=" + pk) && r2.Handle("GET", "/api/state", "", "rf_token=" + pk, null, "", "10.0.0.20", t0).Status == 200, ref fail);
+                PhoneKey.Forget(kf); r2.SetPhoneKey(PhoneKey.Load(kf));
+                Check("pair: forgotten -> 403", r2.Handle("GET", "/api/state", "", "rf_token=" + pk, null, "", "10.0.0.20", t0).Status == 403 && !r2.Paired, ref fail);
+                r.NewPhoneKey = null; r.SetPhoneKey(null);
+            }
+            finally { try { Directory.Delete(Path.GetDirectoryName(kf), true); } catch { } }
 
             // 9. Placeholder routes -> 501 (behind auth); unattached /api/test/* & /api/room/* -> 503 / 403
             res = r.Handle("GET", "/api/dialogue", "", "rf_token=" + r.Token, null, "", "10.0.0.20", t0.AddSeconds(2.4));
