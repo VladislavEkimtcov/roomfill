@@ -79,7 +79,7 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
 
 - **Signal path:** apps → Windows mix → Equalizer APO → Roomfill → AI → TV, with each stage's state. The line under it explains what is happening, or why something is **halted** or **stopped**:
   - **paused**: Windows is playing to Bluetooth headphones instead of the TV. Roomfill leaves other outputs alone, the AI rests, and both carry on when the TV is the output again (`O` sends it back);
-  - the TV is off;
+  - the TV is off (shown as **TV OFF** when the TV itself says so, through TV Scenes; surround comes back when it wakes);
   - the output is stereo, by your layout or because eARC is renegotiating;
   - an app holds the device exclusively (bitstream);
   - the AI is paused because a game is running.

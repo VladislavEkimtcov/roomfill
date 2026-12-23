@@ -64,6 +64,7 @@ namespace Roomfill
                 if (mode == "--status") { Status(); return 0; }
                 if (mode == "--unhook") { int n = Unhook(); RestartAudio("unhook"); Log("unhooked " + n + " endpoint(s)"); return 0; }
                 if (mode == "--once") { Reconcile(true); return 0; }
+                if (mode != "") { Console.Error.WriteLine("usage: RoomfillKeeper [--status | --once | --unhook | --selftest]; without an option it runs in the background"); return 2; }
                 Run();
                 return 0;
             }

@@ -447,6 +447,7 @@ namespace RoomfillDash
         public string Mode = "off", Layout = "auto", Version = "", Installed = "", Audiodg = "-";
         public bool AiInstalled;
         public string Seat = "";        // the seat the sound is corrected for
+        public bool TvAsleep;           // the TV said so itself (TV Scenes, where installed)
         public bool Suspended;          // Roomfill.ps1 suspend: everything is off on purpose
         public UpdateInfo Update = new UpdateInfo();
         public double Night, Boost;     // tuning.txt, 0..1
@@ -527,7 +528,10 @@ namespace RoomfillDash
             d.Stages.AddRange(new[] { apps, mix, apo, rf, ai, tv });
 
             if (c.Suspended) { d.Sev = "info"; d.Head = "SUSPENDED  Roomfill is switched off on purpose: Windows plays everything as it is.  [R] resume"; return d; }
-            if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. " + (k.Down ? "" : "The keeper waits and restores surround when it is back."); }
+            // With the TV off the bar drops out too and Windows is offered stereo: that is no fault, and nothing to repair.
+            bool noRoom = !tgtOn || (stereoOut && c.Layout != "stereo" && (!k.HookKnown || k.Hooked));
+            if (c.TvAsleep && noRoom && !paused) { d.Sev = "tvoff"; d.Head = "TV OFF   surround comes back when the TV wakes." + (tgtOn && who.Length > 0 ? " " + who + " plays in stereo until then." : ""); }
+            else if (!tgtOn) { d.Sev = "stop"; d.Head = "STOPPED  the TV / soundbar is off or unplugged. " + (k.Down ? "" : "The keeper waits and restores surround when it is back."); }
             else if (paused) { d.Sev = "pause"; d.Head = "PAUSED   Windows plays to \"" + def.Name + "\", which Roomfill leaves alone. It carries on when the TV is the output again.  [O] switch back"; }
             else if (k.HookKnown && !k.Hooked) { d.Sev = "halt"; d.Head = "HALTED   the TV output is not hooked into the audio engine.  [R] repair"; }
             else if (stereoOut) { d.Sev = "halt"; d.Head = c.Layout == "stereo" ? "HALTED   layout is set to stereo: nothing to upmix into.  [L] back to surround" : "HALTED   the TV offers stereo only right now (eARC renegotiating?). The keeper switches to surround as soon as it can."; }
@@ -629,7 +633,7 @@ namespace RoomfillDash
             // header
             var sev = new Dictionary<string, Tuple<string, Col>> {
                 { "ok", Tuple.Create("LIVE", Col.Green) }, { "info", Tuple.Create("LIVE", Col.Cyan) }, { "warn", Tuple.Create("CHECK", Col.Yellow) },
-                { "halt", Tuple.Create("HALTED", Col.Red) }, { "stop", Tuple.Create("STOPPED", Col.Red) }, { "pause", Tuple.Create("PAUSED", Col.Yellow) }, { "idle", Tuple.Create("READY", Col.DarkGray) } }[d.Sev];
+                { "halt", Tuple.Create("HALTED", Col.Red) }, { "stop", Tuple.Create("STOPPED", Col.Red) }, { "pause", Tuple.Create("PAUSED", Col.Yellow) }, { "idle", Tuple.Create("READY", Col.DarkGray) }, { "tvoff", Tuple.Create("TV OFF", Col.DarkGray) } }[d.Sev];
             string title = " ROOMFILL " + c.Version + " ", now = DateTime.Now.ToString("HH:mm:ss");
             string upd = c.Installed.Length > 0 && c.Version.Length > 0 && c.Installed != c.Version ? " script " + c.Version + ", installed " + c.Installed + ": [R] updates " : "";
             int rightLen = 3 + sev.Item1.Length + 2 + now.Length + 1;
@@ -657,7 +661,7 @@ namespace RoomfillDash
             f.NL(); f.W(" ");
             foreach (var s in d.Stages) { string t = Glyph.On + " " + s.Text; if (t.Length > cell - 1) t = t.Substring(0, cell - 1); f.W(t, s.C); f.Pad(cell - t.Length); }
             f.NL();
-            Col hc = d.Sev == "ok" ? Col.Green : d.Sev == "info" ? Col.Cyan : d.Sev == "warn" ? Col.Yellow : d.Sev == "idle" ? Col.DarkGray : Col.Red;
+            Col hc = d.Sev == "ok" ? Col.Green : d.Sev == "info" ? Col.Cyan : d.Sev == "warn" ? Col.Yellow : d.Sev == "idle" || d.Sev == "tvoff" ? Col.DarkGray : Col.Red;
             foreach (string l in Wrap(d.Head, W - 2, 10)) { f.W(" "); f.W(l, hc); f.NL(); }
             foreach (var n in d.Notes) { string pre = "   " + Glyph.Warn + " "; foreach (string l in Wrap(n.T, W - 6, 0)) { f.W(pre, n.C); f.W(l, n.C); f.NL(); pre = "     "; } }
             f.NL();
@@ -1543,6 +1547,7 @@ namespace RoomfillDash
         }
 
         static readonly KeeperInfo keeper = new KeeperInfo();
+        static readonly string TvFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"TvScenes\tv.txt");
         static string device, eq;
         static Ctx Gather()
         {
@@ -1553,6 +1558,7 @@ namespace RoomfillDash
             c.Night = Tuning("Night"); c.Boost = Tuning("Boost");
             c.Mode = ModeNow(eq); c.Layout = Conf("layout", "auto");
             c.Suspended = Conf("suspended", "0") == "1";
+            try { c.TvAsleep = File.ReadAllText(TvFile).StartsWith("asleep"); } catch { }
             try { c.Update = UpdateInfo.Parse(File.ReadAllText(Path.Combine(Root, @"update\state.txt"))); } catch { }
             c.AiInstalled = File.Exists(Path.Combine(Data, @"venv\Scripts\pythonw.exe"));
             try { c.Installed = File.ReadAllText(Path.Combine(Data, "version.txt")).Trim(); } catch { }
@@ -2001,7 +2007,7 @@ namespace RoomfillDash
         static Session S(string p, bool active = true, bool onTarget = true, string dev = "INSIGNIA-TV") { return new Session { Process = p, Pid = p.Length, Active = active, Peak = .3f, Device = dev, OnTarget = onTarget }; }
         static KeeperInfo K(string format = "5.1 (0x60F) 48000 Hz", bool present = true, bool hooked = true) { return new KeeperInfo { Format = format, Accepts = "5.1", Present = present, Hooked = hooked, HookKnown = true }; }
 
-        class Case { public bool Suspended; public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
+        class Case { public bool Suspended, TvAsleep; public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
 
         public static int Run()
         {
@@ -2016,6 +2022,13 @@ namespace RoomfillDash
                 new Case { N = "headphones default, vlc still on the TV", K = K(), Shm = Shm(1, 1), Au = Au(Ep("bt", "Headphones"), Tv, S("vlc"), S("chrome", true, false, "Headphones")), Head = "^UPMIXING +stereo from vlc", Note = "chrome -> Headphones", StageLabel = "TV / BAR", StageText = "not default" },
                 new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
                 new Case { N = "TV offers stereo only", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*stereo only", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV asleep, link still there", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = @"^TV OFF .*wakes\.$", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV asleep, vlc playing", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv, S("vlc")), Head = "^TV OFF .*vlc plays in stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV asleep, output gone", TvAsleep = true, K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^TV OFF", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "TV asleep, surround still works", TvAsleep = true, K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "TV / BAR", StageText = "on" },
+                new Case { N = "TV asleep, layout set to stereo", TvAsleep = true, Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV asleep, headphones", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Au = Au(Ep("bt", "Headphones"), Tv, S("chrome", true, false, "Headphones")), Head = "^PAUSED", StageLabel = "TV / BAR", StageText = "not in use" },
+                new Case { N = "TV asleep and not hooked", TvAsleep = true, K = K("stereo (0x3) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
                 new Case { N = "output not hooked", K = K("5.1 (0x60F) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
                 new Case { N = "original stereo mode", Mode = "off", K = K(), Au = Au(Tv, Tv, S("vlc")), Head = "^ORIGINAL", StageLabel = "ROOMFILL", StageText = "bypass" },
                 new Case { N = "exclusive / bitstream", K = K(), Au = Au(Tv, Tv, S("vlc")), Head = "^BYPASSED vlc", StageLabel = "ROOMFILL", StageText = "asleep" },
@@ -2037,7 +2050,7 @@ namespace RoomfillDash
             int fail = 0;
             foreach (var t in cases)
             {
-                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Suspended = t.Suspended, Update = new UpdateInfo { State = "ready", Version = "10.20.30" }, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
+                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Suspended = t.Suspended, TvAsleep = t.TvAsleep, Update = new UpdateInfo { State = "ready", Version = "10.20.30" }, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
                 var d = Dashboard.Diagnose(c);
                 bool ok = Regex.IsMatch(d.Head, t.Head);
                 var st = d.Stages.FirstOrDefault(s => s.Label == t.StageLabel);
@@ -2065,7 +2078,7 @@ namespace RoomfillDash
                         combos++;
                         try
                         {
-                            var x = new Ctx { Shm = sh, Au = sn, K = ki, Mode = mo, Layout = la, Version = "test", Installed = "", AiInstalled = combos % 2 == 0, Night = combos % 3 == 0 ? 1 : 0, Boost = combos % 5 == 0 ? .5 : 0 };
+                            var x = new Ctx { Shm = sh, Au = sn, K = ki, Mode = mo, Layout = la, Version = "test", Installed = "", AiInstalled = combos % 2 == 0, Night = combos % 3 == 0 ? 1 : 0, Boost = combos % 5 == 0 ? .5 : 0, TvAsleep = combos % 11 < 4 };
                             var dg = Dashboard.Diagnose(x); var fr = new Dashboard().Build(x, "", combos % 7 == 0 ? 80 : 104, 5);
                             string js = Json.BuildState(x, dg, new List<Tuple<string, string, Col>>(), null, null, null, false);
                             int wmax = fr.Max(l => Fb.Len(l)), wlim = combos % 7 == 0 ? 80 : 104;

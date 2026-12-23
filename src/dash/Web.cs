@@ -1419,7 +1419,7 @@ namespace RoomfillDash
             "var app=window.RoomfillApp||null,linkTok=(/[?&]t=([0-9a-f]+)/.exec(location.search)||[])[1]||'';" +
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
             "var $=function(id){return document.getElementById(id)};" +
-            "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],pause:['PAUSED','pause'],stop:['STOPPED','stop'],idle:['READY','']};" +
+            "var sevMap={ok:['LIVE','ok'],info:['LIVE','info'],warn:['CHECK','warn'],halt:['HALTED','halt'],pause:['PAUSED','pause'],stop:['STOPPED','stop'],idle:['READY',''],tvoff:['TV OFF','']};" +
             "var curTab='status',testState=null,abState=null,abHtml='',picking=false,lastPickKey='',roomState=null,micCtx=null,micStream=null,micNode=null,micOk=false,micProcOff=false,micBad='',micSr=0,micRmsDb=-120,micClip=false,recActive=false,recChunks=[],recLen=0,roomQuick=false,uploadPct=0,uploadingNow=false;" +
             "function openTab(t){curTab=t;var tabs=document.querySelectorAll('#tabs button');for(var j=0;j<tabs.length;j++)tabs[j].className=tabs[j].getAttribute('data-t')===t?'on':'';var s=document.querySelectorAll('main>section');for(var k=0;k<s.length;k++)s[k].className=s[k].id==='t-'+t?'':'hide';if(t==='test')pollTest();if(t==='ab')pollAb();if(t==='room'){renderMicBox();pollRoom();}updateBanner();}" +
             "var tabs=document.querySelectorAll('#tabs button');for(var i=0;i<tabs.length;i++){tabs[i].onclick=function(){openTab(this.getAttribute('data-t'));};}" +
