@@ -11,7 +11,7 @@ Roomfill: one script that gives a Windows PC proper surround on an HDMI soundbar
 
 Run it again at any time: it repairs whatever is missing and keeps your mode and layout. Every download is pinned by SHA-256.
 
-  .\Roomfill.ps1                      live dashboard once installed (signal path, meters, AI, mode keys); otherwise install
+  .\Roomfill.ps1                      opens the window once installed (signal path, meters, AI, modes; it lives in the notification area); otherwise install
   .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos      install or repair (asks for admin)
   .\Roomfill.ps1 dashboard [-Once] | status | ai | dsp | off | toggle | surround | stereo
   .\Roomfill.ps1 night on | off         night mode: loud effects come down, dialogue stays
@@ -40,9 +40,9 @@ param(
     [switch]$NoDesktop,
     [switch]$WakeFix,
     [switch]$RemoveEqualizerAPO,
-    [switch]$Once,                # dashboard: print one frame and exit
+    [switch]$Once,                # dashboard: print the state as text and exit
     [switch]$Now,                 # update: install at once, don't wait for silence
-    [switch]$Quiet,               # mode/layout commands: print only the result line (used by the dashboard)
+    [switch]$Quiet,               # mode/layout commands: print only the result line (used by the window)
     [string]$Source = ""          # local folder with release assets (offline install / testing)
 )
 
@@ -51,7 +51,7 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ------------------------------------------------------------------------------------------ pins
-$Version = "0.4.0"
+$Version = "0.5.0"
 $Rel = "https://github.com/VladislavEkimtcov/roomfill/releases/download/v$Version"
 $Pins = @{
     EqualizerAPO = @{ Url = "https://sourceforge.net/projects/equalizerapo/files/1.4.2/EqualizerAPO-x64-1.4.2.exe/download"; Sha = "7403BE7427BBE1936A40DDED082829B6E217FC4F5990FEE5CBA501F0AE055AFA"; File = "EqualizerAPO-x64-1.4.2.exe" }
@@ -1817,7 +1817,7 @@ function Set-CareTask {
     Register-ScheduledTask -TaskName "Roomfill Care" -Action (New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg) -Trigger $trg -Settings $set `
         -Principal (New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest) -Force | Out-Null
 }
-# A running program can be renamed but not overwritten: the old one keeps running, and the dashboard notices and starts the new one.
+# A running program can be renamed but not overwritten: the old one keeps running, and the window notices and starts the new one.
 function Set-Program([string]$new, [string]$dst) {
     Get-ChildItem "$dst.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     if (Test-Path $dst) { Move-Item $dst "$dst.old$(Get-Random)" -Force }
@@ -1825,15 +1825,18 @@ function Set-Program([string]$new, [string]$dst) {
     Get-ChildItem "$dst.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-# ------------------------------------------------------------------------------------------ dashboard (RoomfillDash.exe, built at install)
-$DashCs = @'
-// RoomfillDash: the live dashboard of Roomfill. Built at install by Roomfill.ps1 with the stock .NET Framework
-// compiler (C# 5), next to RoomfillKeeper.exe. Reads the plugin/sidecar shared memory, Core Audio (default output,
-// apps playing, endpoint peaks) and the keeper's status; mode and layout changes go through Roomfill.ps1.
+# ------------------------------------------------------------------------------------------ the window and its icon (RoomfillDash.exe, built at install)
+$DashSrc = [ordered]@{}
+$DashSrc["Dash.cs"] = @'
+// Roomfill's window and tray icon (RoomfillDash.exe), part 1: what is measured and what it means. Built at install by
+// Roomfill.ps1 with the stock .NET Framework compiler (C# 5), so it needs nothing that Windows doesn't bring (IoT LTSC included).
+//   Dash.cs      Core Audio, the plugin/AI shared memory, the keeper's status, the diagnosis, the plain-text frame
+//   Engine.cs    the thread that reads all that, runs the tests and the phone page, and carries out commands
+//   Ui.cs        theme, scaling, controls, icons      Pages.cs  the pages      App.cs  window, tray icon, start-up
 //
-//   RoomfillDash.exe [--version x] [--script Roomfill.ps1]   live, 4 frames a second
-//   RoomfillDash.exe --once                                  one frame, plain text
-//   RoomfillDash.exe --selftest                              diagnosis checks for mocked situations
+//   RoomfillDash.exe [--tray]        the window (--tray: only the icon in the notification area)
+//   RoomfillDash.exe --once          one frame as plain text, for logs or ssh
+//   RoomfillDash.exe --selftest      checks for made-up situations     --shots <folder>   the pages as pictures
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -2004,32 +2007,8 @@ namespace RoomfillDash
         }
 
         [DllImport("ole32.dll")] static extern int PropVariantClear(ref PV v);
-        [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
-        [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out int m);
-        [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, int m);
         [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
 
-        /// <summary>Turns on VT escape processing for stdout (Windows 10+). False: plain console only.</summary>
-        public static bool EnableVt()
-        {
-            IntPtr h = GetStdHandle(-11);
-            int m;
-            if (!GetConsoleMode(h, out m)) return false;
-            if ((m & 4) != 0) return true;
-            return SetConsoleMode(h, m | 4);
-        }
-
-        /// <summary>Windows' quick edit off: a click in the window would start selecting text, and the program stands still
-        /// until Esc. Marking still works from the window's menu (Edit, Mark). 0x10: mouse events, for the buttons.</summary>
-        public static int NoSelect(int mode) { return (mode & ~0x40) | 0x90; }
-        /// <summary>Applies it to this console. Returns the old mode for RestoreInput, or -1.</summary>
-        public static int StopSelecting()
-        {
-            IntPtr h = GetStdHandle(-10);
-            int m;
-            return GetConsoleMode(h, out m) && SetConsoleMode(h, NoSelect(m)) ? m : -1;
-        }
-        public static void RestoreInput(int mode) { if (mode >= 0) SetConsoleMode(GetStdHandle(-10), mode | 0x80); }
     }
 
     [StructLayout(LayoutKind.Sequential)] struct PKEY { public Guid fmt; public int pid; }
@@ -2163,7 +2142,7 @@ namespace RoomfillDash
         void Look()
         {
             if (DateTime.Now < nextLook) return;
-            nextLook = DateTime.Now.AddSeconds(3);
+            nextLook = DateTime.Now.AddSeconds(Every);
             bool found = false; int own = -1; try { if (proc != null) own = proc.Id; } catch { }
             foreach (var p in Process.GetProcessesByName("RoomfillKeeper")) { try { if (p.SessionId == 0 && p.Id != own) found = true; } catch { found = true; } finally { p.Dispose(); } }
             Looks++; if (found || missed == 0) downSince = DateTime.Now;
@@ -2171,6 +2150,8 @@ namespace RoomfillDash
         }
         Process proc; DateTime next = DateTime.MinValue;
         public string Exe;
+        /// <summary>Seconds between looks: 3 with the window open, more when only the tray icon is there.</summary>
+        public double Every = 3;
 
         public void Poll()
         {
@@ -2182,14 +2163,14 @@ namespace RoomfillDash
                 string[] lines = proc.StandardOutput.ReadToEnd().Split(new[] { "\r\n", "\n" }, StringSplitOptions.None);
                 proc.Dispose(); proc = null;
                 Parse(lines);
-                next = DateTime.Now.AddSeconds(3);
+                next = DateTime.Now.AddSeconds(Every);
                 return;
             }
             if (DateTime.Now < next) return;
             var psi = new ProcessStartInfo(Exe, "--status") { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
             try { proc = Process.Start(psi); } catch { next = DateTime.Now.AddSeconds(10); }
         }
-        public void Soon() { if (proc == null) next = DateTime.Now.AddSeconds(1.5); }
+        public void Soon(double sec = 1.5) { if (proc == null) next = DateTime.Now.AddSeconds(sec); }
 
         public void Parse(string[] lines)
         {
@@ -2210,7 +2191,7 @@ namespace RoomfillDash
     }
 
     // ======================================================================== frame building
-    public enum Col { DarkGray, Gray, White, Red, Green, DarkGreen, Yellow, DarkYellow, Cyan, DarkCyan, Blue, DarkBlue, Magenta, DarkMagenta, UpOn, Qr }
+    public enum Col { DarkGray, Gray, White, Red, Green, DarkGreen, Yellow, DarkYellow, Cyan, DarkCyan, Blue, DarkBlue, Magenta, DarkMagenta, UpOn }
     public struct Seg
     {
         public string T; public Col C;
@@ -2301,7 +2282,7 @@ namespace RoomfillDash
         {
             if (string.IsNullOrEmpty(text)) return;
             Events.Insert(0, Tuple.Create(DateTime.Now.ToString("HH:mm:ss"), text, c));
-            while (Events.Count > 5) Events.RemoveAt(5);
+            while (Events.Count > 50) Events.RemoveAt(50);
         }
         void Note(string key, string value, string text, Col c)
         {
@@ -2437,13 +2418,10 @@ namespace RoomfillDash
         static string Dur(double s) { var t = TimeSpan.FromSeconds(s); return t.TotalHours >= 1 ? F("{0}h {1:00}m", (int)t.TotalHours, t.Minutes) : F("{0}m {1:00}s", t.Minutes, t.Seconds); }
         internal static readonly string[] SceneNames = { "speech", "music", "crowd", "nature" };
 
-        public List<List<Seg>> Build(Ctx c, string msg, int W, int maxEvents)
+        /// <summary>Compares with the last look and notes what changed. Not while a blind test runs: it would tell.</summary>
+        public void Track(Ctx c)
         {
-            var d = Diagnose(c);
-            var shm = c.Shm; var au = c.Au; var k = c.K;
-            bool live = shm != null && shm.PluginFresh;
-
-            // events
+            var shm = c.Shm; var au = c.Au; var k = c.K; bool live = shm != null && shm.PluginFresh;
             Note("mode", c.Mode, "mode -> " + c.Mode, Col.Cyan);
             string defName = au != null && au.Default != null ? au.Default.Name : "none";
             Note("default", defName, au != null && au.Default != null ? "Windows output -> " + defName : "no Windows output", Col.Yellow);
@@ -2457,6 +2435,14 @@ namespace RoomfillDash
                 Note("scene", sc, "scene -> " + sc, Col.Magenta);
             }
             if (au != null) foreach (var s in au.Sessions) if (s.Process != "system sounds") Note("sess" + s.Pid, s.Active.ToString(), s.Active ? s.Process + " started playing" : s.Process + " stopped", Col.DarkCyan);
+        }
+
+        /// <summary>The state as text (--once).</summary>
+        public List<List<Seg>> Build(Ctx c, int W, int maxEvents)
+        {
+            var d = Diagnose(c);
+            var shm = c.Shm; var au = c.Au; var k = c.K;
+            bool live = shm != null && shm.PluginFresh;
 
             var f = new Fb();
             // header
@@ -2654,1364 +2640,13 @@ namespace RoomfillDash
                 for (int i = 0; i < Math.Min(maxEvents, Events.Count); i++) { f.W("  " + Events[i].Item1 + "  ", Col.DarkGray); f.W(Events[i].Item2, Events[i].Item3); f.NL(); }
             }
 
-            // keys
-            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-            f.W(" MODES  ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "1", "surround upmix" }, new[] { "2", "original stereo" }, new[] { "Space", "switch" }, new[] { "A", "AI on/off" }, new[] { "N", "night" }, new[] { "V", "voices" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
-            f.NL();
-            f.W(" ROOM   ", Col.DarkGray);
-            foreach (var kk in new[] { new[] { "M", "room check" }, new[] { "C", "seat: " + (c.Seat.Length > 0 ? c.Seat : "off") }, new[] { "T", "speakers" }, new[] { "D", "dialogue" }, new[] { "B", "blind A/B" }, new[] { "F", "firewall" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
-            f.NL();
-            f.W(" TOOLS  ", Col.DarkGray);
-            bool webOn = c.Web != null && c.Web.Running;
-            foreach (var kk in new[] { new[] { "L", c.Layout == "stereo" ? "surround" : "stereo" }, new[] { "O", "TV" }, new[] { "E", "tuning" }, new[] { "G", "logs" }, new[] { "W", webOn ? "web off" : "web" }, new[] { "P", "phone" }, new[] { "Q", "quit" } }) { f.W("[" + kk[0] + "]", Col.Cyan); f.W(" " + kk[1] + "  "); }
-            f.NL();
-            f.W(" CARE   ", Col.DarkGray);
-            f.W("[R]", Col.Cyan); f.W(c.Suspended ? " resume  " : " repair  ");
-            if (!c.Suspended) { f.W("[S]", Col.Cyan); f.W(" suspend  "); }
-            if (c.Update.Ready) { f.W("[U]", Col.Cyan); f.W(" update now  "); }
-            var ut = c.Update.Text(c.Installed); f.W(ut.T, ut.C);
-            f.NL();
-            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
             return f.Lines;
         }
 
-        static string Cut(string s, int n) { return s.Length <= n ? s : s.Substring(0, Math.Max(0, n - 3)) + "..."; }
-
-        static void SpkBox(Fb f, string name, SpeakerTestSnapshot st)
-        {
-            string res = "";
-            if (st != null && st.Results != null)
-            {
-                var found = st.Results.FirstOrDefault(r => r.Expected == name);
-                if (found != null) res = found.Result;
-            }
-            bool isCur = st != null && st.Active && st.Current == name;
-            string tag = isCur ? (st.Playing ? " >" + name + "< " : " [" + name + "] ") : ("  " + name + "  ");
-            Col col = isCur ? Col.UpOn : res == "ok" ? Col.Green : res == "wrong" ? Col.Yellow : res == "silent" ? Col.Red : Col.DarkGray;
-            f.W(tag.PadRight(7), col);
-        }
-
-        static void DrawRoomDiagram(Fb f, SpeakerTestSnapshot st, int W)
-        {
-            bool is71 = st != null && st.LayoutCh == 8;
-            int bw = 45;
-            int pad = Math.Max(2, (W - bw) / 2);
-
-            f.Pad(pad); f.W(Glyph.TL + Glyph.Rep(Glyph.H, bw - 2) + Glyph.TR, Col.DarkGray); f.NL();
-            // front row: FL  C  FR
-            f.Pad(pad); f.W(Glyph.V + "      ", Col.DarkGray);
-            SpkBox(f, "FL", st); f.W("     "); SpkBox(f, "C", st); f.W("     "); SpkBox(f, "FR", st);
-            f.W("      " + Glyph.V, Col.DarkGray); f.NL();
-            // sub row: LFE
-            f.Pad(pad); f.W(Glyph.V + "                  ", Col.DarkGray);
-            SpkBox(f, "LFE", st);
-            f.W("                  " + Glyph.V, Col.DarkGray); f.NL();
-            // spacer
-            f.Pad(pad); f.W(Glyph.V + new string(' ', bw - 2) + Glyph.V, Col.DarkGray); f.NL();
-            if (is71)
-            {
-                // middle row: SL  (you)  SR
-                f.Pad(pad); f.W(Glyph.V + "  ", Col.DarkGray);
-                SpkBox(f, "SL", st); f.W("         ( you )         ", Col.White); SpkBox(f, "SR", st);
-                f.W("  " + Glyph.V, Col.DarkGray); f.NL();
-                f.Pad(pad); f.W(Glyph.V + new string(' ', bw - 2) + Glyph.V, Col.DarkGray); f.NL();
-                // back row: BL  BR
-                f.Pad(pad); f.W(Glyph.V + "        ", Col.DarkGray);
-                SpkBox(f, "BL", st); f.W("             "); SpkBox(f, "BR", st);
-                f.W("        " + Glyph.V, Col.DarkGray); f.NL();
-            }
-            else
-            {
-                // listener row
-                f.Pad(pad); f.W(Glyph.V + "                  ( you )                  " + Glyph.V, Col.White); f.NL();
-                f.Pad(pad); f.W(Glyph.V + new string(' ', bw - 2) + Glyph.V, Col.DarkGray); f.NL();
-                // rear row: SL  SR
-                f.Pad(pad); f.W(Glyph.V + "        ", Col.DarkGray);
-                SpkBox(f, "SL", st); f.W("             "); SpkBox(f, "SR", st);
-                f.W("        " + Glyph.V, Col.DarkGray); f.NL();
-            }
-            f.Pad(pad); f.W(Glyph.BL + Glyph.Rep(Glyph.H, bw - 2) + Glyph.BR, Col.DarkGray); f.NL();
-        }
-
-        public static List<SpeakerChannel> PickCandidates(SpeakerTestSnapshot st)
-        {
-            if (st == null || st.Channels == null) return new List<SpeakerChannel>();
-            return st.Channels.Where(ch => ch.Name != st.Current).ToList();
-        }
-
-        public static List<List<Seg>> BuildSpeakerTest(SpeakerTestSnapshot st, bool picking, int pickIdx, bool webOn, string version, string msg, int W)
-        {
-            var f = new Fb();
-            if (st == null) st = new SpeakerTestSnapshot();
-            string phase = st.Phase ?? "idle";
-            Col pcol = phase == "playing" || phase == "done" ? Col.Green : phase == "waiting" ? Col.Cyan : phase == "starting" ? Col.Yellow : phase == "aborted" ? Col.Yellow : phase == "error" ? Col.Red : Col.DarkGray;
-            string title = " ROOMFILL " + (version ?? "") + "  SPEAKER TEST ";
-            string now = DateTime.Now.ToString("HH:mm:ss");
-            string ptxt = phase.ToUpperInvariant();
-            int rightLen = 3 + ptxt.Length + 2 + now.Length + 1;
-            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
-            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length - rightLen)), Col.DarkGray);
-            f.W(" " + Glyph.On + " ", pcol); f.W(ptxt + "  " + now + " ", Col.White); f.W(Glyph.TR, Col.DarkGray); f.NL();
-            f.NL();
-
-            if (phase == "idle" || phase == "error")
-            {
-                if (!string.IsNullOrEmpty(st.Error))
-                {
-                    foreach (string l in Wrap("ERROR: " + st.Error, W - 4, 7)) { f.W("  " + l, Col.Red); f.NL(); }
-                    f.NL();
-                }
-                f.W("  Plays pink noise at -30 dBFS RMS (LFE: 30-120 Hz), 2.0 s per speaker + 0.5 s gap.", Col.White); f.NL();
-                f.W("  Switches Roomfill to off first so upmixing won't redistribute tones, then restores it.", Col.DarkGray); f.NL();
-                f.NL();
-                Title(f, "PREFLIGHT CHECKS", W);
-                if (st.PreflightOk)
-                {
-                    f.W("  " + Glyph.On + " Ready: TV is default output, 5.1/7.1 layout, no active app audio.", Col.Green); f.NL();
-                }
-                else
-                {
-                    foreach (string iss in st.PreflightIssues)
-                    {
-                        foreach (string l in Wrap(Glyph.Warn + " " + iss, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
-                    }
-                }
-                f.NL();
-                DrawRoomDiagram(f, st, W);
-                f.NL();
-                f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-                f.W(" ", Col.DarkGray); f.W("[Enter]", Col.Cyan); f.W(" start test   ");
-                if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
-                f.W("[Esc]/[Q]", Col.Cyan); f.W(" back to dashboard"); f.NL();
-                if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-                return f.Lines;
-            }
-
-            if (phase == "starting")
-            {
-                f.W("  Switching Roomfill to off before playing test tones...", Col.Yellow); f.NL();
-                f.W("  (Previous mode: " + st.PrevMode + ", restored when finished or aborted.)", Col.DarkGray); f.NL();
-                f.NL();
-                DrawRoomDiagram(f, st, W);
-                f.NL();
-                f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-                f.W(" ", Col.DarkGray); f.W("[Esc]", Col.Cyan); f.W(" abort"); f.NL();
-                if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-                return f.Lines;
-            }
-
-            if (phase == "playing" || phase == "waiting")
-            {
-                // progress strip
-                f.W("  Step " + (st.Index + 1) + "/" + st.Total + "   ", Col.White);
-                for (int i = 0; i < st.Channels.Count; i++)
-                {
-                    string nm = st.Channels[i].Name;
-                    if (i == st.Index) f.W("[" + Glyph.Arrow + nm + "] ", Col.Cyan);
-                    else if (i < st.Results.Count)
-                    {
-                        string res = st.Results[i].Result;
-                        f.W("[" + nm + ":" + (res == "ok" ? "ok" : res == "wrong" ? "!" : "-") + "] ", res == "ok" ? Col.Green : res == "wrong" ? Col.Yellow : Col.Red);
-                    }
-                    else f.W("[" + nm + "] ", Col.DarkGray);
-                }
-                f.NL();
-                f.NL();
-                DrawRoomDiagram(f, st, W);
-                f.NL();
-                string big = (st.CurrentLabel ?? st.Current).ToUpperInvariant() + "  (" + st.Current + ")";
-                int bpad = Math.Max(2, (W - big.Length) / 2);
-                f.Pad(bpad); f.W(big, st.Playing ? Col.Green : Col.White); f.NL();
-                string sub = st.Playing ? "Playing -30 dBFS pink noise (2.0 s)..." : "Did you hear it from the right place?";
-                int spad = Math.Max(2, (W - sub.Length) / 2);
-                f.Pad(spad); f.W(sub, st.Playing ? Col.Yellow : Col.Cyan); f.NL();
-                f.NL();
-
-                if (picking)
-                {
-                    var cands = PickCandidates(st);
-                    f.W("  Where did you actually hear " + st.Current + "?  ", Col.Yellow);
-                    f.NL(); f.W("  ");
-                    for (int i = 0; i < cands.Count; i++)
-                    {
-                        bool sel = i == pickIdx;
-                        string lbl = " " + (i + 1) + ":" + cands[i].Name + " ";
-                        f.W(lbl, sel ? Col.UpOn : Col.White);
-                        f.W(" ");
-                    }
-                    f.NL();
-                }
-                else if (webOn)
-                {
-                    f.W("  Phone companion can answer too (same step stays in sync).  [P] QR", Col.DarkGray); f.NL();
-                }
-                f.NL();
-                f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-                if (picking)
-                {
-                    f.W(" ", Col.DarkGray); f.W("[Left/Right or 1-7]", Col.Cyan); f.W(" select   "); f.W("[Enter]", Col.Cyan); f.W(" confirm   "); f.W("[Esc]/[X]", Col.Cyan); f.W(" cancel"); f.NL();
-                }
-                else
-                {
-                    f.W(" ", Col.DarkGray); f.W("[Enter]", Col.Cyan); f.W(" heard it there   "); f.W("[X]", Col.Cyan); f.W(" wrong place   ");
-                    f.W("[S]", Col.Cyan); f.W(" silent   "); f.W("[R]", Col.Cyan); f.W(" repeat   "); f.W("[Esc]", Col.Cyan); f.W(" abort"); f.NL();
-                }
-                if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-                return f.Lines;
-            }
-
-            // done or aborted
-            DrawRoomDiagram(f, st, W);
-            f.NL();
-            string headline = phase == "aborted" ? "TEST ABORTED" : (st.Summary.Length > 0 ? st.Summary : "TEST COMPLETE");
-            foreach (string l in Wrap(headline, W - 4, 2)) { f.W("  " + l, phase == "aborted" ? Col.Yellow : st.Results.All(r => r.Result == "ok") && st.Results.Count > 0 ? Col.Green : Col.Yellow); f.NL(); }
-            if (st.PrevMode != "off")
-                f.W("  Previous mode (" + st.PrevMode + "): " + (st.ModeRestored ? "restored." : "restoring..."), Col.DarkCyan); f.NL();
-            f.NL();
-            if (st.Results.Count > 0)
-            {
-                Title(f, "RESULTS", W);
-                foreach (var r in st.Results)
-                {
-                    Col rc = r.Result == "ok" ? Col.Green : r.Result == "wrong" ? Col.Yellow : Col.Red;
-                    string line = r.Expected.PadRight(4) + " " + r.Result + (r.Result == "wrong" ? " -> heard at " + r.HeardAt : "");
-                    f.W("  " + line, rc); f.W("  (" + r.By + " " + r.At + ")", Col.DarkGray); f.NL();
-                }
-                f.NL();
-            }
-            if (st.Fixes.Count > 0)
-            {
-                Title(f, "SUGGESTED FIXES", W);
-                foreach (string fx in st.Fixes)
-                {
-                    foreach (string l in Wrap("- " + fx, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
-                }
-                f.NL();
-            }
-            if (!string.IsNullOrEmpty(st.ReportPath))
-            {
-                f.W("  Saved: " + st.ReportPath, Col.DarkGray); f.NL();
-            }
-            f.NL();
-            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-            f.W(" ", Col.DarkGray); f.W("[R]/[Enter]", Col.Cyan); f.W(" run again   ");
-            if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
-            f.W("[Esc]/[Q]/[T]", Col.Cyan); f.W(" back to dashboard"); f.NL();
-            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-            return f.Lines;
-        }
-
-        /// <summary>The room with what the correction does to each speaker: how much quieter, how much later.</summary>
-        public static void SeatMap(Fb f, RoomAnalysis a, string who, int W)
-        {
-            const int cw = 13, iw = 53; int pad = Math.Max(2, (W - iw - 2) / 2);
-            Action<string[]> row = delegate(string[] names)
-            {
-                int gap = (iw - names.Length * cw) / (names.Length + 1);
-                for (int k = 0; k < 3; k++)
-                {
-                    f.Pad(pad); f.W(Glyph.V, Col.DarkGray); int used = 0;
-                    foreach (string n in names)
-                    {
-                        var c = a.Channels.FirstOrDefault(x => x.Name == n);
-                        bool you = n == "you", still = c == null || (k == 1 ? c.TrimDb > -0.05 : c.DelayMs < 0.05);
-                        string t = you ? (k == 0 ? who : "") : c == null ? "" : k == 0 ? (n == "LFE" ? "SUB" : n) : k == 1 ? (still ? "0 dB" : F("{0:0.0} dB", c.TrimDb)) : (still ? "0 ms" : F("+{0:0.0} ms", c.DelayMs));
-                        int w = you ? cw + 4 : cw, l = Math.Max(0, (w - t.Length) / 2), g = you ? gap - 2 : gap;
-                        if (used > 0 && names[Array.IndexOf(names, n) - 1] == "you") g = gap - 2;
-                        f.Pad(g + l); f.W(t, you ? Col.White : k == 0 ? Col.Cyan : still ? Col.DarkGray : k == 1 ? Col.Yellow : Col.Green); f.Pad(Math.Max(0, w - l - t.Length));
-                        used += g + w;
-                    }
-                    f.Pad(Math.Max(0, iw - used)); f.W(Glyph.V, Col.DarkGray); f.NL();
-                    if (names.Length == 1 && names[0] == "you") break;
-                }
-            };
-            f.Pad(pad); f.W(Glyph.TL + Glyph.Rep(Glyph.H, iw) + Glyph.TR, Col.DarkGray); f.NL();
-            row(new[] { "FL", "C", "FR" }); row(new[] { "LFE" });
-            if (a.LayoutCh == 8) { row(new[] { "SL", "you", "SR" }); row(new[] { "BL", "BR" }); }
-            else { row(new[] { "you" }); row(new[] { "SL", "SR" }); }
-            f.Pad(pad); f.W(Glyph.BL + Glyph.Rep(Glyph.H, iw) + Glyph.BR, Col.DarkGray); f.NL();
-        }
-
-        /// <param name="naming">the name being typed, or null</param>
-        public static List<List<Seg>> BuildRoomProbe(RoomProbeSnapshot st, bool webOn, string version, string msg, int W, string naming = null)
-        {
-            var f = new Fb();
-            if (st == null) st = new RoomProbeSnapshot();
-            string phase = st.Phase ?? "idle";
-            Col pcol = phase == "review" || phase == "applied" ? Col.Green : phase == "playing" || phase == "probing" || phase == "analyzing" ? Col.Cyan : phase == "aborted" ? Col.Yellow : phase == "error" ? Col.Red : Col.DarkGray;
-            string title = " ROOMFILL " + (version ?? "") + "  ROOM CHECK (SOUND PROBE) ";
-            string now = DateTime.Now.ToString("HH:mm:ss");
-            string ptxt = phase.ToUpperInvariant();
-            int rightLen = 3 + ptxt.Length + 2 + now.Length + 1;
-            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
-            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length - rightLen)), Col.DarkGray);
-            f.W(" " + Glyph.On + " ", pcol); f.W(ptxt + "  " + now + " ", Col.White); f.W(Glyph.TR, Col.DarkGray); f.NL();
-            f.NL();
-
-            if (!string.IsNullOrEmpty(st.Error))
-            {
-                foreach (string l in Wrap("ERROR: " + st.Error, W - 4, 7)) { f.W("  " + l, Col.Red); f.NL(); }
-                f.NL();
-            }
-
-            // Room.txt status strip
-            f.W("  correction  ", Col.DarkGray);
-            if (st.InUse != null) f.W(Glyph.On + " " + st.InUse.Name + "  (PC sound only)", Col.Green);
-            else if (st.ActiveSeat < 0) f.W(Glyph.On + " your own room.txt", Col.Green);
-            else f.W("off", Col.DarkGray);
-            f.NL();
-
-            // Preflight + Mic
-            Title(f, "CHECKS & PHONE MIC", W);
-            if (st.PreflightOk) { f.W("  " + Glyph.On + " PC ready: " + st.LayoutCh + " ch (" + st.MaskHex + "), TV default, no active app audio.", Col.Green); f.NL(); }
-            else { foreach (string iss in st.PreflightIssues) { foreach (string l in Wrap(Glyph.Warn + " " + iss, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); } } }
-
-            var m = st.Mic ?? new ProbeMicStatus();
-            f.W("  phone mic   ", Col.DarkGray);
-            if (!m.MicOk) f.W(webOn ? "waiting (open Room check tab on phone, [P] QR)" : "companion web off ([P] starts QR)", Col.DarkGray);
-            else if (!m.ProcessingOff) f.W(Glyph.Warn + " REFUSED: processing ON (" + m.BadFlags + ")", Col.Red);
-            else
-            {
-                f.W(Glyph.On + " raw " + m.SampleRate + " Hz (EC/NS/AGC off)  ", Col.Green);
-                double a = Math.Pow(10.0, Math.Max(-120.0, m.RmsDb) / 20.0);
-                Meter(f, a, a, 16);
-                f.W(" " + DbText(a) + " dB", m.Clipping ? Col.Red : Col.Gray);
-            }
-            f.NL();
-
-            if (st.ProbeResult != null)
-            {
-                f.W("  level probe ", Col.DarkGray);
-                f.W(F("{0:0} dBFS  noise {1:0.0} dB  probe {2:0.0} dB  SNR {3:0.0} dB ", st.ProbeResult.LevelDb, st.ProbeResult.NoiseDb, st.ProbeResult.ProbeDb, st.ProbeResult.SnrDb), st.ProbeResult.Ok ? Col.Green : Col.Yellow);
-                f.W(st.ProbeResult.Ok ? "(loud enough)" : "(too quiet)", st.ProbeResult.Ok ? Col.Green : Col.Yellow);
-                f.NL();
-            }
-            f.NL();
-
-            // Active sweep / upload progress
-            if (phase == "playing" || phase == "probing")
-            {
-                Title(f, phase == "probing" ? "LEVEL PROBE" : "MEASURING SEAT " + st.CurrentSeat, W);
-                f.W("  channel     ", Col.DarkGray); f.W(Glyph.Arrow + " " + st.ActiveChannel, Col.Green);
-                f.W("   progress " + st.ProgressPct + "%  ", Col.White);
-                Frac(f, st.ProgressPct / 100.0, Math.Max(10, W - 46), Col.Cyan); f.NL();
-                f.W("  Keep the room quiet and the phone flat where your head sits.", Col.DarkGray); f.NL();
-                f.NL();
-            }
-            else if (phase == "uploading")
-            {
-                Title(f, "UPLOADING", W);
-                double pct = st.UploadTotalBytes > 0 ? (double)st.UploadedBytes / st.UploadTotalBytes : 0.0;
-                f.W("  receiving   ", Col.DarkGray); f.W((st.UploadedBytes / 1024) + " / " + (st.UploadTotalBytes / 1024) + " KB  ", Col.White);
-                Frac(f, pct, Math.Max(10, W - 44), Col.Green); f.NL(); f.NL();
-            }
-
-            Title(f, "SEATS", W, st.Learning ? "learning from the recordings..." : "");
-            if (st.Seats.Count == 0) { f.W("  none measured yet: open the Room check tab in the phone app", Col.DarkGray); f.NL(); }
-            foreach (var s in st.Seats)
-            {
-                bool on = s.Id == st.ActiveSeat;
-                f.W("  "); f.W("[" + s.Id + "]", Col.Cyan); f.W(" " + s.Name.PadRight(17), on ? Col.Green : Col.White);
-                f.W(on ? Glyph.On + " in use   " : "           ", Col.Green);
-                if (!s.Fix.Ok) f.W(Cut(s.Fix.Error, W - 36), Col.Yellow);
-                else f.W("measured " + s.Measured.ToString("yyyy-MM-dd HH:mm") + F("   trims {0:0.0} dB, delays {1:0.0} ms at most", s.Fix.Channels.Min(x => x.TrimDb), s.Fix.MaxDelayMs), Col.DarkGray);
-                f.NL();
-            }
-            f.NL();
-            if (st.InUse != null && st.InUse.Fix.Ok)
-            {
-                var a = st.InUse.Fix;
-                SeatMap(f, a, st.InUse.Name.Length > 13 ? st.InUse.Name : "( " + st.InUse.Name + " )", W);
-                f.W("  " + a.Summary, Col.DarkCyan); f.NL();
-                foreach (string n in a.Notes) foreach (string l in Wrap(Glyph.Warn + " " + n, W - 4, 2)) { f.W("  " + l, Col.Yellow); f.NL(); }
-                f.NL();
-            }
-            if (naming != null) { f.W("  New name: ", Col.White); f.W(naming + "_", Col.Cyan); f.NL(); }
-
-            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-            f.W(" ", Col.DarkGray);
-            if (naming != null) { f.W("[Enter]", Col.Cyan); f.W(" save   "); f.W("[Esc]", Col.Cyan); f.W(" cancel"); f.NL(); return f.Lines; }
-            if (phase == "playing" || phase == "probing") { f.W("[Esc]", Col.Cyan); f.W(" abort sound   "); }
-            else if (st.Seats.Count > 0)
-            {
-                f.W("[C]", Col.Cyan); f.W(" next seat   "); f.W("[0]", Col.Cyan); f.W(" off   ");
-                if (st.InUse != null) { f.W("[N]", Col.Cyan); f.W(" rename   "); }
-            }
-            if (webOn) { f.W("[P]", Col.Cyan); f.W(" phone QR   "); }
-            f.W("[F]", Col.Cyan); f.W(" firewall   ");
-            f.W("[Esc]/[Q]", Col.Cyan); f.W(" back"); f.NL();
-            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-            return f.Lines;
-        }
-
-        public static List<List<Seg>> BuildQrModal(WebInfo web, string msg, int W)
-        {
-            var f = new Fb();
-            string title = " PHONE COMPANION ";
-            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
-            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length)), Col.DarkGray); f.W(Glyph.TR, Col.DarkGray); f.NL();
-            f.NL();
-            if (web == null || !web.Running || string.IsNullOrEmpty(web.Url))
-            {
-                f.W("  Web companion is not running.", Col.Yellow); f.NL();
-            }
-            else
-            {
-                var qr = QrCode.Encode(web.Url);
-                string[] lines = qr.RenderHalfBlocks(2);
-                int pad = Math.Max(2, (W - lines[0].Length) / 2);
-                foreach (string ln in lines)
-                {
-                    f.Pad(pad);
-                    f.W(ln, Col.Qr);
-                    f.NL();
-                }
-                f.NL();
-                f.W("  URL      ", Col.DarkGray); f.W(web.Url, Col.White); f.NL();
-                f.W("  STATUS   ", Col.DarkGray);
-                if (web.LocalhostOnly) f.W(Glyph.Warn + " localhost only (missing URL ACL: [F] fix firewall/ACL)", Col.Yellow);
-                else { f.W(Glyph.On + " listening on LAN", Col.Green); f.W(web.ConnectedPhones > 0 ? "  (" + web.ConnectedPhones + " phone" + (web.ConnectedPhones == 1 ? "" : "s") + ", last " + web.LastSeenSec + " s ago)" : "  (waiting for phone to scan)", Col.Gray); }
-                f.NL();
-                if (web.Net != null && web.Net.Checked)
-                {
-                    f.W("  URL ACL  ", Col.DarkGray); f.W(web.Net.UrlAclOk ? (Glyph.On + " ok (" + web.Net.UrlAclUser + ")") : (Glyph.Warn + " missing"), web.Net.UrlAclOk ? Col.Green : Col.Yellow); f.NL();
-                    f.W("  FIREWALL ", Col.DarkGray);
-                    if (!web.Net.FirewallExists) f.W(Glyph.Warn + " missing rule '" + WebNetSetup.RuleName + "' (TCP " + web.Port + ")", Col.Yellow);
-                    else if (!web.Net.FirewallEnabled) f.W(Glyph.Warn + " rule disabled", Col.Yellow);
-                    else if (!web.Net.FirewallPortOk) f.W(Glyph.Warn + " rule port mismatch (needs TCP " + web.Port + ")", Col.Yellow);
-                    else if (!web.Net.ProfileCovered) f.W(Glyph.Warn + " blocked on " + web.Net.NetworkProfile + " (rule allows " + web.Net.FirewallProfiles + " only)", Col.Yellow);
-                    else f.W(Glyph.On + " ok (TCP " + web.Port + ", " + web.Net.FirewallProfiles + "/" + web.Net.FirewallRemote + ")", Col.Green);
-                    f.NL();
-                    f.W("  NETWORK  ", Col.DarkGray); f.W(web.Net.NetworkProfile + (web.Net.FirewallRemote == "LocalSubnet" ? "  (only devices on your own network get in)" : ""), Col.Gray); f.NL();
-                }
-                else if (!web.LocalhostOnly)
-                {
-                    f.W("  NOTE     ", Col.DarkGray); f.W(web.Net == null ? "checking the firewall..." : web.Net.Summary, web.Net == null ? Col.DarkGray : Col.Yellow); f.NL();
-                }
-                f.W("  SECURITY ", Col.DarkGray); f.W("the link works until this dashboard quits; the app keeps its own key", Col.DarkGray); f.NL();
-                f.W("  APP      ", Col.DarkGray);
-                if (web.Paired) { f.W("paired: reconnects by itself while the dashboard is open  ", Col.Gray); f.W("[X]", Col.Cyan); f.W(" forget phones"); }
-                else f.W("scan, then tap 'Open in the Roomfill app' (once)", Col.DarkGray);
-                f.NL();
-            }
-            f.NL();
-            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-            f.W(" ", Col.DarkGray); f.W("[F]", Col.Cyan); f.W(" add/fix firewall + ACL   "); f.W("[Esc]/[P]/[Q]", Col.Cyan); f.W(" back   "); f.W("[W]", Col.Cyan); f.W(" stop web"); f.NL();
-            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-            return f.Lines;
-        }
-    }
-
-    // ======================================================================== output
-    public static class Screen
-    {
-        static readonly Dictionary<Col, string> sgr = new Dictionary<Col, string> {
-            { Col.DarkGray, "90" }, { Col.Gray, "37" }, { Col.White, "97" }, { Col.Red, "91" }, { Col.Green, "92" }, { Col.DarkGreen, "32" }, { Col.Yellow, "93" },
-            { Col.DarkYellow, "33" }, { Col.Cyan, "96" }, { Col.DarkCyan, "36" }, { Col.Blue, "94" }, { Col.DarkBlue, "34" }, { Col.Magenta, "95" }, { Col.DarkMagenta, "35" }, { Col.UpOn, "30;102" }, { Col.Qr, "30;107" } };
-
-        public static void Vt(List<List<Seg>> frame, int W)
-        {
-            var b = new StringBuilder(16384);
-            b.Append("\x1b[H");
-            foreach (var ln in frame)
-            {
-                int len = 0; Col last = (Col)(-1);
-                foreach (var s in ln)
-                {
-                    string t = s.T; if (len + t.Length > W) t = t.Substring(0, Math.Max(0, W - len)); if (t.Length == 0) continue;
-                    if (s.Fg != 0)
-                    {
-                        int fg = s.Fg - 1, bk = s.Bg - 1;
-                        b.Append("\x1b[38;2;").Append(fg >> 16).Append(';').Append((fg >> 8) & 255).Append(';').Append(fg & 255)
-                         .Append(";48;2;").Append(bk >> 16).Append(';').Append((bk >> 8) & 255).Append(';').Append(bk & 255).Append('m');
-                        last = (Col)(-1);
-                    }
-                    else if (s.C != last) { b.Append("\x1b[0;").Append(sgr[s.C]).Append('m'); last = s.C; }
-                    b.Append(t); len += t.Length;
-                }
-                b.Append("\x1b[0m\x1b[K\n");
-            }
-            b.Append("\x1b[J");
-            Console.Out.Write(b.ToString()); Console.Out.Flush();
-        }
-
-        public static void Plain(List<List<Seg>> frame, int W, bool color, bool home)
-        {
-            if (home) try { Console.SetCursorPosition(0, 0); } catch { }
-            var fg = Console.ForegroundColor; var bg = Console.BackgroundColor;
-            foreach (var ln in frame)
-            {
-                int len = 0;
-                foreach (var s in ln)
-                {
-                    string t = s.T; if (len + t.Length > W) t = t.Substring(0, Math.Max(0, W - len)); if (t.Length == 0) continue;
-                    if (color)
-                    {
-                        if (s.C == Col.UpOn) { Console.ForegroundColor = ConsoleColor.Black; Console.BackgroundColor = ConsoleColor.Green; }
-                        else if (s.C == Col.Qr) { Console.ForegroundColor = ConsoleColor.Black; Console.BackgroundColor = ConsoleColor.White; }
-                        else { Console.ForegroundColor = (ConsoleColor)Enum.Parse(typeof(ConsoleColor), s.C.ToString()); Console.BackgroundColor = bg; }
-                    }
-                    Console.Write(t); len += t.Length;
-                }
-                if (color) { Console.ForegroundColor = fg; Console.BackgroundColor = bg; }
-                Console.WriteLine(home ? new string(' ', Math.Max(0, W - len)) : "");
-            }
-        }
-    }
-
-    // ======================================================================== the program
-    public static class Program
-    {
-        static string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Roomfill");
-        static string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Roomfill");
-        static string Script, Version = "";
-        static bool stats, forceWeb;
-        static string roomDir;
-        /// <summary>--analyze-room folder: what the room check makes of full 5.1 recordings it saved (seat-1.wav, ...).</summary>
-        static int AnalyzeSaved(string dir)
-        {
-            foreach (string p in Directory.GetFiles(dir, "seat-*.wav").OrderBy(x => x))
-            {
-                int sr; var r = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(6, false, true, -18), RoomDsp.ReadWavMono(p, out sr), sr, 1, p);
-                Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0}: {1}/{2} chirps, drift {3:0.0} ppm, rms {4:0.000} ms  {5}", Path.GetFileName(p), r.RefsMatched, r.RefsTotal, r.ClockDriftPpm, r.ClockRmsMs, r.Error));
-                var fx = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { r });
-                var map = new Fb(); if (fx.Ok) Dashboard.SeatMap(map, fx, "( you )", 80); foreach (var l in map.Lines) Console.WriteLine(Fb.Text(l));
-                File.WriteAllText(Path.ChangeExtension(Path.GetFileName(p), ".room.txt"), fx.ProposedRoomTxt);
-                Console.WriteLine("  " + fx.Summary + " " + string.Join(" ", fx.Notes.ToArray()));
-                foreach (var c in fx.Channels) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-4} {1,6:0.0} dB {2,5:0.0} ms   direct/echo {3:0.0} dB", c.Name, c.TrimDb, c.DelayMs, c.DirectDb));
-                foreach (var m in r.Channels) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  {0,-6} {1,7:0.00} ms {2,7:0.0} dB  snr {3,5:0.0}  {4} {5}", m.Name, m.ArrivalMs, m.LevelDb, m.SnrDb, m.Valid ? "ok" : "-", m.Note));
-            }
-            return 0;
-        }
-        static int webPort = 47621;
-        static WebServer web;
-        static volatile Ctx latestCtx;
-        static SpeakerTestController speakerTest;
-        static RoomProbeController roomProbe;
-        static AbTestController abTest;
-        static readonly List<Tuple<string, Col>> spkEvents = new List<Tuple<string, Col>>();
-        static readonly object spkEvGate = new object();
-
-        public static int Main(string[] args)
-        {
-            Script = Path.Combine(Root, "Roomfill.ps1");
-            bool once = false, self = false, checkNet = false;
-            for (int i = 0; i < args.Length; i++)
-            {
-                if (args[i] == "--once") once = true;
-                else if (args[i] == "--selftest") self = true;
-                else if (args[i] == "--check-net") checkNet = true;
-                else if (args[i] == "--stats") stats = true;
-                else if (args[i] == "--analyze-room" && i + 1 < args.Length) roomDir = args[++i];
-                else if (args[i] == "--companion") forceWeb = true;
-                else if (args[i] == "--port" && i + 1 < args.Length) { int p; if (int.TryParse(args[++i], out p)) webPort = p; }
-                else if (args[i] == "--script" && i + 1 < args.Length) Script = args[++i];
-                else if (args[i] == "--version" && i + 1 < args.Length) Version = args[++i];
-            }
-            if (self) return SelfTest.Run();
-            if (roomDir != null) return AnalyzeSaved(roomDir);
-            if (checkNet)
-            {
-                var ns = WebNetSetup.Check(webPort);
-                Console.WriteLine("port: " + ns.Port);
-                Console.WriteLine("network: " + ns.NetworkProfile + (ns.PublicNetwork ? " (Public)" : ""));
-                Console.WriteLine("urlacl: " + (ns.UrlAclOk ? "OK (" + ns.UrlAclUser + ")" : "MISSING"));
-                Console.WriteLine("firewall: " + (ns.FirewallExists ? (ns.FirewallEnabled ? "ENABLED" : "DISABLED") + " portOk=" + ns.FirewallPortOk + " profiles=" + ns.FirewallProfiles + " remote=" + ns.FirewallRemote : "MISSING"));
-                Console.WriteLine("okForLan: " + ns.OkForLan);
-                Console.WriteLine("summary: " + ns.Summary);
-                return ns.OkForLan ? 0 : 1;
-            }
-            try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
-            return once || Console.IsOutputRedirected ? Once() : Live();
-        }
-
-        static string EqDir()
-        {
-            try
-            {
-                using (var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(@"SOFTWARE\EqualizerAPO"))
-                {
-                    string p = k == null ? null : k.GetValue("InstallPath") as string;
-                    return p != null && File.Exists(Path.Combine(p, "EqualizerAPO.dll")) ? p : null;
-                }
-            }
-            catch { return null; }
-        }
-        static string ModeNow(string eq)
-        {
-            try
-            {
-                if (eq == null) return "off";
-                string inc = Path.Combine(eq, @"config\roomfill.txt");
-                if (!File.Exists(inc)) return "off";
-                var m = Regex.Match(File.ReadAllText(inc), @"^# mode=(\w+)", RegexOptions.Multiline);
-                return m.Success ? m.Groups[1].Value : "off";
-            }
-            catch { return "off"; }
-        }
-        static string ConfFile(string path, string key, string def)
-        {
-            try
-            {
-                if (!File.Exists(path)) return def;
-                foreach (string l in File.ReadAllLines(path))
-                {
-                    var m = Regex.Match(l, @"^\s*" + key + @"\s*=\s*(.*)$");
-                    if (m.Success) return m.Groups[1].Value.Trim();
-                }
-            }
-            catch { }
-            return def;
-        }
-        static string Conf(string key, string def)
-        {
-            return ConfFile(Path.Combine(Data, "keeper.conf"), key, def);
-        }
-        static string Setting(string key, string def)
-        {
-            string v = ConfFile(Path.Combine(Data, "keeper.conf"), key, null);
-            if (v != null) return v;
-            return ConfFile(Path.Combine(Data, "tuning.txt"), key, def);
-        }
-        static double Tuning(string key)
-        {
-            try
-            {
-                string t; using (var fs = new FileStream(Path.Combine(Data, "tuning.txt"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) using (var sr = new StreamReader(fs)) t = sr.ReadToEnd();
-                return TuningValue(t, key);
-            }
-            catch { return 0; }
-        }
-        internal static double TuningValue(string text, string key)
-        {
-            var m = Regex.Match(text, @"^\s*" + key + @"\s+([0-9.]+)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase); double v;
-            return m.Success && double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? Math.Max(0, Math.Min(1, v)) : 0;
-        }
-        /// <summary>[V]: off, +3 dB, +6 dB, off.</summary>
-        internal static string NextBoost(double now) { return now < 0.25 ? "boost 3" : now < 0.75 ? "boost 6" : "boost 0"; }
-        static string StartWeb()
-        {
-            if (web == null) web = new WebServer(webPort);
-            if (speakerTest != null) web.Router.AttachSpeakerTest(speakerTest);
-            if (roomProbe != null) web.Router.AttachRoomProbe(roomProbe);
-            if (abTest != null) web.Router.AttachAbTest(abTest);
-            web.Router.NewPhoneKey = delegate { return PhoneKey.LoadOrCreate(PhoneKey.File); };
-            web.Router.SetPhoneKey(PhoneKey.Load(PhoneKey.File));
-            if (web.Running) return "phone web already running: " + web.Url;
-            string err;
-            if (!web.Start(out err)) return "phone web failed: " + err;
-            return web.LocalhostOnly ? "phone web started (localhost only: [F] fix firewall/ACL)" : "phone web started on " + web.Host + ":" + web.Port + "  [P] QR";
-        }
-        static string FixFirewallAndAcl()
-        {
-            var before = WebNetSetup.Check(webPort);
-            if (before.OkForLan)
-            {
-                if (web != null) web.SetNetStatus(before);
-                return "LAN access already OK: " + before.Summary;
-            }
-            WebNetStatus after;
-            string summary;
-            bool ok = WebNetSetup.AddAndVerify(webPort, Script, out after, out summary);
-            if (web != null)
-            {
-                web.SetNetStatus(after);
-                if (ok && web.LocalhostOnly)
-                {
-                    StopWeb();
-                    StartWeb();
-                }
-            }
-            return summary;
-        }
-        static void StopWeb()
-        {
-            if (web != null) { web.Stop(); web = null; }
-        }
-        static string TestLock()
-        {
-            if (roomProbe != null && roomProbe.Locked) return "room check is running: [M] then Esc stops it";
-            if (speakerTest != null && speakerTest.Locked) return "speaker test is running: [T] then Esc stops it";
-            if (abTest != null && abTest.Locked) return "blind A/B test is running: Esc stops it";
-            return "";
-        }
-        static string TvId() { var c = latestCtx; return c != null && c.Au != null && c.Au.Target != null && c.Au.Target.Active ? c.Au.Target.Id : null; }
-        static bool SetModeSync(string mode)
-        {
-            try
-            {
-                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" " + mode + " -Quiet")
-                { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
-                using (var p = Process.Start(psi))
-                {
-                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return false; }
-                    keeper.Soon();
-                    return p.ExitCode == 0;
-                }
-            }
-            catch { return false; }
-        }
-        static void QueueSpkEvent(string text, Col c)
-        {
-            lock (spkEvGate) spkEvents.Add(Tuple.Create(text, c));
-        }
-
-        static double dgCpu = -1, dgAt; static string dgText = "-"; static DateTime dgNext = DateTime.MinValue;
-        static string Audiodg()
-        {
-            if (DateTime.Now < dgNext) return dgText;
-            dgNext = DateTime.Now.AddSeconds(1);
-            var ps = Process.GetProcessesByName("audiodg");
-            if (ps.Length == 0) { dgCpu = -1; return dgText = "asleep"; }
-            try
-            {
-                double cpu = ps.Sum(p => p.TotalProcessorTime.TotalSeconds), t = Audio.GetTickCount64() / 1000.0;
-                dgText = dgCpu >= 0 ? string.Format(CultureInfo.InvariantCulture, "{0:0.0}%", 100.0 * (cpu - dgCpu) / Math.Max(0.2, t - dgAt) / Environment.ProcessorCount) : "...";
-                dgCpu = cpu; dgAt = t;
-            }
-            catch { dgText = "running"; }
-            foreach (var p in ps) p.Dispose();
-            return dgText;
-        }
-
-        static readonly KeeperInfo keeper = new KeeperInfo();
-        static readonly string TvFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"TvScenes\tv.txt");
-        static string device, eq;
-        static Ctx Gather()
-        {
-            var c = new Ctx { K = keeper, Version = Version, Audiodg = Audiodg(), Web = web != null ? web.Info() : null };
-            keeper.Poll();
-            c.Shm = ShmView.Read();
-            try { c.Au = Audio.Take(device); } catch { c.Au = null; }
-            c.Night = Tuning("Night"); c.Boost = Tuning("Boost");
-            c.Mode = ModeNow(eq); c.Layout = Conf("layout", "auto");
-            c.Suspended = Conf("suspended", "0") == "1";
-            try { c.TvAsleep = File.ReadAllText(TvFile).StartsWith("asleep"); } catch { }
-            try { c.Update = UpdateInfo.Parse(File.ReadAllText(Path.Combine(Root, @"update\state.txt"))); } catch { }
-            c.AiInstalled = File.Exists(Path.Combine(Data, @"venv\Scripts\pythonw.exe"));
-            try { c.Installed = File.ReadAllText(Path.Combine(Data, "version.txt")).Trim(); } catch { }
-            if (c.Version.Length == 0) c.Version = c.Installed;      // started from the desktop shortcut
-            return c;
-        }
-
-        static int Once()
-        {
-            keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
-            var t0 = DateTime.Now;
-            while ((DateTime.Now - t0).TotalSeconds < 5 && (!keeper.HookKnown || keeper.Looks < 2)) { keeper.Poll(); Audiodg(); Thread.Sleep(100); }
-            Thread.Sleep(300);
-            var dash = new Dashboard();
-            Screen.Plain(dash.Build(Gather(), "", 104, 5), 104, !Console.IsOutputRedirected, false);
-            return 0;
-        }
-
-        // ---- actions: mode and layout go through Roomfill.ps1 (one source of truth), the rest is done here
-        static Process job; static string jobWhat;
-        static void RunScript(string cmd, ref string msg)
-        {
-            if (job != null) { msg = "busy: " + jobWhat; return; }
-            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" " + cmd + " -Quiet")
-            { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
-            try { job = Process.Start(psi); jobWhat = cmd; msg = "working: " + cmd + " ..."; }
-            catch (Exception e) { msg = "failed: " + e.Message; }
-        }
-        static string JobDone()
-        {
-            if (job == null || !job.HasExited) return null;
-            string o = job.StandardOutput.ReadToEnd(), e = job.StandardError.ReadToEnd();
-            int code = job.ExitCode; job.Dispose(); job = null;
-            string last = (o + "\n" + e).Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).LastOrDefault() ?? "";
-            keeper.Soon();
-            return code == 0 ? (last.Length > 0 ? last : jobWhat + ": done") : "failed: " + last;
-        }
-
-        delegate bool CtrlHandler(int ev);
-        static CtrlHandler onClose;                     // kept here so it isn't collected
-        [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(CtrlHandler h, bool add);
-
-        /// <summary>Draws the frame with the button under the pointer lit. top: the buffer row of its first line.</summary>
-        static Hit Draw(List<List<Seg>> frame, int W, bool vt, List<Hit> hits, ConsoleInput input, out int top)
-        {
-            top = 0; if (vt) try { top = drawnTop >= 0 ? drawnTop : Console.WindowTop; } catch { }
-            Hit h = Hits.At(hits, input.X, input.Y - top); var f = Hits.Light(frame, h);
-            if (vt) Screen.Vt(f, W); else Screen.Plain(f, W, true, true);
-            if (vt) try { top = drawnTop = Console.CursorTop - frame.Count; } catch { }       // where it really went: a small window scrolls
-            return h;
-        }
-        static int drawnTop = -1;
-
-        static DateTime Built(string exe) { try { var i = new FileInfo(exe); return i.Exists && i.Length > 0 ? i.LastWriteTimeUtc : DateTime.MinValue; } catch { return DateTime.MinValue; } }
-
-        /// <summary>repair, suspend, resume and update change scheduled tasks, so Windows asks for an administrator.</summary>
-        static string Elevated(string cmd, string what)
-        {
-            try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + Script + "\" " + cmd) { UseShellExecute = true, Verb = "runas" }); return what + " started in an admin window"; }
-            catch (Exception e) { return what + " not started: " + e.Message; }
-        }
-
-        static int Live()
-        {
-            keeper.Exe = Path.Combine(Root, "RoomfillKeeper.exe"); device = Conf("device", ""); eq = EqDir();
-            bool vt = Audio.EnableVt();
-            int oldInput = Audio.StopSelecting();
-            try { Console.Title = "Roomfill"; } catch { }
-            try
-            {
-                int ww = Math.Min(108, Console.LargestWindowWidth), wh = Math.Min(47, Console.LargestWindowHeight);
-                if (Console.WindowWidth < ww || Console.WindowHeight < wh)
-                {
-                    Console.SetBufferSize(Math.Max(Console.BufferWidth, ww), Math.Max(Console.BufferHeight, wh));
-                    Console.SetWindowSize(Math.Max(Console.WindowWidth, ww), Math.Max(Console.WindowHeight, wh));
-                }
-            }
-            catch { }
-            Console.CursorVisible = false; Console.Clear();
-            var dash = new Dashboard();
-            string msg = ""; DateTime msgUntil = DateTime.MinValue; int lastW = -1;
-            string naming = null; int namingId = 0;
-            bool qrView = false, testView = false, roomView = false, dlgView = false, abView = false, pickingWrong = false;
-            var tap = new DialogueTap(); var input = new ConsoleInput(); bool restart = false; DateTime seen = DateTime.MinValue;
-            string self = System.Reflection.Assembly.GetExecutingAssembly().Location; DateTime built = Built(self), look = DateTime.MinValue;
-            int pickIdx = 0;
-            string lastSpkKey = "";
-            speakerTest = new SpeakerTestController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data);
-            roomProbe = new RoomProbeController(delegate { return latestCtx; }, SetModeSync, QueueSpkEvent, new WaveOutPlayer(TvId), Data, delegate { return RoomTxtStore.PathFor(eq); });
-            roomProbe.Load();
-            speakerTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : roomProbe.Locked ? "room check is running" : abTest.Locked ? "blind A/B test is running" : ""; };
-            roomProbe.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : abTest.Locked ? "blind A/B test is running" : ""; };
-            string incPath = eq == null ? "" : Path.Combine(eq, @"config\roomfill.txt");
-            if (eq != null && AbFiles.Recover(incPath, Data)) dash.AddEvent("blind A/B was cut off last time: your mode is restored", Col.Yellow);
-            abTest = new AbTestController(delegate { return latestCtx; }, ShmView.Read, SetModeSync, QueueSpkEvent, delegate { if (eq == null) throw new InvalidOperationException("Equalizer APO is not installed"); return new AbFiles(incPath, Data); }, Data);
-            abTest.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : speakerTest.Locked ? "speaker test is running" : roomProbe.Locked ? "room check is running" : ""; };
-            onClose = delegate(int ev) { speakerTest.AbortAndWait(); roomProbe.AbortAndWait(); abTest.AbortAndWait(); return false; };      // the window's X button: put the mode back first
-            SetConsoleCtrlHandler(onClose, true);
-            var clock = Stopwatch.StartNew(); int frames = 0;
-            if (webPort == 47621) { int cp; if (int.TryParse(Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
-            if (forceWeb || string.Equals(Setting("companion", PhoneKey.Load(PhoneKey.File) != null ? "on" : "off"), "on", StringComparison.OrdinalIgnoreCase))
-            {
-                msg = StartWeb();
-                msgUntil = DateTime.Now.AddSeconds(6);
-            }
-            try
-            {
-                while (true)
-                {
-                    int W = 100; try { W = Math.Max(80, Math.Min(118, Console.WindowWidth - 1)); } catch { }
-                    if (DateTime.Now > look)
-                    {
-                        // an update or repair put a new dashboard in this one's place: carry on as that one
-                        look = DateTime.Now.AddSeconds(3); DateTime b = Built(self);
-                        if (b != DateTime.MinValue && b == seen && b != built && job == null && TestLock().Length == 0) { restart = true; if (web != null && web.Running) forceWeb = true; return 0; }
-                        seen = b;
-                    }
-                    if (W != lastW) { drawnTop = -1; Console.Clear(); lastW = W; }
-                    int maxEv = 5; try { maxEv = Math.Max(0, Math.Min(5, Console.WindowHeight - (web != null && web.Running ? 45 : 44))); } catch { }
-                    string done = JobDone(); if (done != null) { msg = done; msgUntil = DateTime.Now.AddSeconds(6); }
-                    if (job == null && DateTime.Now > msgUntil) msg = "";
-                    var c = Gather();
-                    latestCtx = c;
-                    maxEv = Math.Max(0, maxEv - (c.Night > 0 ? 1 : 0) - (c.Boost > 0 ? 1 : 0));
-                    lock (spkEvGate)
-                    {
-                        foreach (var se in spkEvents) dash.AddEvent(se.Item1, se.Item2);
-                        spkEvents.Clear();
-                    }
-                    var spkSnap = speakerTest.Snapshot();
-                    var roomSnap = roomProbe.Snapshot();
-                    c.Seat = roomSnap.InUse != null ? roomSnap.InUse.Name : roomSnap.ActiveSeat < 0 ? "own" : "";
-                    var abSnap = abTest.Snapshot();
-                    if (abSnap.Active && !abView) { abView = true; testView = roomView = dlgView = false; tap.Stop(); Console.Clear(); }   // the main screen would give the mode away
-                    string spkKey = spkSnap.Phase + ":" + spkSnap.Index;
-                    if (spkKey != lastSpkKey) { pickingWrong = false; pickIdx = 0; lastSpkKey = spkKey; }
-                    if (web != null && web.Running)
-                    {
-                        Tuple<string, Col> ev;
-                        while ((ev = web.Router.DequeueEvent()) != null) dash.AddEvent(ev.Item1, ev.Item2);
-                        Tuple<string, string> cmd;
-                        while ((cmd = web.Router.DequeueCommand()) != null)
-                        {
-                            msgUntil = DateTime.Now.AddSeconds(6);
-                            string heldCmd = c.Suspended && cmd.Item1 != "output_tv" ? "phone: Roomfill is suspended" : TestLock();
-                            if (heldCmd.Length > 0) { msg = heldCmd; continue; }
-                            switch (cmd.Item1)
-                            {
-                                case "ai": if (c.AiInstalled) RunScript("ai", ref msg); else msg = "phone: AI not installed"; break;
-                                case "dsp": RunScript("dsp", ref msg); break;
-                                case "off": RunScript("off", ref msg); break;
-                                case "toggle": RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
-                                case "night_on": RunScript("night on", ref msg); break;
-                                case "night_off": RunScript("night off", ref msg); break;
-                                case "boost_off": RunScript("boost 0", ref msg); break;
-                                case "boost_low": RunScript("boost 3", ref msg); break;
-                                case "boost_high": RunScript("boost 6", ref msg); break;
-                                case "surround": RunScript("surround", ref msg); break;
-                                case "stereo": RunScript("stereo", ref msg); break;
-                                case "output_tv":
-                                    if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "phone: TV is off";
-                                    else { int hr = Audio.SetDefault(c.Au.Target.Id); msg = hr == 0 ? "phone: Windows output -> " + c.Au.Target.Name : "could not switch (0x" + hr.ToString("X8") + ")"; }
-                                    break;
-                            }
-                        }
-                        bool tgtAct = c.Au != null && c.Au.Target != null && c.Au.Target.Active;
-                        web.Router.UpdateState(abSnap.Active ? Json.BuildState(AbJson.Hide(c), AbJson.HiddenDiag(), dash.Events, c.Web, spkSnap, roomSnap, true)
-                                                             : Json.BuildState(c, Dashboard.Diagnose(c), dash.Events, c.Web, spkSnap, roomSnap, false), c.Mode, c.AiInstalled, tgtAct);
-                    }
-                    string showMsg = (!testView && !roomView && !qrView && spkSnap.Active && string.IsNullOrEmpty(msg)) ? "speaker test running  [T] open"
-                                   : (!testView && !roomView && !qrView && roomSnap.Active && string.IsNullOrEmpty(msg)) ? "room probe running  [M] open"
-                                   : msg;
-                    bool webRunning = web != null && web.Running;
-                    var frame = qrView ? Dashboard.BuildQrModal(c.Web, showMsg, W)
-                              : testView ? Dashboard.BuildSpeakerTest(spkSnap, pickingWrong, pickIdx, webRunning, c.Version, showMsg, W)
-                              : roomView ? Dashboard.BuildRoomProbe(roomSnap, webRunning, c.Version, showMsg, W, naming)
-                              : abView ? AbView.Build(abSnap, showMsg, W)
-                              : dlgView ? DialogueView.Build(c, tap.Snapshot(DialogueView.Columns(W)), vt, showMsg, W)
-                              : dash.Build(c, showMsg, W, maxEv);
-                    frames++;
-                    var hits = Hits.Find(frame, W, testView && !qrView ? "C" : "");
-                    int top; Hit over = Draw(frame, W, vt, hits, input, out top);
-                    var until = DateTime.Now.AddMilliseconds(dlgView && !qrView ? 100 : 250);
-                    ConsoleKeyInfo? key = null;
-                    while (DateTime.Now < until)
-                    {
-                        if (!input.Read()) { Thread.Sleep(20); continue; }
-                        if (input.Key != null) { key = input.Key; break; }
-                        Hit now = Hits.At(hits, input.X, input.Y - top);
-                        if (input.Click && now != null) { key = now.Key; break; }
-                        if (now != over) over = Draw(frame, W, vt, hits, input, out top);
-                    }
-                    if (key == null) continue;
-                    char ch = char.ToLowerInvariant(key.Value.KeyChar);
-                    if (qrView)
-                    {
-                        if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 'p') { qrView = false; Console.Clear(); continue; }
-                        if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
-                        if (ch == 'x' && web != null && web.Router.Paired)
-                        {
-                            try { PhoneKey.Forget(PhoneKey.File); web.Router.SetPhoneKey(null); msg = "phones forgotten: scan the code to pair again"; } catch (Exception ex) { msg = "could not forget: " + ex.Message; }
-                            msgUntil = DateTime.Now.AddSeconds(8); continue;
-                        }
-                        if (ch == 'w') { StopWeb(); qrView = false; msg = "phone web stopped"; msgUntil = DateTime.Now.AddSeconds(6); Console.Clear(); }
-                        continue;
-                    }
-                    if (abView)
-                    {
-                        msgUntil = DateTime.Now.AddSeconds(6);
-                        string err = ""; int code; bool ok = true;
-                        if (ch == 'p')
-                        {
-                            if (web == null || !web.Running) msg = StartWeb();
-                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
-                            continue;
-                        }
-                        if (key.Value.Key == ConsoleKey.Escape) { if (abSnap.Active) { abTest.Stop("tui"); msg = "stopping..."; } else { abView = false; Console.Clear(); } continue; }
-                        if (!abSnap.Active)
-                        {
-                            if (ch == 'q') { abView = false; Console.Clear(); continue; }
-                            if (key.Value.Key == ConsoleKey.Enter) { ok = abTest.Start("tui", out err, out code); Console.Clear(); }
-                        }
-                        else if (ch == 'a' || key.Value.Key == ConsoleKey.LeftArrow) ok = abTest.Listen("A", "tui", out err, out code);
-                        else if (ch == 'b' || key.Value.Key == ConsoleKey.RightArrow) ok = abTest.Listen("B", "tui", out err, out code);
-                        else if (ch == '1' || ch == '2' || ch == '0') ok = abTest.Vote(ch == '1' ? "A" : ch == '2' ? "B" : "none", abSnap.Index, "tui", out err, out code);
-                        msg = ok ? "" : err;
-                        continue;
-                    }
-                    if (roomView)
-                    {
-                        msgUntil = DateTime.Now.AddSeconds(6);
-                        if (naming != null)
-                        {
-                            string err;
-                            if (key.Value.Key == ConsoleKey.Escape) naming = null;
-                            else if (key.Value.Key == ConsoleKey.Enter) { msg = roomProbe.RenameSeat(namingId, naming, out err) ? "seat renamed" : err; naming = null; }
-                            else if (key.Value.Key == ConsoleKey.Backspace) naming = naming.Substring(0, Math.Max(0, naming.Length - 1));
-                            else if (key.Value.KeyChar >= ' ' && naming.Length < 16) naming += key.Value.KeyChar;
-                            continue;
-                        }
-                        if (key.Value.Key == ConsoleKey.Escape)
-                        {
-                            if (roomSnap.Active) { roomProbe.Abort("tui"); msg = "room probe aborted"; }
-                            else { roomView = false; Console.Clear(); }
-                            continue;
-                        }
-                        if (ch == 'q' || ch == 'm') { if (!roomSnap.Active) { roomView = false; Console.Clear(); } continue; }
-                        if (ch == 'p')
-                        {
-                            if (web == null || !web.Running) msg = StartWeb();
-                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
-                            continue;
-                        }
-                        if (ch == 'f') { msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); continue; }
-                        if (roomSnap.Active) continue;
-                        if (ch == 'c') msg = roomProbe.NextSeat("dashboard");
-                        else if (ch >= '0' && ch <= '9')
-                        {
-                            string err; int code;
-                            msg = !roomProbe.UseSeat(ch - '0', "dashboard", out err, out code) ? err : ch == '0' ? "seat correction off" : "";
-                        }
-                        else if (ch == 'n' && roomSnap.InUse != null) { naming = roomSnap.InUse.Name; namingId = roomSnap.InUse.Id; }
-                        continue;
-                    }
-                    if (testView)
-                    {
-                        msgUntil = DateTime.Now.AddSeconds(6);
-                        if (spkSnap.Phase == "idle" || spkSnap.Phase == "error")
-                        {
-                            if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 't') { testView = false; Console.Clear(); continue; }
-                            if (key.Value.Key == ConsoleKey.Enter)
-                            {
-                                string err; int code;
-                                if (!speakerTest.Start("tui", out err, out code)) msg = "cannot start: " + err;
-                                else msg = "";
-                            }
-                            else if (ch == 'p')
-                            {
-                                if (web == null || !web.Running) msg = StartWeb();
-                                if (web != null && web.Running) { qrView = true; Console.Clear(); }
-                            }
-                            continue;
-                        }
-                        if (spkSnap.Phase == "starting")
-                        {
-                            if (key.Value.Key == ConsoleKey.Escape) { speakerTest.Abort("tui"); msg = "aborted"; }
-                            continue;
-                        }
-                        if (spkSnap.Phase == "playing" || spkSnap.Phase == "waiting")
-                        {
-                            if (pickingWrong)
-                            {
-                                var cands = Dashboard.PickCandidates(spkSnap);
-                                if (key.Value.Key == ConsoleKey.Escape || ch == 'x') { pickingWrong = false; continue; }
-                                if (key.Value.Key == ConsoleKey.LeftArrow || key.Value.Key == ConsoleKey.UpArrow) { pickIdx = (pickIdx - 1 + cands.Count) % Math.Max(1, cands.Count); continue; }
-                                if (key.Value.Key == ConsoleKey.RightArrow || key.Value.Key == ConsoleKey.DownArrow) { pickIdx = (pickIdx + 1) % Math.Max(1, cands.Count); continue; }
-                                if (ch >= '1' && ch <= '9')
-                                {
-                                    int di = ch - '1';
-                                    if (di >= 0 && di < cands.Count)
-                                    {
-                                        string err; int code;
-                                        if (!speakerTest.Answer("wrong", cands[di].Name, spkSnap.Index, "tui", out err, out code)) msg = err;
-                                        else { pickingWrong = false; msg = ""; }
-                                    }
-                                    continue;
-                                }
-                                if (key.Value.Key == ConsoleKey.Enter && cands.Count > 0)
-                                {
-                                    string err; int code;
-                                    if (!speakerTest.Answer("wrong", cands[pickIdx].Name, spkSnap.Index, "tui", out err, out code)) msg = err;
-                                    else { pickingWrong = false; msg = ""; }
-                                }
-                                continue;
-                            }
-                            if (key.Value.Key == ConsoleKey.Escape) { speakerTest.Abort("tui"); msg = "aborted"; continue; }
-                            if (key.Value.Key == ConsoleKey.Enter)
-                            {
-                                string err; int code;
-                                if (!speakerTest.Answer("ok", "", spkSnap.Index, "tui", out err, out code)) msg = err;
-                                else msg = "";
-                            }
-                            else if (ch == 'x') { pickingWrong = true; pickIdx = 0; }
-                            else if (ch == 's')
-                            {
-                                string err; int code;
-                                if (!speakerTest.Answer("silent", "", spkSnap.Index, "tui", out err, out code)) msg = err;
-                                else msg = "";
-                            }
-                            else if (ch == 'r')
-                            {
-                                string err; int code;
-                                if (!speakerTest.Repeat("tui", out err, out code)) msg = err;
-                                else msg = "repeating " + spkSnap.Current;
-                            }
-                            else if (ch == 'p')
-                            {
-                                if (web == null || !web.Running) msg = StartWeb();
-                                if (web != null && web.Running) { qrView = true; Console.Clear(); }
-                            }
-                            continue;
-                        }
-                        // done or aborted
-                        if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 't') { testView = false; Console.Clear(); continue; }
-                        if (ch == 'r' || key.Value.Key == ConsoleKey.Enter)
-                        {
-                            string err; int code;
-                            if (!speakerTest.Start("tui", out err, out code)) msg = "cannot start: " + err;
-                            else msg = "";
-                        }
-                        else if (ch == 'p')
-                        {
-                            if (web == null || !web.Running) msg = StartWeb();
-                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
-                        }
-                        continue;
-                    }
-                    if (dlgView)
-                    {
-                        if (key.Value.Key == ConsoleKey.Escape || ch == 'q' || ch == 'd') { dlgView = false; tap.Stop(); Console.Clear(); continue; }
-                        if (ch != 'a') continue;                          // [A] works as on the main screen, below
-                    }
-                    if (key.Value.Key == ConsoleKey.Escape || ch == 'q') return 0;
-                    msgUntil = DateTime.Now.AddSeconds(6);
-                    if ("12 alorcnvsu".IndexOf(ch) >= 0)
-                    {
-                        if (c.Suspended && "12 alnv".IndexOf(ch) >= 0) { msg = "Roomfill is suspended: [R] resume"; continue; }
-                        string held = TestLock();
-                        if (held.Length > 0) { msg = held; continue; }
-                    }
-                    switch (ch)
-                    {
-                        case '1': if (c.Mode == "off") RunScript(c.AiInstalled ? "ai" : "dsp", ref msg); else msg = "already upmixing"; break;
-                        case '2': if (c.Mode != "off") RunScript("off", ref msg); else msg = "already original stereo"; break;
-                        case ' ': RunScript(c.Mode == "off" ? (c.AiInstalled ? "ai" : "dsp") : "off", ref msg); break;
-                        case 'a': if (!c.AiInstalled) msg = "the AI is not installed"; else RunScript(c.Mode == "ai" ? "dsp" : "ai", ref msg); break;
-                        case 'n': RunScript(c.Night > 0 ? "night off" : "night on", ref msg); break;
-                        case 'v': RunScript(NextBoost(c.Boost), ref msg); break;
-                        case 't': testView = true; pickingWrong = false; pickIdx = 0; Console.Clear(); break;
-                        case 'd': dlgView = true; tap.Start(); Console.Clear(); break;
-                        case 'b': abView = true; Console.Clear(); break;
-                        case 'm': roomView = true; Console.Clear(); break;
-                        case 'c': msg = roomProbe.NextSeat("dashboard"); break;
-                        case 'f': msg = FixFirewallAndAcl(); msgUntil = DateTime.Now.AddSeconds(8); break;
-                        case 'l': RunScript(c.Layout == "stereo" ? "surround" : "stereo", ref msg); break;
-                        case 'o':
-                            if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) msg = "the TV is off: nothing to switch to";
-                            else { int hr = Audio.SetDefault(c.Au.Target.Id); msg = hr == 0 ? "Windows output -> " + c.Au.Target.Name : "could not switch (0x" + hr.ToString("X8") + ")"; }
-                            break;
-                        case 'w':
-                            if (web != null && web.Running) { StopWeb(); msg = "phone web stopped"; }
-                            else msg = StartWeb();
-                            break;
-                        case 'p':
-                            if (web == null || !web.Running) msg = StartWeb();
-                            if (web != null && web.Running) { qrView = true; Console.Clear(); }
-                            break;
-                        case 'e': try { Process.Start("notepad.exe", "\"" + Path.Combine(Data, "tuning.txt") + "\""); msg = "tuning.txt opened: changes apply on the next mode switch"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
-                        case 'g': try { Process.Start("explorer.exe", "\"" + Path.Combine(Data, "logs") + "\""); msg = "log folder opened"; } catch (Exception e) { msg = "failed: " + e.Message; } break;
-                        case 'r':
-                            msg = c.Suspended ? Elevated("resume", "resume") : Elevated("repair", "repair");
-                            break;
-                        case 's': msg = c.Suspended ? "already suspended: [R] resume" : Elevated("suspend", "suspend"); break;
-                        case 'u': msg = c.Update.Ready ? Elevated("update -Now", "update") : "no update waiting"; break;
-                    }
-                }
-            }
-            finally
-            {
-                tap.Dispose();
-                abTest.AbortAndWait();
-                if (roomProbe != null) roomProbe.AbortAndWait();
-                if (speakerTest != null) speakerTest.AbortAndWait();
-                StopWeb();
-                Console.CursorVisible = true; Audio.RestoreInput(oldInput);
-                if (vt) Console.Out.Write("\x1b[0m");
-                if (restart)
-                {
-                    Console.Clear();
-                    try { Process.Start(new ProcessStartInfo(self, "--script \"" + Script + "\"" + (forceWeb ? " --companion" : "")) { UseShellExecute = false }); }
-                    catch (Exception e) { Console.WriteLine("Roomfill was updated; please open it again (" + e.Message + ")"); }
-                }
-                Console.WriteLine();
-                if (stats) Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "dashboard: {0} frames in {1:0.0} s, CPU {2:0.00} s ({3:0.0}% of one core)",
-                    frames, clock.Elapsed.TotalSeconds, Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds, 100 * Process.GetCurrentProcess().TotalProcessorTime.TotalSeconds / clock.Elapsed.TotalSeconds));
-            }
-        }
-    }
-
-    // ======================================================================== self-test: the diagnosis for situations that can't be staged on demand
-    public static class SelfTest
-    {
-        static ShmView Shm(int mode = 1, int side = 1, string reason = "", int flags = 8 + 16 + 32)
-        {
-            var s = new ShmView { PluginFresh = true, SideFresh = true, TeleFresh = true, Rate = 48000, Mode = mode, Channels = 6, NnWeight = .97f, InferMs = 13.9f, LimiterDb = -0.2f,
-                SidePid = 1, MaskAge = 3, Hops = 360000, SideState = side, SceneId = 1, CpuOther = 22, Gpu = 30, OwnCpu = 7.5f, OwnMb = 310, Flags = flags, Vram = 1100, VramTot = 2048,
-                Temp = 41, Duty = 36, Reason = reason, Corr = .7f, CentreShare = .41f, RearShare = .16f, Dialogue = .62f, MixW = 1 };
-            s.Params = new float[] { 1, 1, .9f, .8f, .9f, 0, .5f, .5f, 0, 1, 0, 0 }; s.Score = new float[] { .71f, .12f, 0, .05f }; s.Applied = new float[] { .07f, -.18f, .07f };
-            s.InRms = new float[] { .1f, .09f }; s.InPeak = new float[] { .4f, .35f }; s.OutRms = new float[] { .05f, .05f, .1f, .01f, .03f, .03f, 0, 0 }; s.OutPeak = new float[] { .2f, .2f, .4f, .03f, .1f, .1f, 0, 0 };
-            return s;
-        }
-        static ShmView Extras(int mode, int side, float boost, float night) { var s = Shm(mode, side); s.Params[10] = boost; s.Params[11] = night; s.NightDb = -11.5f * night; return s; }
-        static Endpoint Ep(string id, string name, bool active = true) { return new Endpoint { Id = id, Name = name, Desc = name, FormFactor = 9, Active = active }; }
-        static readonly Endpoint Tv = Ep("tv", "INSIGNIA-TV (NVIDIA High Definition Audio)");
-        static Snap Au(Endpoint def, Endpoint tgt, params Session[] s) { var a = new Snap { Default = def, Target = tgt, TargetCount = 2, TargetPeaks = new float[] { .2f, .2f, .3f, 0, .1f, .1f } }; a.Sessions.AddRange(s); return a; }
-        static Session S(string p, bool active = true, bool onTarget = true, string dev = "INSIGNIA-TV") { return new Session { Process = p, Pid = p.Length, Active = active, Peak = .3f, Device = dev, OnTarget = onTarget }; }
-        static KeeperInfo K(string format = "5.1 (0x60F) 48000 Hz", bool present = true, bool hooked = true) { return new KeeperInfo { Format = format, Accepts = "5.1", Present = present, Hooked = hooked, HookKnown = true }; }
-
-        class Case { public bool Suspended, TvAsleep; public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
-
-        public static int Run()
-        {
-            var dead = Shm(); dead.SideFresh = false; dead.TeleFresh = false;
-            var hot = Shm(); hot.LimiterDb = -6.5f;
-            var cases = new List<Case> {
-                new Case { N = "TV off", K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^STOPPED", StageLabel = "TV / BAR", StageText = "off" },
-                new Case { N = "TV off, keeper dead", K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true, DownFor = 200 }, Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = @"^STOPPED .*unplugged\. *$", Note = "keeper is not running", StageLabel = "TV / BAR", StageText = "off" },
-                new Case { N = "keeper just stopped", K = new KeeperInfo { HookKnown = true, Hooked = true, Present = true, Format = "5.1 (0x60F) 48000 Hz", Down = true, DownFor = 20 }, Shm = Shm(3, 3), Au = Au(Tv, Tv), Head = "^READY", Note = "restarts it within a minute", StageLabel = "TV / BAR", StageText = "on" },
-                new Case { N = "suspended on purpose", Suspended = true, K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true, DownFor = 9999 }, Mode = "off", Au = Au(Tv, Tv, S("vlc")), Head = @"^SUSPENDED .*\[R\] resume$", StageLabel = "TV / BAR", StageText = "on" },
-                new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^PAUSED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not in use", Shows = @"PAUSED  \d" },
-                new Case { N = "headphones default, vlc still on the TV", K = K(), Shm = Shm(1, 1), Au = Au(Ep("bt", "Headphones"), Tv, S("vlc"), S("chrome", true, false, "Headphones")), Head = "^UPMIXING +stereo from vlc", Note = "chrome -> Headphones", StageLabel = "TV / BAR", StageText = "not default" },
-                new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
-                new Case { N = "TV offers stereo only", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*stereo only", StageLabel = "WINDOWS MIX", StageText = "stereo" },
-                new Case { N = "TV asleep, link still there", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = @"^TV OFF .*wakes\.$", StageLabel = "WINDOWS MIX", StageText = "stereo" },
-                new Case { N = "TV asleep, vlc playing", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv, S("vlc")), Head = "^TV OFF .*vlc plays in stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
-                new Case { N = "TV asleep, output gone", TvAsleep = true, K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^TV OFF", StageLabel = "TV / BAR", StageText = "off" },
-                new Case { N = "TV asleep, surround still works", TvAsleep = true, K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "TV / BAR", StageText = "on" },
-                new Case { N = "TV asleep, layout set to stereo", TvAsleep = true, Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
-                new Case { N = "TV asleep, headphones", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Au = Au(Ep("bt", "Headphones"), Tv, S("chrome", true, false, "Headphones")), Head = "^PAUSED", StageLabel = "TV / BAR", StageText = "not in use" },
-                new Case { N = "TV asleep and not hooked", TvAsleep = true, K = K("stereo (0x3) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
-                new Case { N = "output not hooked", K = K("5.1 (0x60F) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
-                new Case { N = "original stereo mode", Mode = "off", K = K(), Au = Au(Tv, Tv, S("vlc")), Head = "^ORIGINAL", StageLabel = "ROOMFILL", StageText = "bypass" },
-                new Case { N = "exclusive / bitstream", K = K(), Au = Au(Tv, Tv, S("vlc")), Head = "^BYPASSED vlc", StageLabel = "ROOMFILL", StageText = "asleep" },
-                new Case { N = "real 5.1 playing", K = K(), Shm = Shm(2, 3), Au = Au(Tv, Tv, S("vlc")), Head = "^REAL SURROUND +vlc sends", StageLabel = "ROOMFILL", StageText = "pass-thru" },
-                new Case { N = "upmixing with AI", K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc"), S("chrome", false)), Head = "^UPMIXING +stereo from vlc -> 6 ch, AI steering", StageLabel = "AI ASSIST", StageText = "ACTIVE" },
-                new Case { N = "AI yielding to a game", K = K(), Shm = Shm(1, 2, "steam app 440", 8 + 16 + 32 + 2), Au = Au(Tv, Tv, S("hl2")), Head = "^UPMIXING .*AI is paused", Note = @"AI paused: PC busy \(steam app 440\)", StageLabel = "AI ASSIST", StageText = "YIELDING" },
-                new Case { N = "AI sidecar dead", K = K(), Shm = dead, Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING .*AI not running", Note = "sidecar is not running", StageLabel = "AI ASSIST", StageText = "down" },
-                new Case { N = "DSP mode", Mode = "dsp", K = K(), Shm = Shm(1, 3), Au = Au(Tv, Tv, S("vlc")), Head = @"plain DSP\.$", StageLabel = "AI ASSIST", StageText = "off" },
-                new Case { N = "idle", K = K(), Shm = Shm(3, 3), Au = Au(Tv, Tv), Head = "^READY", StageLabel = "ROOMFILL", StageText = "idle" },
-                new Case { N = "other output playing too", K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc"), S("discord", true, false, "Headset")), Head = "^UPMIXING", Note = "also playing on other outputs: discord -> Headset", StageLabel = "APPS", StageText = "1 playing" },
-                new Case { N = "limiter working hard", K = K(), Shm = hot, Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", Note = @"limiter working hard \(-6.5 dB\)", StageLabel = "ROOMFILL", StageText = "UPMIX" },
-                new Case { N = "no Core Audio data", K = K(), Shm = Shm(1, 1), Au = null, Head = "^UPMIXING +stereo -> 6 ch", StageLabel = "ROOMFILL", StageText = "UPMIX" },
-                new Case { N = "night mode and voices on", Night = 1, Boost = 1, K = K(), Shm = Extras(1, 1, 1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "ROOMFILL", StageText = "UPMIX", Shows = @"night mode .*holding back 11.5 dB[\s\S]*voices +\+6 dB over the rest *$" },
-                new Case { N = "night mode, real 5.1", Night = 1, Boost = .5, K = K(), Shm = Extras(2, 3, .5f, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^REAL SURROUND", StageLabel = "ROOMFILL", StageText = "pass-thru", Note = "night mode / voices are shaping it", Shows = @"voices +\+3 dB over the rest *$" },
-                new Case { N = "voices without the AI", Mode = "dsp", Boost = 1, K = K(), Shm = Extras(1, 3, 1, 0), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "AI ASSIST", StageText = "off", Shows = @"voices .*waits for the AI" },
-                new Case { N = "night mode, old plugin", Night = 1, K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "ROOMFILL", StageText = "UPMIX", Note = @"isn't using them.*\[R\]" },
-                new Case { N = "7.1 output", K = K("7.1 (0x63F) 48000 Hz"), Shm = ((Func<ShmView>)(() => { var s = Shm(1, 1); s.Channels = 8; return s; }))(), Au = Au(Tv, Tv, S("vlc")), Head = "-> 8 ch", StageLabel = "WINDOWS MIX", StageText = "7.1 48 kHz" },
-            };
-            int fail = 0;
-            foreach (var t in cases)
-            {
-                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Suspended = t.Suspended, TvAsleep = t.TvAsleep, Update = new UpdateInfo { State = "ready", Version = "10.20.30" }, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
-                var d = Dashboard.Diagnose(c);
-                bool ok = Regex.IsMatch(d.Head, t.Head);
-                var st = d.Stages.FirstOrDefault(s => s.Label == t.StageLabel);
-                ok &= st != null && st.Text == t.StageText;
-                if (t.Note != null) ok &= Regex.IsMatch(string.Join("\n", d.Notes.Select(n => n.T).ToArray()), t.Note);
-                int wide = -1;
-                try
-                {
-                    var fr = new Dashboard().Build(c, "", 104, 5); wide = fr.Count(l => Fb.Len(l) > 104);
-                    if (t.Shows != null) ok &= Regex.IsMatch(string.Join("\n", fr.Select(l => string.Concat(l.Select(g => g.T).ToArray())).ToArray()), t.Shows, RegexOptions.Multiline);
-                } catch (Exception e) { Console.WriteLine("      render error: " + e); }
-                ok &= wide == 0;
-                Console.WriteLine((ok ? "PASS  " : "FAIL  ") + t.N.PadRight(38) + d.Head);
-                if (!ok) { fail++; Console.WriteLine("      stage " + t.StageLabel + " = " + (st == null ? "?" : st.Text) + " (want " + t.StageText + "); notes: " + string.Join(" | ", d.Notes.Select(n => n.T).ToArray()) + "; lines over 104: " + wide); }
-            }
-            // every combination of states must give a headline and a frame that fits
-            int combos = 0, broken = 0; string firstBroken = "";
-            var bt = Ep("bt", "Headphones (a very long Bluetooth name that goes on and on Stereo)"); var off = Ep("tv", "INSIGNIA-TV", false);
-            var snaps = new Snap[] { null, new Snap(), Au(null, null), Au(null, off), Au(bt, null), Au(bt, off, S("chrome", true, false, "Headphones")), Au(bt, Tv), Au(bt, Tv, S("vlc")), Au(Tv, Tv), Au(Tv, Tv, S("vlc"), S("a process with a really long name.exe"), S("discord", true, false, "Headset")) };
-            var oddShm = Shm(1, 1); oddShm.Rate = 96000; oddShm.InferMs = float.NaN; oddShm.LimiterDb = float.NegativeInfinity; oddShm.Dialogue = float.NaN; oddShm.Corr = float.NaN; oddShm.CentreShare = float.PositiveInfinity; oddShm.SceneId = 99; oddShm.Channels = 0; oddShm.Reason = "";
-            foreach (string mo in new[] { "off", "dsp", "ai", "matrix", "weird" }) foreach (string la in new[] { "auto", "stereo", "" })
-                foreach (var ki in new[] { new KeeperInfo(), K(), K("", false), K("stereo (0x3) 48000 Hz"), K("5.1 (0x60F) 48000 Hz", true, false), K("?") })
-                    foreach (var sn in snaps) foreach (var sh in new[] { null, Shm(0, 0), Shm(1, 1), Shm(1, 2), Shm(2, 3), Shm(3, 3), Shm(4, 0), Shm(77, 77), dead, oddShm })
-                    {
-                        combos++;
-                        try
-                        {
-                            var x = new Ctx { Shm = sh, Au = sn, K = ki, Mode = mo, Layout = la, Version = "test", Installed = "", AiInstalled = combos % 2 == 0, Night = combos % 3 == 0 ? 1 : 0, Boost = combos % 5 == 0 ? .5 : 0, TvAsleep = combos % 11 < 4 };
-                            var dg = Dashboard.Diagnose(x); var fr = new Dashboard().Build(x, "", combos % 7 == 0 ? 80 : 104, 5);
-                            string js = Json.BuildState(x, dg, new List<Tuple<string, string, Col>>(), null, null, null, false);
-                            int wmax = fr.Max(l => Fb.Len(l)), wlim = combos % 7 == 0 ? 80 : 104;
-                            if (dg.Head.Length < 5 || (wmax > wlim && wlim == 104) || Regex.IsMatch(js, @"[:,\[]-?(NaN|Infinity)")) { broken++; if (firstBroken.Length == 0) firstBroken = "width " + wmax + "/" + wlim + ", json " + (Regex.IsMatch(js, @"[:,\[]-?(NaN|Infinity)")) + ", mode " + mo + ": " + dg.Head; }
-                        }
-                        catch (Exception e) { broken++; if (firstBroken.Length == 0) firstBroken = e.ToString(); }
-                    }
-            Console.WriteLine((broken == 0 ? "PASS  " : "FAIL  ") + combos + " state combinations draw and export cleanly" + (broken == 0 ? "" : ": " + broken + " don't, first: " + firstBroken)); if (broken > 0) fail++;
-            var cc = new Ctx { Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), K = K(), Mode = "ai", Version = "test", AiInstalled = true };
-            var dash = new Dashboard(); var sw = Stopwatch.StartNew();
-            for (int i = 0; i < 200; i++) dash.Build(cc, "", 104, 5);
-            Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "frame build: {0:0.00} ms", sw.Elapsed.TotalMilliseconds / 200));
-            const string tun = "# Night 1\r\nBoost 0.5\r\ncompanion = on\r\nNight 1\r\n";
-            bool tk = Program.TuningValue(tun, "Night") == 1 && Program.TuningValue(tun, "Boost") == .5 && Program.TuningValue("Center 0.9", "Night") == 0 && Program.TuningValue("Night 7", "Night") == 1
-                && Program.NextBoost(0) == "boost 3" && Program.NextBoost(.5) == "boost 6" && Program.NextBoost(1) == "boost 0";
-            Console.WriteLine((tk ? "PASS  " : "FAIL  ") + "night mode / voices are read from tuning.txt, [V] goes off, +3, +6"); if (!tk) fail++;
-            // companion rendering width checks
-            var wi = new WebInfo { Running = true, Host = "10.0.0.15", Port = 47621, Url = "http://10.0.0.15:47621/?t=0123456789abcdef0123456789abcdef", ConnectedPhones = 1, LastSeenSec = 2, PublicNetwork = true, Paired = true };
-            cc.Web = wi;
-            int wDash = new Dashboard().Build(cc, "", 104, 5).Count(l => Fb.Len(l) > 104);
-            int wQr = Dashboard.BuildQrModal(wi, "", 104).Count(l => Fb.Len(l) > 104);
-            bool qe = Audio.NoSelect(0x1F7) == 0x1B7 && Audio.NoSelect(0) == 0x90 && Audio.NoSelect(0x1B7) == 0x1B7;
-            Console.WriteLine((qe ? "PASS  " : "FAIL  ") + "a click in the window can't freeze it (quick edit off)"); if (!qe) fail++;
-            Console.WriteLine((wDash == 0 ? "PASS  " : "FAIL  ") + "companion line fits 104 cols");
-            Console.WriteLine((wQr == 0 ? "PASS  " : "FAIL  ") + "QR modal fits 104 cols");
-            if (wDash != 0) fail++;
-            if (wQr != 0) fail++;
-            // speaker test view width checks (idle, 5.1 playing, 7.1 picking, done)
-            var spIdle = new SpeakerTestSnapshot { Phase = "idle", LayoutCh = 6, PreflightOk = true, Channels = TestSignal.OrderFor(6).ToList() };
-            var spPlay = new SpeakerTestSnapshot { Phase = "playing", Playing = true, LayoutCh = 6, Index = 1, Total = 6, Current = "C", CurrentLabel = "Center", Channels = TestSignal.OrderFor(6).ToList(), Results = new List<SpeakerAnswer> { new SpeakerAnswer { Expected = "FL", Result = "ok", By = "tui", At = "12:00:00" } } };
-            var sp71 = new SpeakerTestSnapshot { Phase = "waiting", LayoutCh = 8, Index = 4, Total = 8, Current = "BR", CurrentLabel = "Back Right", Channels = TestSignal.OrderFor(8).ToList() };
-            var spDone = new SpeakerTestSnapshot { Phase = "done", LayoutCh = 6, PrevMode = "ai", ModeRestored = true, Summary = "speaker test: 4/6 ok, SL heard at SR, SR heard at SL", ReportPath = @"C:\ProgramData\Roomfill\speaker-test-20261221-120000.txt", Channels = TestSignal.OrderFor(6).ToList(), Results = new List<SpeakerAnswer> { new SpeakerAnswer { Expected = "SL", Result = "wrong", HeardAt = "SR", By = "phone", At = "12:00:05" } }, Fixes = new List<string> { "swap detected (SL/SR): check the soundbar's rear pairing / L-R placement and Windows speaker layout (0x60F vs 0x3F)." } };
-            int wSpk = Dashboard.BuildSpeakerTest(spIdle, false, 0, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
-                     + Dashboard.BuildSpeakerTest(spPlay, false, 0, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
-                     + Dashboard.BuildSpeakerTest(sp71, true, 2, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
-                     + Dashboard.BuildSpeakerTest(spDone, false, 0, true, "test", "", 104).Count(l => Fb.Len(l) > 104);
-            Console.WriteLine((wSpk == 0 ? "PASS  " : "FAIL  ") + "speaker test TUI views fit 104 cols");
-            if (wSpk != 0) fail++;
-            // room probe TUI view width checks
-            var rpIdle = new RoomProbeSnapshot { Phase = "idle", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true };
-            var rpPlay = new RoomProbeSnapshot { Phase = "playing", Playing = true, LayoutCh = 6, MaskHex = "0x60F", CurrentSeat = 1, ActiveChannel = "FR", ProgressPct = 42, PreflightOk = true };
-            var rpFix = new RoomAnalysis { Ok = true, Summary = "Uncorrected, the rears are 5.5 ms late and 9.3 dB quieter here.", Notes = new List<string> { "the rears stay 4 dB too quiet here: raise the rear level on the bar, then measure again." } };
-            foreach (var sp in TestSignal.OrderFor(8)) rpFix.Channels.Add(new RoomChannelSummary { Name = sp.Name, IsLfe = sp.Name == "LFE", DelayMs = 12.3, TrimDb = -10.4, SeatsValid = 1 });
-            var rpFix71 = new RoomAnalysis { Ok = true, LayoutCh = 8, Summary = "x", Channels = rpFix.Channels };
-            var rpRev = new RoomProbeSnapshot { Phase = "ready", LayoutCh = 6, MaskHex = "0x60F", PreflightOk = true, ActiveSeat = 1, Seats = new List<SavedSeat> { new SavedSeat { Id = 1, Name = "Sixteen letters!", Fix = rpFix }, new SavedSeat { Id = 2, Name = "Bed", Fix = new RoomAnalysis { Error = new string('x', 200) } } } };
-            var rpMap = Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Select(Fb.Text).ToList();
-            int mapTop = rpMap.FindIndex(l => l.Contains(" FL ")), mapW = rpMap[mapTop].TrimEnd().Length;
-            if (Enumerable.Range(mapTop, 10).All(k => rpMap[k].TrimEnd().Length == mapW) && rpMap.Count(l => l.Contains("-10.4 dB")) == 4 && rpMap.Count(l => l.Contains("+12.3 ms")) == 3 && rpMap.Any(l => l.Contains("Sixteen letters!") && l.Trim().Length == mapW - (rpMap[mapTop].Length - rpMap[mapTop].TrimStart().Length))) Console.WriteLine("PASS  room map: straight edges, every speaker's change shown"); else { Console.WriteLine("FAIL  room map: straight edges, every speaker's change shown"); fail++; }
-            rpRev.Seats[0].Fix = rpFix71; var rp71 = Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Select(Fb.Text).ToList(); rpRev.Seats[0].Fix = rpFix;
-            if (rp71.Any(l => l.IndexOf(" SL ") >= 0 && l.IndexOf(" SL ") < l.IndexOf("Sixteen") && l.IndexOf("Sixteen") < l.IndexOf(" SR ")) && rp71.Any(l => l.Contains(" BL "))) Console.WriteLine("PASS  room map: 7.1 has the seat between the sides"); else { Console.WriteLine("FAIL  room map: 7.1 has the seat between the sides"); fail++; }
-            int wRp = Dashboard.BuildRoomProbe(rpIdle, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
-                    + Dashboard.BuildRoomProbe(rpPlay, true, "test", "", 104).Count(l => Fb.Len(l) > 104)
-                    + Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104).Count(l => Fb.Len(l) > 104);
-            Console.WriteLine((wRp == 0 ? "PASS  " : "FAIL  ") + "room probe TUI views fit 104 cols");
-            if (wRp != 0) fail++;
-            fail += QrSelfTest.Run();
-            fail += SpeakerTestSelfTest.Run();
-            fail += RoomProbeSelfTest.Run();
-            fail += WebSelfTest.Run();
-            fail += DialogueSelfTest.Run();
-            fail += AbSelfTest.Run();
-            // every screen, at three widths: nothing too wide, and only characters the default console font has
-            var shown = new List<List<List<Seg>>>(); var glyphs = new HashSet<char>(); int abWide = 0;
-            Action<List<List<Seg>>> look = delegate(List<List<Seg>> fr) { foreach (var l in fr) foreach (var g in l) foreach (char x in g.T) if (x > 126) glyphs.Add(x); if (shown != null) shown.Add(fr); };
-            foreach (int w in new[] { 80, 104, 118 }) foreach (var s in AbSelfTest.Samples()) { var fr = AbView.Build(s, "", w); look(fr); if (w > 80) abWide += fr.Count(l => Fb.Len(l) > w); }
-            Console.WriteLine((abWide == 0 ? "PASS  " : "FAIL  ") + "blind A/B views fit"); if (abWide != 0) fail++;
-            foreach (var t in cases) for (int k = 0; k < 3; k++) look(dash.Build(new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, AiInstalled = true, Web = wi, Night = t.Night, Boost = t.Boost }, "", 104, 5));
-            look(Dashboard.BuildQrModal(wi, "", 104)); look(Dashboard.BuildSpeakerTest(spPlay, false, 0, true, "test", "", 104)); look(Dashboard.BuildSpeakerTest(sp71, true, 2, true, "test", "", 104)); look(Dashboard.BuildSpeakerTest(spDone, false, 0, true, "test", "", 104));
-            look(Dashboard.BuildRoomProbe(rpIdle, true, "test", "", 104)); look(Dashboard.BuildRoomProbe(rpPlay, true, "test", "", 104)); look(Dashboard.BuildRoomProbe(rpRev, true, "test", "", 104));
-            foreach (bool colour in new[] { true, false }) look(DialogueView.Build(cc, new DialogueSnapshot { Cols = 20, Db = new float[20, DialogueTap.Rows], Mask = new float[20, DialogueTap.Rows] }, colour, "", 104));
-            string odd = new string(glyphs.Where(x => Glyph.InConsolas.IndexOf(x) < 0).ToArray());
-            Console.WriteLine((odd.Length == 0 && glyphs.Count > 10 ? "PASS  " : "FAIL  ") + "all screens use characters Consolas has (" + glyphs.Count + " kinds)" + string.Concat(odd.Select(x => " U+" + ((int)x).ToString("X4")).ToArray()));
-            if (odd.Length != 0 || glyphs.Count <= 10) fail++;
-            fail += MouseSelfTest.Run(shown);
-            var ui = UpdateInfo.Parse("state=ready\r\nversion=1.2.3\r\n"); bool uk = ui.Ready && ui.Version == "1.2.3" && !UpdateInfo.Parse("").Ready && UpdateInfo.Parse(null).State == "" && UpdateInfo.Parse("state=failed\nversion=2").Text("1").T.Contains("1 kept");
-            Console.WriteLine((uk ? "PASS  " : "FAIL  ") + "update state is read"); if (!uk) fail++;
-            // dialogue view: what it says in each situation, and that it fits
-            var dlOff = Shm(1, 3); var dlDead = Shm(1, 1); dlDead.SideFresh = false;
-            var dlMask = new DialogueSnapshot { AnyMask = true };
-            foreach (var t in new[] {
-                new { N = "AI steering", Mode = "ai", Shm = Shm(1, 1), Want = "^AI ACTIVE" }, new { N = "AI off", Mode = "dsp", Shm = dlOff, Want = @"AI is off.*\[A\]" },
-                new { N = "AI yielding", Mode = "ai", Shm = Shm(1, 2, "steam app 440"), Want = @"^AI PAUSED.*steam app 440" }, new { N = "AI not running", Mode = "ai", Shm = dlDead, Want = "isn't running" },
-                new { N = "real 5.1", Mode = "ai", Shm = Shm(2, 3), Want = "^REAL SURROUND" }, new { N = "nothing playing", Mode = "ai", Shm = Shm(3, 3), Want = "^READY" },
-                new { N = "audio engine asleep", Mode = "ai", Shm = (ShmView)null, Want = "^READY" }, new { N = "original stereo", Mode = "off", Shm = Shm(0, 3), Want = "^ORIGINAL" } })
-            {
-                var dc = new Ctx { Shm = t.Shm, Au = Au(Tv, Tv), K = K(), Mode = t.Mode, Version = "test", AiInstalled = true };
-                string said = DialogueView.Status(dc, dlMask).T; int bad = 0;
-                foreach (int w in new[] { 80, 104, 118 }) foreach (bool colour in new[] { true, false })
-                {
-                    int n = DialogueView.Columns(w); var pic = new DialogueSnapshot { Cols = n, Db = new float[n, DialogueTap.Rows], Mask = new float[n, DialogueTap.Rows], AnyMask = true, Dropped = 12 };
-                    bad += DialogueView.Build(dc, pic, colour, "", w).Count(l => Fb.Len(l) > w);
-                }
-                bool ok = Regex.IsMatch(said, t.Want) && bad == 0;
-                Console.WriteLine((ok ? "PASS  " : "FAIL  ") + "dialogue view: " + t.N + "  " + said + (bad > 0 ? "  (" + bad + " lines too wide)" : ""));
-                if (!ok) fail++;
-            }
-            Console.WriteLine();
-            Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s)");
-            return fail;
-        }
     }
 }
 '@
-$QrCs = @'
+$DashSrc["Qr.cs"] = @'
 // Qr.cs: pure C# 5 QR code encoder (byte mode, EC level M, versions 1-6) with half-block terminal rendering.
 // Compiled together with Dash.cs and Web.cs by Roomfill.ps1 using stock .NET Framework csc.exe.
 using System;
@@ -4547,9 +3182,9 @@ namespace RoomfillDash
     }
 }
 '@
-$WebCs = @'
+$DashSrc["Web.cs"] = @'
 // Web.cs: optional LAN companion web server inside RoomfillDash.exe (R0).
-// Starts only while the dashboard is open and companion=on (or toggled with [W] / [P]).
+// Starts only while Roomfill's window or icon runs and companion=on (or toggled with [W] / [P]).
 // Pure C# 5 / .NET Framework 4; no external dependencies.
 using System;
 using System.Collections.Generic;
@@ -5186,7 +3821,7 @@ namespace RoomfillDash
                 {
                     Status = 403,
                     ContentType = path.StartsWith("/api/") ? "application/json; charset=utf-8" : "text/plain; charset=utf-8",
-                    Body = path.StartsWith("/api/") ? "{\"ok\":false,\"error\":\"forbidden\"}" : "Forbidden: open the URL shown in RoomfillDash ([P]).\n"
+                    Body = path.StartsWith("/api/") ? "{\"ok\":false,\"error\":\"forbidden\"}" : "Forbidden: open the URL shown on the Phone page of the Roomfill window.\n"
                 };
             }
 
@@ -5964,7 +4599,7 @@ namespace RoomfillDash
             "<div id='r-body'><div class='muted'>Loading room check state...</div></div>" +
             "<div id='r-msg' class='msg'></div></div>" +
             "</section>" +
-            "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>On the PC for now: press D in the Roomfill dashboard.</p></div></section>" +
+            "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>On the PC for now: the Dialogue page of the Roomfill window.</p></div></section>" +
             "</main><script>" +
             "var app=window.RoomfillApp||null,linkTok=(/[?&]t=([0-9a-f]+)/.exec(location.search)||[])[1]||'';" +
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +
@@ -6360,7 +4995,7 @@ namespace RoomfillDash
     }
 }
 '@
-$SpeakerTestCs = @'
+$DashSrc["SpeakerTest.cs"] = @'
 // SpeakerTest.cs: per-channel speaker test sequencer, pink noise generator, waveOut player,
 // preflight safety checks, and report analyzer (backlog R4).
 // Pure C# 5 / .NET Framework 4; pure ASCII; no external dependencies.
@@ -7785,7 +6420,7 @@ namespace RoomfillDash
     }
 }
 '@
-$RoomProbeCs = @'
+$DashSrc["RoomProbe.cs"] = @'
 // RoomProbe.cs: PC + phone sound probe / room check (backlog R1).
 // Generates sample-locked multi-channel log-sweep probe streams played via WaveOutPlayer,
 // receives raw 32-bit float WAV uploads from the phone mic, fits a linear clock model using
@@ -9787,6 +8422,9 @@ namespace RoomfillDash
 
     public static class RoomProbeSelfTest
     {
+        /// <summary>Reads a file that the controller may be writing at this moment, without getting in its way.</summary>
+        static string ReadShared(string path) { try { using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) using (var r = new StreamReader(f)) return r.ReadToEnd(); } catch (IOException) { return ""; } }
+
         public static int Run()
         {
             int fail = 0;
@@ -9996,19 +8634,19 @@ namespace RoomfillDash
                 var a1 = make(); a1.StartSeatPlay(1, true, "test", out er, out cde, "\u041a\u0440\u0435\u0441\u043b\u043e [1]\t"); until(a1, q => !q.Active); upload(a1, 1, 0.1f); until(a1, q => q.Phase == "ready" && File.Exists(Path.Combine(dir, "seats.txt")));
                 var s1 = a1.Snapshot();
                 Check("seats: measured, named and kept", s1.Seats.Count == 1 && s1.Seats[0].Name == "\u041a\u0440\u0435\u0441\u043b\u043e  1" && s1.Seats[0].Fix.Ok && s1.CurrentSeat == 2 && File.Exists(Path.Combine(dir, "seats.txt")) && s1.ActiveSeat == 0, ref fail);
-                Check("seats: used", a1.UseSeat(1, "test", out er, out cde) && a1.Snapshot().ActiveSeat == 1 && File.ReadAllText(rtx).Contains("Preamp: -6.0"), ref fail);
+                Check("seats: used", a1.UseSeat(1, "test", out er, out cde) && a1.Snapshot().ActiveSeat == 1 && ReadShared(rtx).Contains("Preamp: -6.0"), ref fail);
                 Check("seats: an unknown one is refused", !a1.UseSeat(4, "test", out er, out cde) && cde == 404, ref fail);
                 string first = s1.Seats[0].Wav; upload(a1, 1, 0f); until(a1, q => q.Error.Length > 0);
                 Check("seats: a failed repeat leaves the old one and its recording", a1.Snapshot().Error.Contains("earlier measurement stays") && a1.Snapshot().Seats[0].Wav == first && a1.Snapshot().Seats[0].Fix.Ok && File.Exists(first), ref fail);
                 a1.RenameSeat(1, "Wall", out er);
                 Check("seats: the switch goes round", a1.NextSeat("t").Contains("off") && a1.Snapshot().ActiveSeat == 0 && a1.NextSeat("t").Contains("Wall") && a1.Snapshot().ActiveSeat == 1, ref fail);
-                File.WriteAllText(rtx, File.ReadAllText(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
-                string sf = Path.Combine(dir, "seats.txt"), cur = "\t" + RoomProbeAnalyzer.Version + "\tFL,"; bool kept = File.ReadAllText(sf).Contains(cur);
+                File.WriteAllText(rtx, ReadShared(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
+                string sf = Path.Combine(dir, "seats.txt"), cur = "\t" + RoomProbeAnalyzer.Version + "\tFL,"; bool kept = ReadShared(sf).Contains(cur);
                 var a3 = make(); a3.Load(); Check("seats: a restart has them at once", kept && !a3.Snapshot().Learning && a3.Snapshot().Seats[0].Fix.Ok && a3.Snapshot().Seats[0].Fix.Summary == s1.Seats[0].Fix.Summary, ref fail);
-                until(a3, q => File.ReadAllText(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version)); File.WriteAllText(rtx, File.ReadAllText(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
-                File.WriteAllText(sf, File.ReadAllText(sf).Replace(cur, "\t1\tFL,"));
-                var a2 = make(); a2.Load(); Check("seats: an older analysis is learned anew", a2.Snapshot().Learning, ref fail); until(a2, q => !q.Learning && File.ReadAllText(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version));
-                Check("seats: ... from the recording, and renews the correction in use", File.ReadAllText(sf).Contains(cur) && a2.Snapshot().Seats.Count == 1 && a2.Snapshot().InUse != null && a2.Snapshot().InUse.Name == "Wall" && a2.Snapshot().Seats[0].Fix.Ok && File.ReadAllText(rtx).Contains("Preamp: -6.0"), ref fail);
+                until(a3, q => ReadShared(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version)); File.WriteAllText(rtx, ReadShared(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
+                File.WriteAllText(sf, ReadShared(sf).Replace(cur, "\t1\tFL,"));
+                var a2 = make(); a2.Load(); Check("seats: an older analysis is learned anew", a2.Snapshot().Learning, ref fail); until(a2, q => !q.Learning && ReadShared(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version));
+                Check("seats: ... from the recording, and renews the correction in use", ReadShared(sf).Contains(cur) && a2.Snapshot().Seats.Count == 1 && a2.Snapshot().InUse != null && a2.Snapshot().InUse.Name == "Wall" && a2.Snapshot().Seats[0].Fix.Ok && ReadShared(rtx).Contains("Preamp: -6.0"), ref fail);
                 var js = new StringBuilder(); RoomProbeJson.Seats(js, a2.Snapshot());
                 Check("seats: json for the switcher", js.ToString().Contains("\"activeSeat\":1") && js.ToString().Contains("\"name\":\"Wall\"") && js.ToString().Contains("\"fix\":{\"FL\":[-6"), ref fail);
                 Check("seats: removing the one in use turns it off, the recording stays", a2.RemoveSeat(1, "t", out er) && a2.Snapshot().ActiveSeat == 0 && a2.Snapshot().Seats.Count == 0 && File.Exists(first), ref fail);
@@ -10090,8 +8728,8 @@ namespace RoomfillDash
     }
 }
 '@
-$DialogueCs = @'
-// RoomfillDash, dialogue view ([D]): what the AI hears as speech, right now.
+$DashSrc["Dialogue.cs"] = @'
+// RoomfillDash, dialogue view: what the AI hears as speech, right now.
 // A scrolling spectrogram of the stereo input (mid = (L+R)/2) with the AI's dialogue mask as a tint.
 // Read-only, and it only costs anything while the view is open: DialogueTap runs a reader thread between
 // Start() and Stop(), pulling the plugin's shared-memory rings (shm_layout.h) into its own ~12 s history.
@@ -10363,8 +9001,7 @@ namespace RoomfillDash
     public static class DialogueView
     {
         public const float Range = 55;              // dB from full brightness to black
-        const int Left = 8;
-        public static int Columns(int W) { return Math.Max(20, Math.Min(DialogueTap.History / DialogueTap.PerCol - 3, W - Left - 2)); }
+        public const int Columns = DialogueTap.History / DialogueTap.PerCol - 3;
 
         /// <summary>Grey for sound the AI leaves alone, amber for what it takes as dialogue. Few steps, so runs stay long.</summary>
         public static int Rgb(float db, float mask, float top)
@@ -10385,7 +9022,7 @@ namespace RoomfillDash
             if (live && shm.Mode == 1)
             {
                 if (c.Mode != "ai") return new Seg("The AI is off, and there is nothing to draw without it.  [A] turn it on", Col.Yellow);
-                if (!shm.SideFresh) return new Seg("The AI isn't running, so nothing is tinted.  [Esc] then [R] repair", Col.Yellow);
+                if (!shm.SideFresh) return new Seg("The AI isn't running, so nothing is tinted.  [R] repair", Col.Yellow);
                 if (shm.SideState == 2) return new Seg("AI PAUSED: the PC is busy (" + shm.Reason + "). Nothing new is tinted until it resumes.", Col.Yellow);
                 if (shm.SideState == 1 && s.AnyMask) return new Seg("AI ACTIVE: amber is what it hears as dialogue and steers to the centre.", Col.Green);
                 return new Seg("The AI is starting...", Col.DarkGray);
@@ -10393,93 +9030,6 @@ namespace RoomfillDash
             return new Seg(Dashboard.Diagnose(c).Head, Col.Yellow);      // off, halted, silent, bypassed
         }
 
-        static string F(string fmt, params object[] a) { return string.Format(CultureInfo.InvariantCulture, fmt, a); }
-
-        public static List<List<Seg>> Build(Ctx c, DialogueSnapshot s, bool color, string msg, int W)
-        {
-            var f = new Fb();
-            string title = " DIALOGUE VIEW ";
-            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
-            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length)), Col.DarkGray); f.W(Glyph.TR, Col.DarkGray); f.NL();
-            var st = Status(c, s);
-            foreach (string ln in Dashboard.Wrap(st.T, W - 3, 0)) { f.W("  " + ln.TrimStart(), st.C); f.NL(); }
-            f.NL();
-
-            // the picture: two rows per line
-            int cols = s.Cols, lines = DialogueTap.Rows / 2;
-            var marks = new Dictionary<int, string>();
-            foreach (var m in new[] { new { Hz = 100.0, T = "100" }, new { Hz = 300.0, T = "300" }, new { Hz = 1000.0, T = "1k" }, new { Hz = 3000.0, T = "3k" }, new { Hz = 7200.0, T = "7k Hz" } })
-                marks[(int)(Math.Log(m.Hz / DialogueTap.LoHz) / Math.Log(DialogueTap.HiHz / DialogueTap.LoHz) * DialogueTap.Rows) / 2] = m.T;
-            for (int y = lines - 1; y >= 0; y--)
-            {
-                string t; if (!marks.TryGetValue(y, out t)) t = "";
-                f.W(t.PadLeft(Left - 2) + " ", Col.DarkGray); f.W(t.Length > 0 ? "\u2524" : Glyph.V, Col.DarkGray);
-                for (int x = 0; x < cols; )
-                {
-                    int x0 = x;
-                    if (color)
-                    {
-                        int up = Rgb(s.Db[x, 2 * y + 1], s.Mask[x, 2 * y + 1], s.Top), lo = Rgb(s.Db[x, 2 * y], s.Mask[x, 2 * y], s.Top);
-                        while (x < cols && Rgb(s.Db[x, 2 * y + 1], s.Mask[x, 2 * y + 1], s.Top) == up && Rgb(s.Db[x, 2 * y], s.Mask[x, 2 * y], s.Top) == lo) x++;
-                        f.Px(new string('\u2580', x - x0), up, lo);
-                    }
-                    else
-                    {
-                        bool amber; char ch = Shade(s, x, y, out amber); bool a2 = amber;
-                        while (x < cols && Shade(s, x, y, out a2) == ch && a2 == amber) x++;
-                        f.W(new string(ch, x - x0), amber ? Col.Yellow : Col.Gray);
-                    }
-                }
-                f.NL();
-            }
-            double sec = cols * DialogueTap.PerCol / 100.0;
-            f.W(new string(' ', Left - 1) + "\u2514", Col.DarkGray);
-            string l1 = F(" {0:0} s ago ", sec), mid = F(" {0:0} s ", sec / 2), r1 = " now ";
-            int g1 = Math.Max(1, cols / 2 - l1.Length - mid.Length / 2), g2 = Math.Max(1, cols - l1.Length - g1 - mid.Length - r1.Length);
-            f.W(l1 + Glyph.Rep(Glyph.H, g1) + mid + Glyph.Rep(Glyph.H, g2) + r1, Col.DarkGray); f.NL();
-            f.Pad(Left);
-            if (color)
-            {
-                f.W("other sound ", Col.DarkGray); foreach (float d in new[] { -44f, -30f, -15f, 0f }) f.Px("\u2588\u2588", Rgb(d, 0, 0), 0);
-                f.W("    dialogue ", Col.DarkGray); foreach (float d in new[] { -44f, -30f, -15f, 0f }) f.Px("\u2588\u2588", Rgb(d, 1, 0), 0);
-                f.W("    brighter = louder", Col.DarkGray);
-            }
-            else { f.W("other sound", Col.Gray); f.W("   dialogue", Col.Yellow); f.W("   denser = louder", Col.DarkGray); }
-            f.NL(); f.NL();
-
-            // numbers
-            var shm = c.Shm; bool live = shm != null && shm.PluginFresh && shm.Mode == 1;
-            bool ai = live && c.Mode == "ai" && shm.SideFresh && shm.SideState == 1;
-            Bar(f, "dialogue now", ai, live ? shm.Dialogue : 0, Col.Yellow); f.W("    ");
-            Bar(f, "centre share", live, live ? shm.CentreShare : 0, Col.Cyan); f.NL();
-            Bar(f, "AI in use", live, live ? shm.NnWeight : 0, Col.Green); f.W("    ");
-            f.W("scene        ", Col.DarkGray);
-            f.W(ai && shm.SceneId >= 1 && shm.SceneId <= 4 ? Dashboard.SceneNames[shm.SceneId - 1] : "-", Col.Magenta);
-            if (s.Dropped > 0) f.W("    " + s.Dropped + " frames missed", Col.DarkYellow);
-            f.NL();
-
-            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-            f.W(" "); f.W("[A]", Col.Cyan); f.W(" AI on/off   "); f.W("[Esc]/[D]/[Q]", Col.Cyan); f.W(" back"); f.NL();
-            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-            return f.Lines;
-        }
-
-        static void Bar(Fb f, string name, bool on, double x, Col col)
-        {
-            f.W("  " + name.PadRight(13), Col.DarkGray);
-            if (on) { Dashboard.Frac(f, x, 16, col); f.W(F(" {0,3:0}%", 100 * Math.Max(0, Math.Min(1, x))), Col.White); }
-            else f.W("-".PadRight(21), Col.DarkGray);
-        }
-
-        static char Shade(DialogueSnapshot s, int x, int y, out bool amber)
-        {
-            amber = false; float a = s.Db[x, 2 * y], b = s.Db[x, 2 * y + 1];
-            if (float.IsNaN(a) || float.IsNaN(b)) return ' ';
-            bool hi = b > a; float d = hi ? b : a, m = hi ? s.Mask[x, 2 * y + 1] : s.Mask[x, 2 * y];
-            int i = (int)Math.Max(0, Math.Min(4, Math.Floor((d - s.Top + Range) / Range * 5)));
-            amber = i > 0 && m >= 0.5f;
-            return " \u2591\u2592\u2593\u2588"[i];
-        }
     }
 
     // ======================================================================== self-test: synthetic rings with known tones and masks
@@ -10608,7 +9158,7 @@ namespace RoomfillDash
     }
 }
 '@
-$AbTestCs = @'
+$DashSrc["AbTest.cs"] = @'
 // RoomfillDash, blind A/B test ([B] and the phone's A/B tab): original stereo vs DSP upmix vs AI upmix,
 // loudness-matched, on whatever the owner is playing. Neither screen shows which mode is on until the test ends.
 //
@@ -11107,80 +9657,6 @@ namespace RoomfillDash
         public static Diag HiddenDiag() { return new Diag { Sev = "info", Head = "BLIND TEST running: which mode is playing stays hidden until it ends." }; }
     }
 
-    public static class AbView
-    {
-        static void Keys(Fb f, params string[] kv) { f.W(" "); for (int i = 0; i < kv.Length; i += 2) { f.W("[" + kv[i] + "]", Col.Cyan); f.W(" " + kv[i + 1] + "   "); } f.NL(); }
-        static void Para(Fb f, string t, Col c, int W) { foreach (string l in Dashboard.Wrap(t, W - 6, 0)) { f.W("  " + l.TrimStart(), c); f.NL(); } }
-
-        public static List<List<Seg>> Build(AbSnapshot s, string msg, int W)
-        {
-            var f = new Fb(); string title = " BLIND A/B TEST ";
-            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan); f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length)), Col.DarkGray); f.W(Glyph.TR, Col.DarkGray); f.NL(); f.NL();
-            if (s.Phase == "trial" && s.Active)
-            {
-                f.W("  Trial " + (s.Index + 1) + " of " + s.Total, Col.White); f.W("   on " + (s.App.Length > 0 ? s.App : "the current sound"), Col.DarkGray); f.NL();
-                f.W("  "); f.W(Glyph.Rep(Glyph.Full, 3 * s.Index), Col.Green); f.W(Glyph.Rep(Glyph.Light, 3 * (s.Total - s.Index)), Col.DarkGray); f.NL(); f.NL();
-                if (s.Note.Length > 0) { Para(f, s.Note, Col.Yellow, W); f.NL(); }
-                for (int row = 0; row < 3; row++)
-                {
-                    foreach (string x in new[] { "A", "B" })
-                    {
-                        bool on = s.Side == x, heard = x == "A" ? s.HeardA : s.HeardB;
-                        string t = row == 1 ? (on ? Glyph.Arrow + "  " + x + "  playing" : "   " + x + (heard ? "  heard" : "")) : "";
-                        f.W("    "); f.W("   " + t.PadRight(21), on ? Col.UpOn : heard ? Col.Gray : Col.DarkGray);
-                    }
-                    f.NL();
-                }
-                f.NL();
-                Para(f, s.HeardA && s.HeardB ? "Which sounds better to you? Switch as often as you like before you decide." : "Listen to both, then vote.", Col.White, W);
-                f.NL(); f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-                Keys(f, "A", "play A", "B", "play B"); Keys(f, "1", "prefer A", "2", "prefer B", "0", "no difference", "P", "phone", "Esc", "stop the test");
-            }
-            else if (s.Active)
-            {
-                Para(f, s.Phase == "matching" ? "Matching loudness on what is playing. Keep it playing; this takes about 20 seconds." : "Preparing: the sound will switch a few times.", Col.White, W); f.NL();
-                f.W("  "); Dashboard.Frac(f, s.MatchPct / 100, 40, Col.Cyan); f.NL(); f.NL();
-                f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL(); Keys(f, "P", "phone", "Esc", "stop");
-            }
-            else
-            {
-                if (s.Error.Length > 0) { Para(f, Glyph.Warn + " " + s.Error, Col.Yellow, W); f.NL(); }
-                if (s.Phase == "idle" || s.Reveal.Count == 0)
-                {
-                    Para(f, "Which do you really prefer: the original stereo, the upmix, or the upmix with AI? You play something; Roomfill makes them equally loud and swaps them behind A and B. You vote without knowing which is which.", Col.Gray, W); f.NL();
-                    Para(f, "9 short comparisons, about 5 minutes (8 without the AI). Vote here or on the phone.", Col.DarkGray, W); f.NL();
-                }
-                else
-                {
-                    f.W("  " + (s.Phase == "done" ? "Finished: " : "Stopped early: ") + s.Summary, Col.White); f.NL(); f.NL();
-                    Table(f, "THIS TEST", s.Results, W); Table(f, "ALL TESTS SO FAR", s.AllTime, W);
-                    f.W("  What A and B were:", Col.DarkGray); f.NL();
-                    int k = 0;
-                    foreach (var v in s.Reveal)
-                    {
-                        k++; f.W("  " + k.ToString().PadLeft(3) + "  ", Col.DarkGray);
-                        f.W(("A " + AbMath.Name(v.A)).PadRight(20), v.Pick == "A" ? Col.Green : Col.Gray); f.W(("B " + AbMath.Name(v.B)).PadRight(20), v.Pick == "B" ? Col.Green : Col.Gray);
-                        f.W(v.Valid ? v.Pick == "none" ? "no difference" : "you chose " + v.Pick : "not counted", Col.DarkGray); f.NL();
-                    }
-                    f.NL(); f.W("  votes: " + s.CsvPath, Col.DarkGray); f.NL(); f.NL();
-                }
-                if (s.PreflightOk) { f.W("  " + Glyph.On + " Ready: " + s.App + " is playing on the TV.", Col.Green); f.NL(); }
-                else foreach (string i in s.PreflightIssues) Para(f, Glyph.Warn + " " + i, Col.Yellow, W);
-                f.NL(); f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-                Keys(f, "Enter", s.Phase == "idle" ? "start" : "start again", "P", "phone", "Esc", "back");
-            }
-            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-            return f.Lines;
-        }
-        static void Table(Fb f, string head, List<AbPairResult> l, int W)
-        {
-            if (l.Count == 0) return;
-            f.W("  " + head, Col.Cyan); f.NL();
-            foreach (var r in l) { f.W("    " + AbMath.Describe(r).PadRight(54), Col.White); f.W(AbMath.Verdict(r), r.P < 0.05 ? Col.Green : Col.DarkGray); f.NL(); }
-            f.NL();
-        }
-    }
-
     // ======================================================================== self-test: a fake Roomfill with known gains
     public static class AbSelfTest
     {
@@ -11251,7 +9727,7 @@ namespace RoomfillDash
                         played &= Until(delegate { var q = r.T.Snapshot(); return x == "A" ? q.HeardA : q.HeardB; });
                         string m = r.Mode(); seen.Add(m); double net = (m == "ai" ? 3.0 : m == "dsp" ? 1.0 : 0) + r.Trim();
                         level &= Math.Abs(net) < 0.05 && r.Trim() <= 0;
-                        var sn = r.T.Snapshot(); string js = AbJson.ToJson(sn), scr = string.Concat(AbView.Build(sn, "", 104).SelectMany(l => l).Select(s => s.T).ToArray());
+                        var sn = r.T.Snapshot(); string js = AbJson.ToJson(sn), scr = sn.Note + sn.Error + sn.Summary;
                         blind &= sn.Reveal.Count == 0 && sn.Results.Count == 0 && !Regex.IsMatch(js + scr, "upmix|original stereo|\"dsp|\"ai\"|\"off\"|Preamp|trim", RegexOptions.IgnoreCase);
                     }
                     string other = r.Mode(); bool ai = false;
@@ -11265,7 +9741,7 @@ namespace RoomfillDash
                 var end = r.T.Snapshot();
                 Check(played && seen.Count == 3, "A and B really switch, all three modes come up");
                 Check(level, "every mode ends up equally loud (+3, +1, 0 dB in)");
-                Check(blind, "neither screen gives a mode away during the test");
+                Check(blind, "what the window and the phone are told gives no mode away during the test");
                 Check(end.Phase == "done" && end.Votes == 9 && end.Results.Count == 3 && end.Results.Where(x => x.X == "ai").All(x => x.XWins == 3 && x.YWins == 0) && end.Results.Single(x => x.X == "dsp").Same == 3, "results name the right winner", string.Join("; ", end.Results.Select(AbMath.Describe).ToArray()));
                 Check(r.Text() == Rig.Original && !File.Exists(r.F.Backup), "the original mode text is back, byte for byte");
                 Check(File.ReadAllLines(Path.Combine(r.Dir, "ab.csv")).Length == 10 && end.AllTime.Sum(x => x.XWins + x.YWins + x.Same) == 9, "ab.csv has 9 votes and feeds the all-time tally");
@@ -11354,161 +9830,2220 @@ namespace RoomfillDash
     }
 }
 '@
-$MouseCs = @'
-// Roomfill dashboard, mouse: every "[X] label" on the screen is a button. They are found in the finished frame, so a screen
-// gets them by naming its keys, which it does anyway. A click is turned into that key: there is one way to do each thing.
+$DashSrc["Engine.cs"] = @'
+// Roomfill's window, part 2: the engine. One background thread reads the machine, keeps the speaker test, room check,
+// blind A/B test and phone page going, and carries out commands. It never touches a window: it hands out State objects.
+// Mode and layout changes go through Roomfill.ps1 (one source of truth); the rest is done here.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using Microsoft.Win32;
 
 namespace RoomfillDash
 {
-    public class Hit { public int Row, X0, X1; public ConsoleKeyInfo Key; public string Text; }      // X1: first column after it
-
-    public static class Hits
+    /// <summary>One consistent picture of everything a window or the tray icon shows. Not changed once handed out.</summary>
+    public class State
     {
-        // "4:SL" is how the speaker test numbers its choices
-        static readonly Regex key = new Regex(@"\[(Space|Enter|Esc|[A-Z0-9])\]|(?<=\s)([1-9]):(?:FL|FR|C|LFE|SL|SR|BL|BR)(?=\s)");
+        public Ctx C = new Ctx(); public Diag D = new Diag();
+        public SpeakerTestSnapshot Spk = new SpeakerTestSnapshot(); public RoomProbeSnapshot Room = new RoomProbeSnapshot(); public AbSnapshot Ab = new AbSnapshot();
+        public List<Tuple<string, string, Col>> Events = new List<Tuple<string, string, Col>>();
+        public string Msg = "", Busy = "";
+        /// <summary>A blind test runs: C and D say nothing about the mode, and nothing on the screen may.</summary>
+        public bool Blind { get { return Ab.Active; } }
+        public bool WebOn { get { return C.Web != null && C.Web.Running; } }
+    }
 
-        /// <summary>skip: letters that are not keys on this screen (the speaker test draws its speakers as [C]).</summary>
-        public static List<Hit> Find(List<List<Seg>> frame, int W, string skip = "")
+    /// <summary>Where Roomfill lives and what its files say.</summary>
+    public static class Install
+    {
+        public static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Roomfill");
+        public static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Roomfill");
+        static readonly string TvFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"TvScenes\tv.txt");
+
+        public static string EqDir()
         {
-            var l = new List<Hit>();
-            for (int row = 0; row < frame.Count; row++)
+            try
             {
-                var sb = new StringBuilder(); foreach (var s in frame[row]) sb.Append(s.T);
-                string t = sb.Length > W ? sb.ToString(0, W) : sb.ToString();
-                foreach (Match m in key.Matches(t))
+                using (var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(@"SOFTWARE\EqualizerAPO"))
                 {
-                    string k = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
-                    if (k.Length == 1 && skip.IndexOf(k[0]) >= 0) continue;
-                    int end = m.Index + m.Length;
-                    if (m.Groups[1].Success && end < t.Length && t[end] == ' ')
-                    {
-                        int e = end;
-                        while (e < t.Length && "[],;:.()|\u2502".IndexOf(t[e]) < 0 && !(t[e] == ' ' && e + 1 < t.Length && t[e + 1] == ' ')) e++;
-                        while (e > end && t[e - 1] == ' ') e--;
-                        end = e;
-                    }
-                    l.Add(new Hit { Row = row, X0 = m.Index, X1 = end, Key = KeyFor(k), Text = t.Substring(m.Index, end - m.Index) });
+                    string p = k == null ? null : k.GetValue("InstallPath") as string;
+                    return p != null && File.Exists(Path.Combine(p, "EqualizerAPO.dll")) ? p : null;
                 }
             }
-            return l;
+            catch { return null; }
         }
-
-        public static Hit At(List<Hit> hits, int x, int row) { return hits.FirstOrDefault(h => h.Row == row && x >= h.X0 && x < h.X1); }
-
-        public static ConsoleKeyInfo KeyFor(string k)
+        public static string ModeNow(string eq)
         {
-            if (k == "Space") return new ConsoleKeyInfo(' ', ConsoleKey.Spacebar, false, false, false);
-            if (k == "Enter") return new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
-            if (k == "Esc") return new ConsoleKeyInfo((char)27, ConsoleKey.Escape, false, false, false);
-            return new ConsoleKeyInfo(char.ToLowerInvariant(k[0]), (ConsoleKey)k[0], false, false, false);      // A-Z and 0-9 have their own codes
-        }
-
-        /// <summary>The frame with one button lit. The other lines are shared with the original.</summary>
-        public static List<List<Seg>> Light(List<List<Seg>> frame, Hit h)
-        {
-            if (h == null || h.Row >= frame.Count) return frame;
-            var line = new List<Seg>(); int at = 0;
-            foreach (var s in frame[h.Row])
+            try
             {
-                int a = Math.Max(0, Math.Min(s.T.Length, h.X0 - at)), b = Math.Max(a, Math.Min(s.T.Length, h.X1 - at));
-                if (a > 0) line.Add(Part(s, s.T.Substring(0, a), false));
-                if (b > a) line.Add(Part(s, s.T.Substring(a, b - a), true));
-                if (b < s.T.Length) line.Add(Part(s, s.T.Substring(b), false));
-                at += s.T.Length;
+                if (eq == null) return "off";
+                string inc = Path.Combine(eq, @"config\roomfill.txt");
+                if (!File.Exists(inc)) return "off";
+                var m = Regex.Match(File.ReadAllText(inc), @"^# mode=(\w+)", RegexOptions.Multiline);
+                return m.Success ? m.Groups[1].Value : "off";
             }
-            var f = new List<List<Seg>>(frame); f[h.Row] = line; return f;
+            catch { return "off"; }
         }
-        static Seg Part(Seg s, string t, bool lit) { s.T = t; if (lit) { s.C = Col.UpOn; s.Fg = 0x000001; s.Bg = 0x61D6D6 + 1; } return s; }
+        static string ConfFile(string path, string key, string def)
+        {
+            try
+            {
+                if (!File.Exists(path)) return def;
+                foreach (string l in File.ReadAllLines(path))
+                {
+                    var m = Regex.Match(l, @"^\s*" + key + @"\s*=\s*(.*)$");
+                    if (m.Success) return m.Groups[1].Value.Trim();
+                }
+            }
+            catch { }
+            return def;
+        }
+        public static string Conf(string key, string def) { return ConfFile(Path.Combine(Data, "keeper.conf"), key, def); }
+        public static string Setting(string key, string def) { return Conf(key, null) ?? ConfFile(Path.Combine(Data, "tuning.txt"), key, def); }
+        public static string TuningText()
+        {
+            try { using (var fs = new FileStream(Path.Combine(Data, "tuning.txt"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) using (var sr = new StreamReader(fs)) return sr.ReadToEnd(); }
+            catch { return ""; }
+        }
+        public static double TuningValue(string text, string key)
+        {
+            var m = Regex.Match(text, @"^\s*" + key + @"\s+([0-9.]+)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase); double v;
+            return m.Success && double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? Math.Max(0, Math.Min(1, v)) : 0;
+        }
+
+        /// <summary>Everything one look at the machine finds, except the phone page and the seat.</summary>
+        public static Ctx Gather(KeeperInfo keeper, string device, string eq, string version)
+        {
+            var c = new Ctx { K = keeper, Version = version, Audiodg = Audiodg() };
+            keeper.Poll();
+            c.Shm = ShmView.Read();
+            try { c.Au = Audio.Take(device); } catch { c.Au = null; }
+            string t = TuningText(); c.Night = TuningValue(t, "Night"); c.Boost = TuningValue(t, "Boost");
+            c.Mode = ModeNow(eq); c.Layout = Conf("layout", "auto");
+            c.Suspended = Conf("suspended", "0") == "1";
+            try { c.TvAsleep = File.ReadAllText(TvFile).StartsWith("asleep"); } catch { }
+            try { c.Update = UpdateInfo.Parse(File.ReadAllText(Path.Combine(Root, @"update\state.txt"))); } catch { }
+            c.AiInstalled = File.Exists(Path.Combine(Data, @"venv\Scripts\pythonw.exe"));
+            try { c.Installed = File.ReadAllText(Path.Combine(Data, "version.txt")).Trim(); } catch { }
+            if (c.Version.Length == 0) c.Version = c.Installed;      // started from the desktop shortcut
+            return c;
+        }
+
+        static double dgCpu = -1, dgAt; static string dgText = "-"; static DateTime dgNext = DateTime.MinValue;
+        static string Audiodg()
+        {
+            if (DateTime.Now < dgNext) return dgText;
+            dgNext = DateTime.Now.AddSeconds(1);
+            var ps = Process.GetProcessesByName("audiodg");
+            if (ps.Length == 0) { dgCpu = -1; return dgText = "asleep"; }
+            try
+            {
+                double cpu = ps.Sum(p => p.TotalProcessorTime.TotalSeconds), t = Audio.GetTickCount64() / 1000.0;
+                dgText = dgCpu >= 0 ? string.Format(CultureInfo.InvariantCulture, "{0:0.0}%", 100.0 * (cpu - dgCpu) / Math.Max(0.2, t - dgAt) / Environment.ProcessorCount) : "...";
+                dgCpu = cpu; dgAt = t;
+            }
+            catch { dgText = "running"; }
+            foreach (var p in ps) p.Dispose();
+            return dgText;
+        }
+
+        public static void Log(string text)
+        {
+            try
+            {
+                string f = Path.Combine(Data, @"logs\window.log");
+                if (File.Exists(f) && new FileInfo(f).Length > 200000) File.Delete(f);
+                File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + text + "\r\n");
+            }
+            catch { }
+        }
     }
 
-    /// <summary>Keys and mouse from the console's one input queue. Console.ReadKey throws the mouse away.</summary>
-    public class ConsoleInput
+    public sealed class Engine : IDisposable
     {
-        public ConsoleKeyInfo? Key; public bool Click, Moved; public int X = -1, Y = -1;
-        int buttons;
+        /// <summary>A new picture, on the engine's thread.</summary>
+        public event Action<State> Updated;
+        /// <summary>An update or repair put a new program in this one's place (engine thread, once).</summary>
+        public event Action Replaced;
+        /// <summary>For the administrator prompt, so that it comes to the front.</summary>
+        public IntPtr Window;
 
-        /// <summary>Takes one event. False: nothing waiting, or nothing for us.</summary>
-        public bool Read()
+        readonly string script, version, device, eq; readonly bool forceWeb; int webPort;
+        readonly KeeperInfo keeper = new KeeperInfo();
+        readonly Dashboard dash = new Dashboard();
+        readonly Queue<Action> todo = new Queue<Action>(); readonly AutoResetEvent wake = new AutoResetEvent(false);
+        readonly object gate = new object();
+        readonly List<Tuple<string, Col>> lateEvents = new List<Tuple<string, Col>>();
+        SpeakerTestController spk; RoomProbeController room; AbTestController ab; WebServer web;
+        volatile Ctx latest; volatile bool stop, watching; bool elevating;
+        Thread th; Process job; string jobWhat = "", msg = ""; DateTime msgUntil = DateTime.MinValue;
+
+        public Engine(string script, string version, bool forceWeb, int port)
         {
-            Key = null; Click = Moved = false;
-            IntPtr h = GetStdHandle(-10); int n;
-            if (!GetNumberOfConsoleInputEvents(h, out n) || n == 0) return false;
-            INPUT_RECORD r; if (!ReadConsoleInputW(h, out r, 1, out n) || n == 0) return false;
-            return Take(r);
+            this.script = script; this.version = version; this.forceWeb = forceWeb; webPort = port;
+            keeper.Exe = Path.Combine(Install.Root, "RoomfillKeeper.exe"); device = Install.Conf("device", ""); eq = Install.EqDir();
         }
-        public bool Take(INPUT_RECORD r)
+
+        public void Start() { th = new Thread(Loop) { IsBackground = true, Name = "Roomfill engine" }; th.Start(); }
+
+        /// <summary>The window is open: four looks a second. Otherwise one every two seconds, for the tray icon.</summary>
+        public bool Watching
         {
-            Key = null; Click = Moved = false;
-            if (r.Type == 1)
+            get { return watching; }
+            set { if (watching == value) return; watching = value; Post(delegate { keeper.Every = value ? 3 : 20; if (value) keeper.Soon(0); }); }
+        }
+        public bool WebRunning { get { var w = web; return w != null && w.Running; } }
+
+        public void Post(Action a) { lock (todo) todo.Enqueue(a); wake.Set(); }
+
+        // ---------------------------------------------------------------- the loop
+        void Loop()
+        {
+            try { Setup(); } catch (Exception e) { Install.Log("setup: " + e); }
+            string self = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            DateTime built = Built(self), seen = DateTime.MinValue, look = DateTime.MinValue; bool told = false; string lastError = "";
+            while (!stop)
             {
-                if (r.Down == 0 || (r.Vk >= 16 && r.Vk <= 18) || r.Vk == 20 || r.Vk == 144 || r.Vk == 145 || r.Vk == 91 || r.Vk == 92) return false;
-                Key = new ConsoleKeyInfo(r.Ch, (ConsoleKey)r.Vk, (r.KeyState & 0x10) != 0, (r.KeyState & 3) != 0, (r.KeyState & 0xC) != 0);
-                return true;
+                bool quick = watching;
+                try
+                {
+                    while (true) { Action a; lock (todo) { if (todo.Count == 0) break; a = todo.Dequeue(); } a(); }
+                    if (stop) break;
+                    quick |= Step();
+                    if (!told && DateTime.Now > look)
+                    {
+                        look = DateTime.Now.AddSeconds(3); DateTime b = Built(self);
+                        if (b != DateTime.MinValue && b == seen && b != built && job == null && Held().Length == 0) { told = true; if (Replaced != null) Replaced(); }
+                        seen = b;
+                    }
+                }
+                catch (Exception e) { if (e.Message != lastError) { lastError = e.Message; Install.Log("engine: " + e); } }
+                wake.WaitOne(quick ? 250 : 2000);
             }
-            if (r.Type != 2) return false;
-            int was = buttons; if (r.Flags <= 2) buttons = r.Buttons;                 // 4 and 8 are the wheels
-            if (r.Flags > 2) return false;
-            Moved = r.MX != X || r.MY != Y; X = r.MX; Y = r.MY;
-            Click = r.Flags == 0 && (r.Buttons & 1) != 0 && (was & 1) == 0;           // a double click is one click: most keys are toggles
-            return Moved || Click;
         }
 
-        [StructLayout(LayoutKind.Explicit, Size = 20)]
-        public struct INPUT_RECORD
+        static DateTime Built(string exe) { try { var i = new FileInfo(exe); return i.Exists && i.Length > 0 ? i.LastWriteTimeUtc : DateTime.MinValue; } catch { return DateTime.MinValue; } }
+
+        void Setup()
         {
-            [FieldOffset(0)] public ushort Type;
-            [FieldOffset(4)] public int Down; [FieldOffset(10)] public ushort Vk; [FieldOffset(14)] public char Ch; [FieldOffset(16)] public int KeyState;
-            [FieldOffset(4)] public short MX; [FieldOffset(6)] public short MY; [FieldOffset(8)] public int Buttons; [FieldOffset(16)] public int Flags;
+            Func<Ctx> ctx = delegate { return latest; };
+            spk = new SpeakerTestController(ctx, SetModeSync, Late, new WaveOutPlayer(TvId), Install.Data);
+            room = new RoomProbeController(ctx, SetModeSync, Late, new WaveOutPlayer(TvId), Install.Data, delegate { return RoomTxtStore.PathFor(eq); });
+            string inc = eq == null ? "" : Path.Combine(eq, @"config\roomfill.txt");
+            if (eq != null && AbFiles.Recover(inc, Install.Data)) dash.AddEvent("blind A/B was cut off last time: your mode is restored", Col.Yellow);
+            ab = new AbTestController(ctx, ShmView.Read, SetModeSync, Late, delegate { if (eq == null) throw new InvalidOperationException("Equalizer APO is not installed"); return new AbFiles(inc, Install.Data); }, Install.Data);
+            spk.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : room.Locked ? "room check is running" : ab.Locked ? "blind A/B test is running" : ""; };
+            room.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : spk.Locked ? "speaker test is running" : ab.Locked ? "blind A/B test is running" : ""; };
+            ab.OtherBusy = delegate { return job != null ? "a mode switch is in progress" : spk.Locked ? "speaker test is running" : room.Locked ? "room check is running" : ""; };
+            room.Load();
+            if (webPort == 47621) { int cp; if (int.TryParse(Install.Setting("webport", "47621"), out cp) && cp > 0 && cp < 65536) webPort = cp; }
+            if (forceWeb || string.Equals(Install.Setting("companion", PhoneKey.Load(PhoneKey.File) != null ? "on" : "off"), "on", StringComparison.OrdinalIgnoreCase)) Say(StartWeb());
         }
-        [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
-        [DllImport("kernel32.dll")] static extern bool GetNumberOfConsoleInputEvents(IntPtr h, out int n);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool ReadConsoleInputW(IntPtr h, out INPUT_RECORD r, int len, out int read);
-    }
 
-    public static class MouseSelfTest
-    {
-        static List<List<Seg>> F(params string[] lines) { return lines.Select(l => new List<Seg> { new Seg(l.Substring(0, l.Length / 2), Col.Gray), new Seg(l.Substring(l.Length / 2), Col.Cyan) }).ToList(); }
-        static string All(List<List<Seg>> f, string skip = "") { return string.Join("|", Hits.Find(f, 104, skip).Select(h => h.Text).ToArray()); }
-
-        public static int Run(List<List<List<Seg>>> screens)
+        /// <summary>One look at everything. True: keep looking quickly, something is going on.</summary>
+        bool Step()
         {
-            int fail = 0; Action<string, bool> check = delegate(string n, bool ok) { Console.WriteLine((ok ? "PASS  " : "FAIL  ") + "mouse: " + n); if (!ok) fail++; };
-            check("a key row", All(F(" MODES  [1] surround upmix  [2] original stereo  [Space] switch  [A] AI on/off")) == "[1] surround upmix|[2] original stereo|[Space] switch|[A] AI on/off");
-            check("keys sharing a label", All(F(" [F] add/fix firewall + ACL   [Esc]/[P]/[Q] back")) == "[F] add/fix firewall + ACL|[Esc]|[P]|[Q] back");
-            check("keys inside a sentence", All(F("not running: [R] repair, or [A] to stop asking", "firewall blocked ([F] fix)")) == "[R] repair|[A] to stop asking|[F] fix");
-            check("not every bracket is a key", All(F("[hooked] x [LFE] [FL:ok] [Left/Right or 1-7] a[i]")) == "" && All(F(" [C] [R] repeat"), "C") == "[R] repeat");
-            check("numbered speakers", All(F("   1:FL   2:C  09:46:50 ")) == "1:FL|2:C");
-            var row = F(" TOOLS  [L] stereo  [O] TV"); var hs = Hits.Find(row, 104); Hit o = Hits.At(hs, 21, 0);
-            check("where a click lands", Hits.At(hs, 7, 0) == null && Hits.At(hs, 8, 0).Key.KeyChar == 'l' && Hits.At(hs, 17, 0).Key.KeyChar == 'l' && Hits.At(hs, 18, 0) == null && o != null && o.Key.KeyChar == 'o' && Hits.At(hs, 21, 1) == null);
-            var lit = Hits.Light(row, o);
-            check("lighting a button changes no text", string.Concat(lit[0].Select(s => s.T).ToArray()) == string.Concat(row[0].Select(s => s.T).ToArray()) && string.Concat(lit[0].Where(s => s.Bg != 0).Select(s => s.T).ToArray()) == "[O] TV" && row[0].All(s => s.Bg == 0));
-            check("keys as the keyboard sends them", Hits.KeyFor("Esc").Key == ConsoleKey.Escape && Hits.KeyFor("Enter").Key == ConsoleKey.Enter && Hits.KeyFor("Space").KeyChar == ' ' && Hits.KeyFor("1").Key == ConsoleKey.D1 && Hits.KeyFor("B").Key == ConsoleKey.B && Hits.KeyFor("B").KeyChar == 'b');
-            var i = new ConsoleInput(); Func<int, int, int, int, bool> m = delegate(int x, int y, int b, int fl) { var r = new ConsoleInput.INPUT_RECORD { Type = 2 }; r.MX = (short)x; r.MY = (short)y; r.Buttons = b; r.Flags = fl; return i.Take(r); };
-            bool down = m(5, 6, 1, 0) && i.Click && i.X == 5 && i.Y == 6, held = m(6, 6, 1, 1) && !i.Click, up = !(m(6, 6, 0, 0) && i.Click), twice = !(m(6, 6, 1, 2) && i.Click); m(6, 6, 0, 0);
-            bool right = !(m(6, 6, 2, 0) && i.Click), wheel = !m(6, 6, 0x780000, 4); m(6, 6, 0, 0);
-            check("one press is one click", down && held && up && twice && right && wheel && m(6, 6, 1, 0) && i.Click);
-            var kr = new ConsoleInput.INPUT_RECORD { Type = 1 }; kr.Vk = 65; kr.Ch = 'a'; kr.KeyState = 0; bool rel = !i.Take(kr); kr.Down = 1; bool prs = i.Take(kr) && i.Key.Value.KeyChar == 'a' && i.Key.Value.Key == ConsoleKey.A; kr.Vk = 16; bool shift = !i.Take(kr);
-            check("typed keys still arrive, once", rel && prs && shift);
-            check("the mouse is on and marking off", Audio.NoSelect(0x1F7) == 0x1B7 && (Audio.NoSelect(0) & 0x10) != 0);
-            int none = screens.Count(s => Hits.Find(s, 104).Count == 0);
-            check("every screen has something to click (" + screens.Count + ")", none == 0 && screens.Count > 5);
-            return fail;
+            string done = JobDone(); if (done != null) Say(done);
+            var c = Install.Gather(keeper, device, eq, version);
+            c.Web = web != null ? web.Info() : null;
+            latest = c;
+            lock (gate) { foreach (var e in lateEvents) dash.AddEvent(e.Item1, e.Item2); lateEvents.Clear(); }
+            var s = new State { Spk = spk.Snapshot(), Room = room.Snapshot(), Ab = ab.Snapshot() };
+            c.Seat = s.Room.InUse != null ? s.Room.InUse.Name : s.Room.ActiveSeat < 0 ? "own" : "";
+            if (!s.Blind) dash.Track(c);
+            s.C = s.Blind ? AbJson.Hide(c) : c;
+            s.D = s.Blind ? AbJson.HiddenDiag() : Dashboard.Diagnose(c);
+            if (WebRunning) Phone(c, s);
+            s.Events = dash.Events.ToList();
+            lock (gate) { if (job == null && !elevating && DateTime.Now > msgUntil) msg = ""; s.Msg = msg; }
+            s.Busy = job != null && !s.Blind ? jobWhat : "";
+            var u = Updated; if (u != null && !stop) u(s);
+            return job != null || s.Spk.Active || s.Room.Active || s.Blind || (c.Web != null && c.Web.ConnectedPhones > 0);
+        }
+
+        static string PhoneWord(string w)
+        {
+            switch (w)
+            {
+                case "night_on": return "night on"; case "night_off": return "night off";
+                case "boost_off": return "boost 0"; case "boost_low": return "boost 3"; case "boost_high": return "boost 6";
+                default: return w;
+            }
+        }
+        void Phone(Ctx c, State s)
+        {
+            Tuple<string, Col> ev; while ((ev = web.Router.DequeueEvent()) != null) dash.AddEvent(ev.Item1, ev.Item2);
+            Tuple<string, string> cmd; while ((cmd = web.Router.DequeueCommand()) != null) Command(PhoneWord(cmd.Item1), "phone: ");
+            web.Router.UpdateState(Json.BuildState(s.C, s.D, dash.Events, c.Web, s.Spk, s.Room, s.Blind), c.Mode, c.AiInstalled, c.Au != null && c.Au.Target != null && c.Au.Target.Active);
+        }
+
+        // ---------------------------------------------------------------- what the user hears back
+        /// <summary>One line at the bottom of the window, for a few seconds.</summary>
+        public void Say(string text, double sec = 6) { lock (gate) { msg = text ?? ""; msgUntil = DateTime.Now.AddSeconds(sec); } }
+        void Late(string text, Col c) { lock (gate) lateEvents.Add(Tuple.Create(text, c)); }
+
+        // ---------------------------------------------------------------- commands
+        /// <summary>For buttons, keys and the tray menu; from any thread.</summary>
+        public void Do(string cmd) { Post(delegate { Command(cmd, ""); }); }
+
+        /// <summary>What a mode switch would have to wait for ("" = nothing).</summary>
+        string Held()
+        {
+            if (room != null && room.Locked) return "the room check is running: stop it first";
+            if (spk != null && spk.Locked) return "the speaker test is running: stop it first";
+            if (ab != null && ab.Locked) return "the blind A/B test is running: stop it first";
+            return "";
+        }
+
+        /// <summary>voices: off, +3 dB, +6 dB, off.</summary>
+        public static string NextBoost(double now) { return now < 0.25 ? "boost 3" : now < 0.75 ? "boost 6" : "boost 0"; }
+
+        void Command(string cmd, string who)
+        {
+            var c = latest; if (c == null || ab == null) return;
+            string verb = cmd.Split(' ')[0], up = c.AiInstalled ? "ai" : "dsp";
+            bool sound = Array.IndexOf(new[] { "ai", "dsp", "off", "toggle", "upmix", "ai_toggle", "night", "boost", "voices", "layout", "stereo", "surround" }, verb) >= 0;
+            if (sound && c.Suspended) { Say(who + "Roomfill is suspended: resume it first"); return; }
+            if (sound || Array.IndexOf(new[] { "output_tv", "seat", "seat_next", "repair", "suspend", "resume", "update" }, verb) >= 0)
+            {
+                string held = Held(); if (held.Length > 0) { Say(who + held); return; }
+            }
+            switch (verb)
+            {
+                case "ai": if (c.AiInstalled) RunScript("ai"); else Say(who + "the AI is not installed"); break;
+                case "upmix": if (c.Mode == "off") RunScript(up); else Say("already upmixing"); break;
+                case "off": if (c.Mode != "off" || who.Length > 0) RunScript("off"); else Say("already original stereo"); break;
+                case "toggle": RunScript(c.Mode == "off" ? up : "off"); break;
+                case "ai_toggle": if (!c.AiInstalled) Say("the AI is not installed"); else RunScript(c.Mode == "ai" ? "dsp" : "ai"); break;
+                case "night": RunScript(cmd == "night" ? (c.Night > 0 ? "night off" : "night on") : cmd); break;
+                case "voices": RunScript(NextBoost(c.Boost)); break;
+                case "layout": RunScript(c.Layout == "stereo" ? "surround" : "stereo"); break;
+                case "dsp": case "boost": case "stereo": case "surround": RunScript(cmd); break;
+                case "output_tv":
+                    if (c.Au == null || c.Au.Target == null || !c.Au.Target.Active) Say(who + "the TV is off: nothing to switch to");
+                    else { int hr = Audio.SetDefault(c.Au.Target.Id); Say(hr == 0 ? who + "Windows output -> " + c.Au.Target.Name : "could not switch (0x" + hr.ToString("X8") + ")"); }
+                    break;
+                case "seat_next": Say(room.NextSeat("pc")); break;
+                case "seat":
+                    string err; int code, id; int.TryParse(cmd.Substring(4).Trim(), out id);
+                    Say(!room.UseSeat(id, "pc", out err, out code) ? err : id == 0 ? "seat correction off" : ""); break;
+                case "tuning": Open("notepad.exe", Path.Combine(Install.Data, "tuning.txt"), "tuning.txt opened: changes apply on the next mode switch"); break;
+                case "logs": Open("explorer.exe", Path.Combine(Install.Data, "logs"), "log folder opened"); break;
+                case "web_on": if (!WebRunning) Say(StartWeb()); break;
+                case "web_off": if (WebRunning) { StopWeb(); Say("phone page stopped"); } break;
+                case "forget":
+                    try { PhoneKey.Forget(PhoneKey.File); if (web != null) web.Router.SetPhoneKey(null); Say("phones forgotten: scan the code to pair again", 8); }
+                    catch (Exception e) { Say("could not forget: " + e.Message, 8); }
+                    break;
+                case "firewall": FixFirewall(); break;
+                case "repair": Elevated("repair", "repair"); break;
+                case "suspend": if (c.Suspended) Say("already suspended"); else Elevated("suspend", "suspend"); break;
+                case "resume": Elevated("resume", "resume"); break;
+                case "update": if (c.Update.Ready) Elevated("update -Now", "update"); else Say("no update waiting"); break;
+                default: Say("unknown command: " + cmd); break;
+            }
+        }
+
+        void Open(string program, string path, string said)
+        {
+            try { using (Process.Start(program, "\"" + path + "\"")) { } Say(said); } catch (Exception e) { Say("failed: " + e.Message); }
+        }
+
+        ProcessStartInfo Script(string cmd)
+        {
+            return new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" " + cmd + " -Quiet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        }
+        void RunScript(string cmd)
+        {
+            if (job != null) { Say("busy: " + jobWhat); return; }
+            try { jobWhat = cmd; job = Process.Start(Script(cmd)); Say("working: " + cmd + " ..."); }
+            catch (Exception e) { Say("failed: " + e.Message); }
+        }
+        string JobDone()
+        {
+            if (job == null || !job.HasExited) return null;
+            string o = job.StandardOutput.ReadToEnd(), e = job.StandardError.ReadToEnd();
+            int code = job.ExitCode; job.Dispose(); job = null;
+            string last = (o + "\n" + e).Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).LastOrDefault() ?? "";
+            keeper.Soon();
+            return code == 0 ? (last.Length > 0 ? last : jobWhat + ": done") : "failed: " + last;
+        }
+        /// <summary>For the tests, on their own threads.</summary>
+        bool SetModeSync(string mode)
+        {
+            try
+            {
+                using (var p = Process.Start(Script(mode)))
+                {
+                    if (!p.WaitForExit(15000)) { try { p.Kill(); } catch { } return false; }
+                    keeper.Soon();
+                    return p.ExitCode == 0;
+                }
+            }
+            catch { return false; }
+        }
+        string TvId() { var c = latest; return c != null && c.Au != null && c.Au.Target != null && c.Au.Target.Active ? c.Au.Target.Id : null; }
+
+        /// <summary>These change scheduled tasks, so Windows asks for an administrator. That question can stay open for long.</summary>
+        void Elevated(string cmd, string what)
+        {
+            if (elevating) { Say("Windows is still asking about the last one"); return; }
+            elevating = true; Say(what + ": Windows asks for an administrator ...", 60);
+            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" " + cmd) { UseShellExecute = true, Verb = "runas", ErrorDialogParentHandle = Window };
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string said;
+                try { using (Process.Start(psi)) { } said = what + " started in an administrator window"; }
+                catch (Exception e) { said = what + " not started: " + e.Message; }
+                Post(delegate { elevating = false; Say(said); });
+            });
+        }
+
+        // ---------------------------------------------------------------- phone page
+        string StartWeb()
+        {
+            if (web == null) web = new WebServer(webPort);
+            web.Router.AttachSpeakerTest(spk); web.Router.AttachRoomProbe(room); web.Router.AttachAbTest(ab);
+            web.Router.NewPhoneKey = delegate { return PhoneKey.LoadOrCreate(PhoneKey.File); };
+            web.Router.SetPhoneKey(PhoneKey.Load(PhoneKey.File));
+            if (web.Running) return "phone page already running";
+            string err;
+            if (!web.Start(out err)) { web = null; return "phone page failed: " + err; }
+            return web.LocalhostOnly ? "phone page started, but only this PC can reach it: fix the firewall" : "phone page started on " + web.Host + ":" + web.Port;
+        }
+        void StopWeb() { var w = web; web = null; if (w != null) w.Stop(); }
+
+        void FixFirewall()
+        {
+            if (elevating) { Say("Windows is still asking about the last one"); return; }
+            elevating = true; Say("checking the firewall ...", 60);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                WebNetStatus st; string said; bool ok = false;
+                try
+                {
+                    st = WebNetSetup.Check(webPort);
+                    if (st.OkForLan) said = "the phone can get in already: " + st.Summary; else ok = WebNetSetup.AddAndVerify(webPort, script, out st, out said);
+                }
+                catch (Exception e) { st = null; said = "failed: " + e.Message; }
+                Post(delegate
+                {
+                    elevating = false; Say(said, 8);
+                    if (web == null) return;
+                    if (st != null) web.SetNetStatus(st);
+                    if (ok && web.LocalhostOnly) { StopWeb(); StartWeb(); }
+                });
+            });
+        }
+
+        // ---------------------------------------------------------------- tests, for the pages. "pc" is who did it (the phone is "phone").
+        delegate bool Call(out string err, out int code);
+        void Run(Call f, string said) { Post(delegate { string err; int code; Say(f(out err, out code) ? said : err); }); }
+        public void SpkStart() { Run(delegate(out string e, out int k) { return spk.Start("pc", out e, out k); }, ""); }
+        public void SpkAnswer(string result, string heard, int step) { Run(delegate(out string e, out int k) { return spk.Answer(result, heard, step, "pc", out e, out k); }, ""); }
+        public void SpkRepeat() { Run(delegate(out string e, out int k) { return spk.Repeat("pc", out e, out k); }, ""); }
+        public void SpkStop() { Post(delegate { spk.Abort("pc"); Say("speaker test stopped"); }); }
+        public void RoomStop() { Post(delegate { room.Abort("pc"); Say("room check stopped"); }); }
+        public void RoomRename(int id, string name) { Run(delegate(out string e, out int k) { k = 0; return room.RenameSeat(id, name, out e); }, "seat renamed"); }
+        public void AbStart() { Run(delegate(out string e, out int k) { return ab.Start("pc", out e, out k); }, ""); }
+        public void AbListen(string side) { Run(delegate(out string e, out int k) { return ab.Listen(side, "pc", out e, out k); }, ""); }
+        public void AbVote(string pick, int trial) { Run(delegate(out string e, out int k) { return ab.Vote(pick, trial, "pc", out e, out k); }, ""); }
+        public void AbStop() { Post(delegate { ab.Stop("pc"); Say("stopping ..."); }); }
+
+        /// <summary>Stops everything and waits until the tests have put the mode back.</summary>
+        public void Dispose()
+        {
+            stop = true; wake.Set(); if (th != null) th.Join(5000);
+            if (ab != null) ab.AbortAndWait();
+            if (room != null) room.AbortAndWait();
+            if (spk != null) spk.AbortAndWait();
+            StopWeb();
         }
     }
 }
 '@
+$DashSrc["Ui.cs"] = @'
+// Roomfill's window, part 3: theme, scaling, controls and the icons. Plain WinForms, drawn here, so it looks the same on a
+// bare Windows 10 IoT LTSC as anywhere else. Sizes are written for 96 dpi and go through Ui.S.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace RoomfillDash
+{
+    public sealed class Theme
+    {
+        public bool Dark; public Color Bg, Rail, Card, Line, Text, Dim, Faint, Track, Btn, Hover, Down, Accent, OnAccent, Good, Warn, Bad, Scene;
+        static Color C(int rgb) { return Color.FromArgb(255, rgb >> 16, (rgb >> 8) & 255, rgb & 255); }
+        public static Theme Make(bool dark)
+        {
+            return dark
+                ? new Theme { Dark = true, Bg = C(0x1C1C1C), Rail = C(0x242424), Card = C(0x272727), Line = C(0x3A3A3A), Text = C(0xF3F3F3), Dim = C(0xB4B4B4), Faint = C(0x8C8C8C), Track = C(0x3C3C3C), Btn = C(0x353535), Hover = C(0x424242), Down = C(0x2E2E2E),
+                    Accent = C(0x4CB8F0), OnAccent = C(0x00141F), Good = C(0x5FC86A), Warn = C(0xF0B93A), Bad = C(0xFF7A70), Scene = C(0xC79BF2) }
+                : new Theme { Bg = C(0xF1F1F1), Rail = C(0xE6E6E6), Card = C(0xFFFFFF), Line = C(0xD6D6D6), Text = C(0x1A1A1A), Dim = C(0x505050), Faint = C(0x6E6E6E), Track = C(0xDEDEDE), Btn = C(0xFAFAFA), Hover = C(0xEDEDED), Down = C(0xDCDCDC),
+                    Accent = C(0x0063B1), OnAccent = C(0xFFFFFF), Good = C(0x0F7B2E), Warn = C(0x8F5A00), Bad = C(0xC42B1C), Scene = C(0x7A3DB8) };
+        }
+        public Color Of(Col c)
+        {
+            switch (c)
+            {
+                case Col.White: return Text;
+                case Col.Gray: return Dim;
+                case Col.DarkGray: return Faint;
+                case Col.Green: case Col.DarkGreen: case Col.UpOn: return Good;
+                case Col.Yellow: case Col.DarkYellow: return Warn;
+                case Col.Red: return Bad;
+                case Col.Magenta: case Col.DarkMagenta: return Scene;
+                default: return Accent;
+            }
+        }
+        /// <summary>What Settings, Colours says for apps. Windows' own default is light.</summary>
+        public static bool WindowsIsDark()
+        {
+            try { using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) return k != null && Convert.ToInt32(k.GetValue("AppsUseLightTheme", 1)) == 0; }
+            catch { return false; }
+        }
+    }
+
+    public static class Ui
+    {
+        public static float K = 1; public static Theme T = Theme.Make(false);
+        public static Font Body, Small, Bold, Title, Big, Icons;
+        /// <summary>Text that had to be cut although it wasn't expected to; the self-test wants none.</summary>
+        public static readonly List<string> Cut = new List<string>();
+
+        public static int S(double n) { return (int)Math.Round(n * K); }
+        public static void Setup(int dpi, bool dark)
+        {
+            K = dpi / 96f; T = Theme.Make(dark);
+            Body = F("Segoe UI", 13); Small = F("Segoe UI", 12); Bold = F("Segoe UI Semibold", 13); Title = F("Segoe UI Semibold", 16); Big = F("Segoe UI Semibold", 26); Icons = F("Segoe MDL2 Assets", 16);
+        }
+        static Font F(string name, float px) { return new Font(name, px * K, FontStyle.Regular, GraphicsUnit.Pixel); }
+
+        const TextFormatFlags Plain = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+        public const TextFormatFlags Left = TextFormatFlags.Left, Right = TextFormatFlags.Right, Center = TextFormatFlags.HorizontalCenter;
+        public static int Width(string t, Font f) { return string.IsNullOrEmpty(t) ? 0 : TextRenderer.MeasureText(t, f, new Size(int.MaxValue, int.MaxValue), Plain | TextFormatFlags.SingleLine).Width; }
+        public static int Height(string t, Font f, int w) { return string.IsNullOrEmpty(t) ? 0 : TextRenderer.MeasureText(t, f, new Size(Math.Max(1, w), int.MaxValue), Plain | TextFormatFlags.WordBreak).Height; }
+        /// <summary>One line, centred in height. mayCut: a name from outside, which may be of any length.</summary>
+        public static void Text(Graphics g, string t, Font f, Rectangle r, Color c, TextFormatFlags side = Left, bool mayCut = false)
+        {
+            if (string.IsNullOrEmpty(t)) return;
+            if (!mayCut && Width(t, f) > r.Width + 1) Cut.Add(t + "  (" + Width(t, f) + " > " + r.Width + ")");
+            TextRenderer.DrawText(g, t, f, r, c, Plain | side | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
+        }
+        public static void Wrapped(Graphics g, string t, Font f, Rectangle r, Color c) { if (!string.IsNullOrEmpty(t)) TextRenderer.DrawText(g, t, f, r, c, Plain | TextFormatFlags.WordBreak); }
+
+        static readonly Regex keyHint = new Regex(@"\s*\[(\w+)\]\s*([^\[\]]*)$"), anyKey = new Regex(@"\[(\w)\] ?");
+        /// <summary>Texts name the key for what they suggest ("... is not hooked.  [R] repair"). At the end of a headline that becomes a button.</summary>
+        public static string Split(string t, out char key, out string label)
+        {
+            key = '\0'; label = ""; var m = keyHint.Match(t ?? "");
+            if (!m.Success || m.Groups[1].Length != 1) return Clean(t);
+            key = char.ToLowerInvariant(m.Groups[1].Value[0]); label = Cap(m.Groups[2].Value.Trim().TrimEnd('.'));
+            return Clean(t.Substring(0, m.Index));
+        }
+        public static string Clean(string t) { return Regex.Replace(anyKey.Replace(t ?? "", ""), "  +", " ").Replace("->", "\u2192").Trim(); }
+        public static string Cap(string t) { return string.IsNullOrEmpty(t) ? "" : char.ToUpperInvariant(t[0]) + t.Substring(1); }
+        public static string N(string fmt, params object[] a) { return string.Format(CultureInfo.InvariantCulture, fmt, a); }
+        public static string Db(double a) { return a <= 3.2e-5 ? "-inf" : N("{0:0.0}", 20 * Math.Log10(a)); }
+
+        public static void DarkFrame(IntPtr h, bool dark) { int v = dark ? 1 : 0; try { if (DwmSetWindowAttribute(h, 20, ref v, 4) != 0) DwmSetWindowAttribute(h, 19, ref v, 4); } catch { } }
+        public static void DarkBars(IntPtr h, bool dark) { try { SetWindowTheme(h, dark ? "DarkMode_Explorer" : "Explorer", null); } catch { } }
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int what, ref int v, int size);
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string ids);
+    }
+
+    // ======================================================================== controls
+    /// <summary>A button. On: the chosen one of a group, or a switch that is on. Lines: what stands under its text.</summary>
+    public class Btn : Button
+    {
+        public bool On, Nav, Tile, Still; public string Icon = "", Hint = ""; public string[] Lines = new string[0]; public Col Ink = Col.White; public Col[] LineInk = new Col[0];
+        bool over, down;
+        public Btn(string text, Action click, string hint = "")
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            UseMnemonic = false; Text = text; Hint = hint; Font = Ui.Body; AccessibleName = text; TabStop = true;
+            if (click != null) Click += delegate { click(); };
+            Fit();
+        }
+        public Btn Fit(int min = 0) { Size = new Size(Math.Max(Ui.S(min), Ui.Width(Text, Font) + Ui.S(26) + (Icon.Length > 0 ? Ui.S(24) : 0)), Ui.S(32)); return this; }
+        public void Put(string text, bool on, bool enabled)
+        {
+            if (Text != text) { Text = text; Invalidate(); }
+            if (On != on) { On = on; Invalidate(); }
+            string name = on ? text + ", on" : text; if (AccessibleName != name) AccessibleName = name;
+            if (Enabled != enabled) Enabled = enabled;
+        }
+        protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { over = down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { down = e.Button == MouseButtons.Left; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; var t = Ui.T; bool live = Enabled && !Still; bool fill = On && !Nav;
+            Color bg = fill ? t.Accent : Nav ? (On ? t.Card : over && live ? t.Hover : t.Rail) : Still ? t.Card : !Enabled ? t.Card : down ? t.Down : over ? t.Hover : t.Btn;
+            Color ink = fill ? t.OnAccent : !Enabled && !Still ? t.Faint : Nav && !On ? t.Dim : t.Of(Ink);
+            if (fill && !Enabled) { bg = t.Track; ink = t.Dim; }
+            g.Clear(bg);
+            var r = ClientRectangle;
+            if (Nav) { if (On) using (var b = new SolidBrush(t.Accent)) g.FillRectangle(b, 0, Ui.S(8), Ui.S(3), Height - Ui.S(16)); }
+            else using (var p = new Pen(Still && Ink != Col.White ? t.Of(Ink) : fill ? bg : t.Line)) g.DrawRectangle(p, 0, 0, r.Width - 1, r.Height - 1);
+            int x = Nav ? Ui.S(16) : Ui.S(8);
+            if (Nav)
+            {
+                Ui.Text(g, Icon, Ui.Icons, new Rectangle(x, 0, Ui.S(24), r.Height), ink, Ui.Left, true);
+                Ui.Text(g, Text, On ? Ui.Bold : Ui.Body, new Rectangle(x + Ui.S(28), 0, r.Width - x - Ui.S(30), r.Height), ink);
+            }
+            else if (Lines.Length > 0)
+            {
+                var f = Tile ? Ui.Big : Ui.Bold; int lh = Ui.S(17), top = Tile ? Ui.S(36) : Ui.S(20), y = (r.Height - top - lh * Lines.Length) / 2;
+                Ui.Text(g, Text, f, new Rectangle(2, y, r.Width - 4, top), ink, Ui.Center, true);
+                for (int i = 0; i < Lines.Length; i++) Ui.Text(g, Lines[i], Ui.Small, new Rectangle(2, y + top + i * lh, r.Width - 4, lh), fill ? ink : i < LineInk.Length ? t.Of(LineInk[i]) : t.Dim, Ui.Center);
+            }
+            else Ui.Text(g, Text, Font, new Rectangle(x, 0, r.Width - 2 * x, r.Height), ink, Ui.Center);
+            if (Focused && ShowFocusCues) using (var p = new Pen(fill ? t.OnAccent : t.Accent) { DashStyle = DashStyle.Dot }) g.DrawRectangle(p, Ui.S(3), Ui.S(3), r.Width - 1 - 2 * Ui.S(3), r.Height - 1 - 2 * Ui.S(3));
+        }
+    }
+
+    /// <summary>A few buttons side by side under one small heading.</summary>
+    public class Group : Control
+    {
+        readonly string head;
+        public Group(string head, bool joined, params Btn[] b)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            this.head = head; Controls.AddRange(b); Joined = joined; AccessibleName = head; Arrange();
+        }
+        readonly bool Joined;
+        public void Arrange()
+        {
+            int x = 0; foreach (Control c in Controls) { c.Location = new Point(x, Ui.S(20)); x += c.Width + (Joined ? -1 : Ui.S(6)); }
+            Size = new Size(Math.Max(x + (Joined ? 1 : -Ui.S(6)), Ui.Width(head, Ui.Small) + 2), Ui.S(52));
+        }
+        protected override void OnPaint(PaintEventArgs e) { e.Graphics.Clear(Ui.T.Bg); Ui.Text(e.Graphics, head, Ui.Small, new Rectangle(0, 0, Width, Ui.S(17)), Ui.T.Dim); }
+    }
+
+    /// <summary>Lines of text, wrapped to the width, each in its own colour.</summary>
+    public class TextBlock : Control
+    {
+        public class Line { public string T, Mark = ""; public Col C; public Font F; public int Gap; }
+        public readonly List<Line> Lines = new List<Line>(); Color back; bool onCard;
+        string sig = "";
+        public TextBlock(bool onCard) { this.onCard = onCard; SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); SetStyle(ControlStyles.Selectable, false); back = onCard ? Ui.T.Card : Ui.T.Bg; TabStop = false; }
+        public void Begin() { Lines.Clear(); }
+        public void Add(string t, Col c = Col.Gray, Font f = null, string mark = "", int gap = 0) { if (!string.IsNullOrEmpty(t)) Lines.Add(new Line { T = Ui.Clean(t), C = c, F = f ?? Ui.Body, Mark = mark, Gap = gap }); }
+        public void Warn(string t) { Add(t, Col.Yellow, null, "\u25B2"); }
+        /// <summary>Done adding: redraws only if something is different.</summary>
+        public void End() { string s = string.Join("\n", Lines.Select(l => l.T + (int)l.C).ToArray()); if (s == sig) return; sig = s; AccessibleName = string.Join(" ", Lines.Select(l => l.T).ToArray()); Invalidate(); }
+        int Each(Graphics g, int w)
+        {
+            int y = 0;
+            foreach (var l in Lines)
+            {
+                int x = l.Mark.Length > 0 ? Ui.S(18) : 0; y += Ui.S(l.Gap); int h = Ui.Height(l.T, l.F, w - x);
+                if (g != null) { if (x > 0) Ui.Text(g, l.Mark, Ui.Small, new Rectangle(0, y, x, Ui.S(18)), Ui.T.Of(l.C)); Ui.Wrapped(g, l.T, l.F, new Rectangle(x, y, w - x, h + 2), Ui.T.Of(l.C)); }
+                y += h + Ui.S(5);
+            }
+            return y;
+        }
+        public int HeightFor(int w) { return Each(null, w); }
+        protected override void OnPaint(PaintEventArgs e) { e.Graphics.Clear(back); Each(e.Graphics, Width); }
+    }
+
+    /// <summary>A titled box that draws its own rows of numbers, bars and meters.</summary>
+    public class Card : Control
+    {
+        public string Title, Note = ""; public Action<Cv> Draw;
+        public const int Head = 32, Pad = 12, RowH = 20;
+        public Card(string title, Action<Cv> draw) { Title = title; Draw = draw; AccessibleName = title; SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); SetStyle(ControlStyles.Selectable, false); TabStop = false; }
+        public static int For(int rows) { return Ui.S(Head) + rows * Ui.S(RowH) + Ui.S(10); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; g.Clear(Ui.T.Card); int p = Ui.S(Pad);
+            using (var pen = new Pen(Ui.T.Line)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            int tw = Ui.Width(Title, Ui.Bold);
+            Ui.Text(g, Title, Ui.Bold, new Rectangle(p, Ui.S(4), Width - 2 * p, Ui.S(24)), Ui.T.Text);
+            Ui.Text(g, Note, Ui.Small, new Rectangle(p + tw + p, Ui.S(4), Width - 3 * p - tw, Ui.S(24)), Ui.T.Faint, Ui.Right, true);
+            if (Draw != null) Draw(new Cv(g, p, Ui.S(Head), Width - 2 * p));
+        }
+    }
+
+    /// <summary>Draws one row after the other. Positions are fractions of the width behind the labels.</summary>
+    public class Cv
+    {
+        public readonly Graphics G; public readonly int X, W; public int Y; readonly int h = Ui.S(Card.RowH);
+        public Cv(Graphics g, int x, int y, int w) { G = g; X = x; Y = y; W = w; }
+        public void Next() { Y += h; }
+        public Rectangle R(int x, int w) { return new Rectangle(X + x, Y, w, h); }
+        public void Text(string t, int x, int w, Col c = Col.White, TextFormatFlags side = Ui.Left, bool mayCut = false) { Ui.Text(G, t, Ui.Body, R(x, w), Ui.T.Of(c), side, mayCut); }
+        public void Label(string t) { Text(t, 0, Ui.S(92), Col.Gray); }
+        /// <summary>A label and a line of text that takes the rest of the row.</summary>
+        public void Row(string label, string t, Col c = Col.White, bool mayCut = false) { Label(label); Text(t, Ui.S(96), W - Ui.S(96), c, Ui.Left, mayCut); Next(); }
+        Rectangle Slot(int x, int w, double part = .4) { int hh = Math.Max(3, (int)(h * part)); return new Rectangle(X + x, Y + (h - hh) / 2, w, hh); }
+        public void Bar(int x, int w, double v, Col c)
+        {
+            var r = Slot(x, w); if (!(v > 0)) v = 0; if (v > 1) v = 1;
+            using (var b = new SolidBrush(Ui.T.Track)) G.FillRectangle(b, r);
+            using (var b = new SolidBrush(Ui.T.Of(c))) G.FillRectangle(b, r.X, r.Y, (int)Math.Round(r.Width * v), r.Height);
+        }
+        /// <summary>-60 to 0 dBFS; yellow from -18, red from -6; the tick is the peak.</summary>
+        public void Meter(int x, int w, double rms, double peak)
+        {
+            var r = Slot(x, w, .5); Func<double, int> at = delegate(double a) { double d = a <= 1e-6 ? -120 : 20 * Math.Log10(a); return (int)Math.Round(Math.Max(0, Math.Min(1, (d + 60) / 60)) * r.Width); };
+            int f = at(rms), pk = at(peak), y = r.Width * 42 / 60, z = r.Width * 54 / 60;
+            using (var b = new SolidBrush(Ui.T.Track)) G.FillRectangle(b, r);
+            using (var b = new SolidBrush(Ui.T.Good)) G.FillRectangle(b, r.X, r.Y, Math.Min(f, y), r.Height);
+            if (f > y) using (var b = new SolidBrush(Ui.T.Warn)) G.FillRectangle(b, r.X + y, r.Y, Math.Min(f, z) - y, r.Height);
+            if (f > z) using (var b = new SolidBrush(Ui.T.Bad)) G.FillRectangle(b, r.X + z, r.Y, f - z, r.Height);
+            if (pk > 0) using (var b = new SolidBrush(pk > z ? Ui.T.Bad : pk > y ? Ui.T.Warn : Ui.T.Text)) G.FillRectangle(b, r.X + Math.Min(pk, r.Width - Ui.S(2)), r.Y - 1, Ui.S(2), r.Height + 2);
+        }
+        /// <summary>The last minute or so, newest at the right.</summary>
+        public void Spark(int x, int w, float[] v, double lo, double hi, Col c)
+        {
+            var r = Slot(x, w, .8); if (v == null || v.Length < 2 || w < 4) return;
+            var p = new List<PointF>(); float dx = (float)r.Width / (History.Keep - 1), x0 = r.Right - dx * (v.Length - 1);
+            for (int i = 0; i < v.Length; i++) { double q = (v[i] - lo) / (hi - lo); if (!(q > 0)) q = 0; if (q > 1) q = 1; p.Add(new PointF(x0 + i * dx, (float)(r.Bottom - 1 - q * (r.Height - 2)))); }
+            var old = G.SmoothingMode; G.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(Ui.T.Of(c), Math.Max(1f, Ui.K * 1.2f))) G.DrawLines(pen, p.ToArray());
+            G.SmoothingMode = old;
+        }
+        public void Dot(int x, Col c) { var old = G.SmoothingMode; G.SmoothingMode = SmoothingMode.AntiAlias; int d = Ui.S(8); using (var b = new SolidBrush(Ui.T.Of(c))) G.FillEllipse(b, X + x, Y + (h - d) / 2f, d, d); G.SmoothingMode = old; }
+    }
+
+    public class History
+    {
+        public const int Keep = 120;
+        readonly Dictionary<string, List<float>> d = new Dictionary<string, List<float>>();
+        public void Push(string k, float v) { List<float> l; if (!d.TryGetValue(k, out l)) d[k] = l = new List<float>(); l.Add(float.IsNaN(v) || float.IsInfinity(v) ? 0 : v); if (l.Count > Keep) l.RemoveAt(0); }
+        public float[] this[string k] { get { List<float> l; return d.TryGetValue(k, out l) ? l.ToArray() : new float[0]; } }
+    }
+
+    /// <summary>The room from above. Each speaker is a button, which the speaker test uses to ask where the sound came from.</summary>
+    public class RoomMap : Control
+    {
+        public class Box { public string[] Lines = new string[0]; public Col[] Ink = new Col[0]; public Col C = Col.White; public bool Lit; }
+        static readonly string[] names = { "FL", "C", "FR", "LFE", "SL", "SR", "BL", "BR" };
+        readonly Dictionary<string, Btn> b = new Dictionary<string, Btn>(); int ch; string you = "you";
+        public RoomMap(Action<string> click)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); AccessibleName = "Room";
+            foreach (string n in names) { string who = n; var x = new Btn(n == "LFE" ? "SUB" : n, delegate { if (click != null) click(who); }, SpeakerName(n)) { Still = true, TabStop = false }; b[n] = x; Controls.Add(x); }
+        }
+        public static string SpeakerName(string n)
+        {
+            switch (n) { case "FL": return "front left"; case "FR": return "front right"; case "C": return "centre"; case "LFE": return "subwoofer"; case "SL": return "side or rear left"; case "SR": return "side or rear right"; case "BL": return "back left"; default: return "back right"; }
+        }
+        public void Put(int channels, string who, bool ask, Func<string, Box> f)
+        {
+            bool moved = ch != channels; ch = channels; if (you != who) { you = who; Invalidate(); }
+            foreach (string n in names)
+            {
+                var x = b[n]; bool show = ch == 8 || (n != "BL" && n != "BR"); if (moved) x.Visible = show; if (!show) continue;
+                var y = f(n) ?? new Box(); x.Lines = y.Lines; x.LineInk = y.Ink; x.Ink = y.C; x.On = y.Lit; x.Still = !ask; x.TabStop = ask; x.Cursor = ask ? Cursors.Hand : Cursors.Default;
+                x.AccessibleName = SpeakerName(n) + " " + string.Join(" ", y.Lines); x.Invalidate();
+            }
+            if (moved) { PerformLayout(); Invalidate(); }
+        }
+        public const int Need = 312;
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e); if (b.Count < names.Length) return; int w = Ui.S(88), h = Ui.S(60);
+            Action<string, double, double> at = delegate(string n, double x, double y) { b[n].Bounds = new Rectangle(Ui.S(12) + (int)(x * (Width - w - Ui.S(24))), Ui.S(12) + (int)(y * (Height - h - Ui.S(24))), w, h); };
+            at("FL", 0, .05); at("C", .5, 0); at("FR", 1, .05); at("LFE", .5, .33);
+            if (ch == 8) { at("SL", 0, .56); at("SR", 1, .56); at("BL", .2, 1); at("BR", .8, 1); } else { at("SL", 0, .95); at("SR", 1, .95); }
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; g.Clear(Ui.T.Bg); using (var p = new Pen(Ui.T.Line)) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            g.SmoothingMode = SmoothingMode.AntiAlias; int d = Ui.S(26), cx = Width / 2, cy = Ui.S(12) + (int)(.72 * (Height - Ui.S(24)));
+            using (var br = new SolidBrush(Ui.T.Dim)) g.FillEllipse(br, cx - d / 2, cy - d / 2, d, d);
+            int tw = Math.Min(Width / 2, Ui.Width(you, Ui.Small) + 4); Ui.Text(g, you, Ui.Small, new Rectangle(cx - tw / 2, cy + d / 2 + 2, tw, Ui.S(18)), Ui.T.Text, Ui.Center, true);
+        }
+    }
+
+    // ======================================================================== icons
+    /// <summary>What the icon in the notification area says: which speakers play, and whether all is well.</summary>
+    public struct Look { public string Lit; public Col C, Middle; public string Key { get { return Lit + (int)C + "/" + (int)Middle; } } }
+
+    /// <summary>The room from above: you in the middle, five speakers around you. The ones that play are lit.</summary>
+    public static class RoomIcon
+    {
+        static readonly Dictionary<string, double> at = new Dictionary<string, double> { { "C", 0 }, { "FL", -52 }, { "FR", 52 }, { "SL", -128 }, { "SR", 128 } };
+        const string All = "C FL FR SL SR";
+        // fixed colours: the taskbar can be dark while the apps are light, and the other way round
+        static Color Of(Col c)
+        {
+            switch (c) { case Col.Green: return Color.FromArgb(0x2F, 0xB3, 0x4A); case Col.Cyan: return Color.FromArgb(0x2B, 0x9A, 0xEB); case Col.Yellow: return Color.FromArgb(0xE8, 0xA2, 0x1A); case Col.Red: return Color.FromArgb(0xE8, 0x44, 0x38); default: return Color.FromArgb(0x92, 0x92, 0x92); }
+        }
+        public static Look For(State s)
+        {
+            string sev = s.D.Sev; var shm = s.C.Shm; bool live = shm != null && shm.PluginFresh;
+            if (s.Blind) return new Look { Lit = "", C = Col.Gray, Middle = Col.Cyan };
+            if (sev == "halt" || sev == "stop") return new Look { Lit = "", C = Col.Gray, Middle = Col.Red };
+            if (sev == "pause" || sev == "tvoff" || s.C.Suspended) return new Look { Lit = "", C = Col.Gray, Middle = Col.Gray };
+            if (s.C.Mode == "off") return new Look { Lit = "FL FR", C = Col.Cyan, Middle = Col.Cyan };
+            Col c = sev == "warn" ? Col.Yellow : live && shm.Mode == 2 ? Col.Cyan : Col.Green;
+            return sev == "idle" ? new Look { Lit = "", C = Col.Gray, Middle = Col.Green } : new Look { Lit = All, C = c, Middle = c };
+        }
+        public static void Draw(Graphics g, float size, Look k)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias; g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            float mid = size / 2, ring = size * .375f, dot = size * .235f, me = size * .27f;
+            foreach (var p in at)
+            {
+                bool lit = k.Lit.Split(' ').Contains(p.Key); float d = lit ? dot : dot * .72f; double a = p.Value * Math.PI / 180;
+                using (var b = new SolidBrush(Of(lit ? k.C : Col.Gray))) g.FillEllipse(b, mid + ring * (float)Math.Sin(a) - d / 2, mid - ring * (float)Math.Cos(a) - d / 2, d, d);
+            }
+            using (var b = new SolidBrush(Of(k.Middle))) g.FillEllipse(b, mid - me / 2, mid - me / 2, me, me);
+        }
+        public static Bitmap Picture(int size, Look k, bool tile)
+        {
+            var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                if (tile)
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias; float r = size * .36f, w = size - .5f;
+                    using (var p = new GraphicsPath()) { p.AddArc(0, 0, r, r, 180, 90); p.AddArc(w - r, 0, r, r, 270, 90); p.AddArc(w - r, w - r, r, r, 0, 90); p.AddArc(0, w - r, r, r, 90, 90); p.CloseFigure(); using (var b = new SolidBrush(Color.FromArgb(0x20, 0x28, 0x30))) g.FillPath(b, p); }
+                    g.TranslateTransform(size * .1f, size * .1f); Draw(g, size * .8f, k);
+                }
+                else Draw(g, size, k);
+            }
+            return bmp;
+        }
+        public static Icon Tray(int size, Look k)
+        {
+            using (var b = Picture(size, k, false))
+            {
+                IntPtr h = b.GetHicon();
+                try { using (var i = Icon.FromHandle(h)) return (Icon)i.Clone(); } finally { DestroyIcon(h); }
+            }
+        }
+        [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+        /// <summary>The program's own icon as an .ico file. Roomfill.ps1 has it written, then builds it into the exe.</summary>
+        public static void Write(Stream to)
+        {
+            int[] sizes = { 16, 20, 24, 32, 40, 48, 64, 256 }; var k = new Look { Lit = All, C = Col.Green, Middle = Col.Cyan };
+            var png = sizes.Select(delegate(int n) { using (var b = Picture(n, k, true)) using (var m = new MemoryStream()) { b.Save(m, ImageFormat.Png); return m.ToArray(); } }).ToList();
+            var w = new BinaryWriter(to); w.Write((short)0); w.Write((short)1); w.Write((short)sizes.Length); int at0 = 6 + 16 * sizes.Length;
+            for (int i = 0; i < sizes.Length; i++) { w.Write((byte)(sizes[i] & 255)); w.Write((byte)(sizes[i] & 255)); w.Write((short)0); w.Write((short)1); w.Write((short)32); w.Write(png[i].Length); w.Write(at0); at0 += png[i].Length; }
+            foreach (var p in png) w.Write(p); w.Flush();
+        }
+        public static Icon App() { using (var m = new MemoryStream()) { Write(m); m.Position = 0; return new Icon(m, SystemInformation.IconSize); } }
+    }
+}
+'@
+$DashSrc["Pages.cs"] = @'
+// Roomfill's window, part 4: the pages. Each one gets a State four times a second (Put), places its controls for a width (Lay),
+// and answers a few keys. Whatever changes something goes to the engine; a page never waits for it.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace RoomfillDash
+{
+    /// <summary>What the pages may ask for. The window answers with the engine; the self-test with nothing.</summary>
+    public class Hands
+    {
+        public Engine E; public Action<string> Spy; public Action<string> Go = delegate { }; public Func<string, string, string> Ask = delegate { return null; }; public Action<string> Copy = delegate { };
+        public void Do(string cmd) { if (Spy != null) Spy(cmd); if (E != null) E.Do(cmd); }
+    }
+
+    public abstract class Page : Panel
+    {
+        protected readonly Hands H; protected readonly Panel Body = new Panel(); protected const int Gap = 10; public State S = new State();
+        protected Page(Hands h) { H = h; AutoScroll = true; BackColor = Body.BackColor = Ui.T.Bg; Controls.Add(Body); HandleCreated += delegate { Ui.DarkBars(Handle, Ui.T.Dark); }; }
+        /// <summary>Places everything for this width and returns the height used.</summary>
+        protected abstract int Lay(int w);
+        protected abstract void Show(State s);
+        public virtual bool Key(Keys k) { return false; }
+        /// <summary>The page comes to the front or goes away.</summary>
+        public virtual void Front(bool on) { }
+        public void Put(State s) { S = s; Show(s); Arrange(); }
+        public void Arrange()
+        {
+            if (Width < 50) return;
+            int bar = SystemInformation.VerticalScrollBarWidth, w = Width, h = Lay(w); if (h > Height) { w -= bar; h = Lay(w); }
+            var want = new Size(w, Math.Max(h, 1)); if (Body.Size != want) Body.Size = want;
+        }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); Arrange(); }
+        /// <summary>A click must not make the page jump.</summary>
+        protected override Point ScrollToControl(Control c) { return c is Btn && !((Btn)c).Focused ? DisplayRectangle.Location : base.ScrollToControl(c); }
+        protected static void At(Control c, int x, int y, int w, int h) { var r = new Rectangle(x, y, w, h); if (c.Bounds != r) c.Bounds = r; }
+        /// <summary>Left to right, on to the next line when full. Returns the bottom.</summary>
+        protected static int Flow(IEnumerable<Control> l, int x, int y, int w, int gap)
+        {
+            int cx = x, bottom = y, line = 0;
+            foreach (var c in l) { if (cx > x && cx + c.Width > x + w) { cx = x; y += line + Ui.S(8); line = 0; } At(c, cx, y, c.Width, c.Height); cx += c.Width + gap; line = Math.Max(line, c.Height); bottom = y + line; }
+            return bottom;
+        }
+        // Control.Visible answers no for everything on a page that isn't in front, so what was asked for is kept here.
+        readonly Dictionary<Control, bool> seen = new Dictionary<Control, bool>();
+        protected void See(Control c, bool on) { if (Seen(c) == on && seen.ContainsKey(c)) return; seen[c] = on; c.Visible = on; }
+        protected bool Seen(Control c) { bool on; return !seen.TryGetValue(c, out on) || on; }
+    }
+
+    // ======================================================================== status
+    public class StatusPage : Page
+    {
+        readonly Btn ai, dsp, off, night, v0, v3, v6, seat, stereo, tv, tuning, logs; readonly List<Control> groups = new List<Control>(); readonly Group seatGroup;
+        readonly Card path, levels, sources, upmix, aiCard, res, events; readonly History hist = new History();
+
+        public StatusPage(Hands h) : base(h)
+        {
+            ai = new Btn("Surround + AI", delegate { H.Do("ai"); }, "Stereo becomes surround, and the AI keeps dialogue in the centre  (1; A switches the AI)");
+            dsp = new Btn("Surround", delegate { H.Do("dsp"); }, "Stereo becomes surround, without the AI");
+            off = new Btn("Original stereo", delegate { H.Do("off"); }, "Stereo stays on the front speakers; real 5.1/7.1 still passes through  (2)");
+            night = new Btn("Night mode", delegate { H.Do("night"); }, "Holds back whatever is much louder than the dialogue  (N)");
+            v0 = new Btn("Normal", delegate { H.Do("boost 0"); }, "Voices as they are  (V goes round)"); v3 = new Btn("+3 dB", delegate { H.Do("boost 3"); }, "Voices 3 dB over the rest  (V goes round)"); v6 = new Btn("+6 dB", delegate { H.Do("boost 6"); }, "Voices 6 dB over the rest  (V goes round)");
+            seat = new Btn("Off", SeatMenu, "The seat the PC's sound is corrected for  (C goes round)"); seat.Fit(130);
+            stereo = new Btn("Stereo only", delegate { H.Do("layout"); }, "Sets the TV output to two channels, for example for a headphone game  (L)");
+            tv = new Btn("Play on the TV", delegate { H.Do("output_tv"); }, "Makes the TV the Windows output  (O)");
+            tuning = new Btn("Tuning", delegate { H.Do("tuning"); }, "Opens tuning.txt  (E)"); logs = new Btn("Logs", delegate { H.Do("logs"); }, "Opens the log folder  (G)");
+            seatGroup = new Group("Seat", false, seat);
+            groups.AddRange(new Control[] { new Group("Sound", true, ai, dsp, off), new Group("Voices", true, v0, v3, v6), new Group("Loud effects", false, night), seatGroup, new Group("Output", false, tv, stereo), new Group("Files", false, tuning, logs) });
+            path = new Card("Signal path", DrawPath); levels = new Card("Levels", DrawLevels); sources = new Card("Sources", DrawSources); upmix = new Card("Upmix", DrawUpmix);
+            aiCard = new Card("AI", DrawAi) { Note = "DeepFilterNet3 + YAMNet" }; res = new Card("Resources", DrawRes); events = new Card("Events", DrawEvents);
+            Body.Controls.AddRange(groups.ToArray()); Body.Controls.AddRange(new Control[] { path, levels, sources, upmix, aiCard, res, events });
+        }
+
+        void SeatMenu()
+        {
+            var m = new ContextMenuStrip(); Menus.Dress(m); Menus.Seats(m.Items, S, H.Do); m.Closed += delegate { BeginInvoke(new Action(m.Dispose)); };
+            m.Show(seat, new Point(0, seat.Height));
+        }
+
+        protected override void Show(State s)
+        {
+            var c = s.C; bool can = !s.Blind && !c.Suspended && s.Busy.Length == 0;
+            ai.Put("Surround + AI", c.Mode == "ai", can && c.AiInstalled); dsp.Put("Surround", c.Mode == "dsp", can); off.Put("Original stereo", c.Mode == "off" && !s.Blind, can);
+            night.Put("Night mode", c.Night > 0, can);
+            v0.Put("Normal", c.Boost < .25 && !s.Blind, can); v3.Put("+3 dB", c.Boost >= .25 && c.Boost < .75, can); v6.Put("+6 dB", c.Boost >= .75, can);
+            string name = s.Room.InUse != null ? s.Room.InUse.Name : s.Room.ActiveSeat < 0 ? "Your own" : "Off"; bool wide = seat.Text != name;
+            seat.Put(name, s.Room.ActiveSeat != 0, !s.Blind); if (wide) { seat.Fit(130); seatGroup.Arrange(); }
+            stereo.Put("Stereo only", c.Layout == "stereo", can); tv.Put("Play on the TV", false, !s.Blind && c.Au != null && c.Au.Target != null && c.Au.Target.Active && (c.Au.Default == null || c.Au.Default.Id != c.Au.Target.Id));
+            var shm = c.Shm;
+            if (shm != null && shm.PluginFresh) { hist.Push("corr", shm.Corr); hist.Push("centre", shm.CentreShare); hist.Push("rear", shm.RearShare); hist.Push("dlg", shm.Dialogue); hist.Push("infer", shm.InferMs); }
+            if (shm != null && shm.TeleFresh) { hist.Push("cpu", shm.CpuOther); hist.Push("gpu", shm.Gpu); }
+            bool live = Live;
+            levels.Note = live ? "dBFS, from the plugin" : c.Au != null && c.Au.TargetPeaks.Length > 0 ? "peaks, from Windows" : "";
+            upmix.Note = live ? Ui.N("limiter {0:0.0} dB", shm.LimiterDb) : "";
+            path.Note = "layout " + c.Layout + (c.K.Format.Length > 0 ? " \u2192 " + c.K.Format.Replace(" 48000 Hz", "") : "");
+            foreach (var x in new[] { path, levels, sources, upmix, aiCard, res, events }) x.Invalidate();
+        }
+        bool Live { get { return S.C.Shm != null && S.C.Shm.PluginFresh; } }
+
+        /// <summary>The six stages in one row, or in two when the window is narrow.</summary>
+        static int Across(int n, int w) { return w >= n * Ui.S(124) ? n : 3; }
+        int NotesHeight(int w) { int h = 0; foreach (var n in S.D.Notes) h += Ui.Height(Ui.Clean(n.T), Ui.Body, w - Ui.S(18)) + Ui.S(4); return h; }
+
+        protected override int Lay(int w)
+        {
+            int p = Ui.S(16), g = Ui.S(Gap), iw = w - 2 * p, y = Flow(groups, p, Ui.S(4), iw, Ui.S(18)) + Ui.S(12);
+            int pw = iw - 2 * Ui.S(Card.Pad), h = Ui.S(Card.Head) + Ui.S(4) + (S.D.Stages.Count > Across(6, pw) ? 2 : 1) * Ui.S(44) + NotesHeight(pw) + Ui.S(4); At(path, p, y, iw, h); y += h + g;
+            bool wide = w >= Ui.S(640); int cw = wide ? (iw - g) / 2 : iw, x2 = wide ? p + cw + g : p;
+            int lv = Live && S.C.Shm.Channels == 8 ? 10 : 8, up = 8, total = Math.Max(lv + 5, up + 6);
+            if (wide)
+            {
+                At(levels, p, y, cw, Card.For(lv)); At(sources, p, y + Card.For(lv) + g, cw, Card.For(total - lv));
+                At(upmix, x2, y, cw, Card.For(up)); At(aiCard, x2, y + Card.For(up) + g, cw, Card.For(total - up)); y += Card.For(up) + g + Card.For(total - up) + g;
+                At(res, p, y, cw, Card.For(6)); At(events, x2, y, cw, Card.For(6)); return y + Card.For(6) + p;
+            }
+            foreach (var t in new[] { Tuple.Create(levels, lv), Tuple.Create(sources, 5), Tuple.Create(upmix, up), Tuple.Create(aiCard, 6), Tuple.Create(res, 6), Tuple.Create(events, 6) }) { At(t.Item1, p, y, cw, Card.For(t.Item2)); y += Card.For(t.Item2) + g; }
+            return y + p - g;
+        }
+
+        // ---------------------------------------------------------------- drawing
+        void DrawPath(Cv v)
+        {
+            var g = v.G; int n = S.D.Stages.Count, y = v.Y;
+            if (n == 0) { v.Text(S.Blind ? "hidden while the blind test runs" : "looking ...", 0, v.W, Col.DarkGray); return; }
+            int across = Across(n, v.W), cell = v.W / across, top = y;
+            for (int i = 0; i < n; i++)
+            {
+                var st = S.D.Stages[i]; int col = i % across, x = v.X + col * cell; y = top + i / across * Ui.S(44);
+                Ui.Text(g, st.Label == "EQUALIZER APO" ? "Equalizer APO" : st.Label == "TV / BAR" ? "TV / soundbar" : st.Label == "AI ASSIST" ? "AI" : Ui.Cap(st.Label.ToLowerInvariant()), Ui.Small, new Rectangle(x, y, cell - Ui.S(18), Ui.S(18)), Ui.T.Dim);
+                v.Y = y + Ui.S(19); v.Dot(col * cell, st.C); Ui.Text(g, Ui.Clean(st.Text), Ui.Bold, new Rectangle(x + Ui.S(13), v.Y, cell - Ui.S(29), Ui.S(20)), Ui.T.Of(st.C));
+                if (i < n - 1 && col < across - 1) Ui.Text(g, "\u203A", Ui.Title, new Rectangle(x + cell - Ui.S(18), y + Ui.S(6), Ui.S(17), Ui.S(24)), Ui.T.Faint);
+            }
+            y += Ui.S(44);
+            foreach (var note in S.D.Notes)
+            {
+                string t = Ui.Clean(note.T); int w = v.W - Ui.S(18), h = Ui.Height(t, Ui.Body, w);
+                Ui.Text(g, "\u25B2", Ui.Small, new Rectangle(v.X, y, Ui.S(18), Ui.S(18)), Ui.T.Of(note.C)); Ui.Wrapped(g, t, Ui.Body, new Rectangle(v.X + Ui.S(18), y, w, h + 2), Ui.T.Of(note.C)); y += h + Ui.S(4);
+            }
+        }
+
+        static void Level(Cv v, string side, string name, double rms, double peak)
+        {
+            v.Text(side, 0, Ui.S(30), Col.DarkGray); v.Text(name, Ui.S(31), Ui.S(32), name == "C" || name == "L" || name == "R" ? Col.White : Col.Gray);
+            v.Meter(Ui.S(64), v.W - Ui.S(64) - Ui.S(50), rms, peak); v.Text(Ui.Db(rms), v.W - Ui.S(44), Ui.S(44), Col.White, Ui.Right); v.Next();
+        }
+        void DrawLevels(Cv v)
+        {
+            var shm = S.C.Shm; var au = S.C.Au;
+            if (Live)
+            {
+                for (int i = 0; i < 2; i++) Level(v, i == 0 ? "in" : "", i == 0 ? "L" : "R", shm.InRms[i], shm.InPeak[i]);
+                string[] n = shm.Channels == 8 ? new[] { "FL", "FR", "C", "LFE", "BL", "BR", "SL", "SR" } : new[] { "FL", "FR", "C", "LFE", "SL", "SR" };
+                for (int i = 0; i < n.Length; i++) Level(v, i == 0 ? "out" : "", n[i], shm.OutRms[i], shm.OutPeak[i]);
+            }
+            else if (au != null && au.TargetPeaks.Length > 0)
+            {
+                string[] n = { "FL", "FR", "C", "LFE", "SL", "SR", "BL", "BR" };
+                for (int i = 0; i < Math.Min(n.Length, au.TargetPeaks.Length); i++) Level(v, i == 0 ? "out" : "", n[i], au.TargetPeaks[i], au.TargetPeaks[i]);
+            }
+            else v.Text(S.Blind ? "hidden while the blind test runs" : "no signal: nothing reaches the TV", 0, v.W, Col.DarkGray);
+        }
+
+        void DrawSources(Cv v)
+        {
+            var l = S.C.Au == null ? new List<Session>() : S.C.Au.Sessions.Where(s => s.Process != "system sounds" || s.Active).OrderBy(s => s.Active ? 0 : 1).ThenBy(s => -s.Peak).Take(5).ToList();
+            if (l.Count == 0) { v.Text(S.Blind ? "hidden while the blind test runs" : "no app has audio open", 0, v.W, Col.DarkGray); return; }
+            foreach (var s in l)
+            {
+                int nw = Ui.S(120), dw = s.OnTarget ? 0 : Ui.S(86), mw = v.W - nw - Ui.S(20) - dw - Ui.S(54);
+                v.Dot(0, s.Active ? Col.Green : Col.DarkGray); v.Text(s.Process, Ui.S(14), nw - Ui.S(8), s.Active ? Col.White : Col.DarkGray, Ui.Left, true);
+                if (s.Active) { v.Meter(nw + Ui.S(14), mw, s.Peak, s.Peak); v.Text(Ui.Db(s.Peak), nw + Ui.S(14) + mw + Ui.S(4), Ui.S(44), Col.White, Ui.Right); } else v.Text("paused", nw + Ui.S(14), Ui.S(80), Col.DarkGray);
+                if (dw > 0) v.Text("other output", v.W - dw, dw, Col.Yellow, Ui.Right);
+                v.Next();
+            }
+        }
+
+        void Share(Cv v, string label, double x, string say, Col c, string key, double lo, double hi)
+        {
+            int l = Ui.S(96), b = Ui.S(80), n = Ui.S(74); v.Label(label); v.Bar(l, b, x, c); v.Text(say, l + b, n - Ui.S(8), Col.White, Ui.Right); v.Spark(l + b + n, v.W - l - b - n, hist[key], lo, hi, c); v.Next();
+        }
+        void DrawUpmix(Cv v)
+        {
+            var shm = S.C.Shm; var c = S.C;
+            if (!Live) { v.Text(S.Blind ? "hidden while the blind test runs" : c.Mode == "off" ? "off: stereo stays stereo" : "waiting for sound", 0, v.W, Col.DarkGray); return; }
+            Share(v, "Width", 1 - shm.Corr, Ui.N("corr {0:0.00}", shm.Corr), Col.Cyan, "corr", 1, -1);
+            Share(v, "To centre", shm.CentreShare, Ui.N("{0:0}%", 100 * shm.CentreShare), Col.White, "centre", 0, 1);
+            Share(v, "To rears", shm.RearShare, Ui.N("{0:0}%", 100 * shm.RearShare), Col.Cyan, "rear", 0, .6);
+            float[] p = shm.Params, a = shm.Applied; int t = (v.W - Ui.S(96)) / 3;
+            v.Label("Dials"); string[] dn = { "centre", "rears", "lock" }; for (int i = 0; i < 3; i++) v.Text(Ui.N("{0} {1:0.00}", dn[i], p[2 + i] + a[i]), Ui.S(96) + i * t, t); v.Next();
+            if (c.Mode == "ai") { v.Label("By scene"); for (int i = 0; i < 3; i++) v.Text(Ui.N("{0:+0.00;-0.00;0.00}", a[i]), Ui.S(96) + i * t, t, Col.Magenta); v.Next(); }
+            bool acts = shm.Mode == 1 || shm.Mode == 2;
+            if (c.ExtrasReached && c.Mode != "off" && c.Night > 0) v.Row("Night mode", acts && shm.NightDb < -0.5 ? Ui.N("holding back {0:0.0} dB", -shm.NightDb) : "on, nothing too loud", acts && shm.NightDb < -0.5 ? Col.Yellow : Col.White);
+            if (c.ExtrasReached && c.Mode != "off" && c.Boost > 0) v.Row("Voices", Ui.N("+{0:0.#} dB over the rest", 6 * c.Boost) + (shm.Mode == 1 && (c.Mode != "ai" || shm.NnWeight < 0.3) ? " (waits for the AI)" : ""));
+            var up = TimeSpan.FromSeconds(shm.Hops / 100.0); v.Row("Upmixed", (up.TotalHours >= 1 ? Ui.N("{0} h {1:00} m", (int)up.TotalHours, up.Minutes) : Ui.N("{0} m {1:00} s", up.Minutes, up.Seconds)) + Ui.N(" so far, {0:0}% wet", 100 * shm.MixW), Col.Gray);
+        }
+
+        void DrawAi(Cv v)
+        {
+            var shm = S.C.Shm; var c = S.C;
+            string no = S.Blind ? "hidden while the blind test runs" : !c.AiInstalled ? "not installed (reinstall without -NoAI)" : c.Mode != "ai" ? "off in this mode" : shm == null || !shm.SideFresh ? (Live ? "the AI is NOT running" : "waiting for sound") : "";
+            if (no.Length > 0) { v.Text(no, 0, v.W, no.Contains("NOT") ? Col.Red : Col.DarkGray); return; }
+            int ss = Math.Max(0, Math.Min(3, shm.SideState)); Col sc = ss == 1 ? Col.Green : ss == 2 ? Col.Yellow : Col.DarkGray;
+            v.Label("State"); v.Dot(Ui.S(96), sc); v.Text(new[] { "starting", "active", "yielding", "idle" }[ss], Ui.S(110), Ui.S(66), sc); v.Text((shm.Flags & 8) != 0 ? "on GPU (DirectML)" : "on CPU", Ui.S(176), v.W - Ui.S(176), Col.Gray); v.Next();
+            if (ss == 2) v.Row("Paused for", shm.Reason, Col.Yellow, true);
+            if (ss == 1)
+            {
+                float d = Live ? shm.Dialogue : 0; Share(v, "Dialogue", d, Ui.N("{0:0}%", 100 * d), Col.Yellow, "dlg", 0, 1);
+                int l = Ui.S(96); v.Label("Inference"); v.Text(Ui.N("{0:0.0} ms", shm.InferMs), l, Ui.S(60)); v.Text(Ui.N("w {0:0.00} age {1:0}", shm.NnWeight, shm.MaskAge), l + Ui.S(60), Ui.S(94), Col.DarkGray); v.Spark(l + Ui.S(154), v.W - l - Ui.S(154), hist["infer"], 0, 40, Col.Cyan); v.Next();
+            }
+            if ((shm.Flags & 32) == 0) { v.Row("Scene", "classifier not loaded", Col.DarkGray); return; }
+            int half = (v.W - Ui.S(96)) / 2;
+            for (int i = 0; i < 4; i++)
+            {
+                if (i % 2 == 0) v.Label(i == 0 ? "Scene" : ""); bool on = shm.SceneId == i + 1; int x = Ui.S(96) + (i % 2) * half;
+                v.Text(Dashboard.SceneNames[i], x, Ui.S(54), on ? Col.Magenta : Col.DarkGray); v.Bar(x + Ui.S(55), half - Ui.S(103), shm.Score[i], on ? Col.Magenta : Col.DarkGray); v.Text(Ui.N("{0:0.00}", shm.Score[i]), x + half - Ui.S(44), Ui.S(36), on ? Col.White : Col.DarkGray);
+                if (i % 2 == 1) v.Next();
+            }
+        }
+
+        void DrawRes(Cv v)
+        {
+            var shm = S.C.Shm; var c = S.C; int l = Ui.S(96);
+            if (shm != null && shm.TeleFresh)
+            {
+                v.Row("AI process", Ui.N("CPU {0:0.0}%   {1:0} MB   GPU time {2:0}%", shm.OwnCpu, shm.OwnMb, shm.Duty));
+                int half = (v.W - l) / 2; v.Label("This PC"); v.Text(Ui.N("CPU {0:0}%", shm.CpuOther), l, Ui.S(66)); v.Spark(l + Ui.S(66), half - Ui.S(74), hist["cpu"], 0, 100, Col.Gray);
+                v.Text(shm.Gpu < 0 ? "GPU -" : Ui.N("GPU {0:0}%", shm.Gpu), l + half, Ui.S(66)); v.Spark(l + half + Ui.S(66), half - Ui.S(66), hist["gpu"], 0, 100, Col.Gray); v.Next();
+                v.Row("Graphics", (shm.VramTot > 0 ? Ui.N("memory {0:0.0} of {1:0.0} GB   ", shm.Vram / 1024, shm.VramTot / 1024) : "") + (shm.Temp > 0 ? Ui.N("{0:0} \u00B0C", shm.Temp) : ""), shm.Temp > 80 ? Col.Yellow : Col.White);
+                string why = (shm.Flags & 1) != 0 ? "never yields while VLC plays" : (shm.Flags & 2) != 0 ? "armed; a Steam game runs" : (shm.Flags & 4) != 0 ? "armed; a fullscreen app runs" : "armed: yields to games, heavy load";
+                v.Row("Yield guard", shm.SideState == 2 ? "yielding to " + shm.Reason : why, shm.SideState == 2 ? Col.Yellow : Col.Gray, shm.SideState == 2);
+            }
+            else v.Row("AI process", S.Blind ? "hidden during the test" : c.Mode == "ai" ? "reports once sound has played" : "not used in this mode", Col.DarkGray);
+            v.Row("Audio engine", c.Audiodg == "-" ? "-" : c.Audiodg == "asleep" ? "asleep" : "CPU " + c.Audiodg, Col.Gray);
+            var w = c.Web;
+            if (w == null || !w.Running) v.Row("Phone page", "off", Col.DarkGray);
+            else if (w.LocalhostOnly) v.Row("Phone page", "only this PC can reach it", Col.Yellow);
+            else if (w.Net != null && w.Net.Checked && !w.Net.OkForLan) v.Row("Phone page", "blocked by the firewall", Col.Yellow);
+            else v.Row("Phone page", w.ConnectedPhones > 0 ? w.ConnectedPhones + (w.ConnectedPhones == 1 ? " phone" : " phones") + " connected" : "on, no phone connected", w.ConnectedPhones > 0 ? Col.Green : Col.Gray);
+        }
+
+        void DrawEvents(Cv v)
+        {
+            if (S.Events.Count == 0) { v.Text("changes appear here as they happen", 0, v.W, Col.DarkGray); return; }
+            foreach (var e in S.Events.Take(6)) { v.Text(e.Item1, 0, Ui.S(58), Col.DarkGray); v.Text(Ui.Clean(e.Item2), Ui.S(62), v.W - Ui.S(62), e.Item3, Ui.Left, true); v.Next(); }
+        }
+
+        public override bool Key(Keys k)
+        {
+            switch (k)
+            {
+                case Keys.D1: case Keys.NumPad1: H.Do("upmix"); return true;
+                case Keys.D2: case Keys.NumPad2: H.Do("off"); return true;
+                case Keys.A: H.Do("ai_toggle"); return true;
+                case Keys.N: H.Do("night"); return true;
+                case Keys.V: H.Do("voices"); return true;
+                case Keys.C: H.Do("seat_next"); return true;
+                case Keys.L: H.Do("layout"); return true;
+                case Keys.O: H.Do("output_tv"); return true;
+                case Keys.E: H.Do("tuning"); return true;
+                case Keys.G: H.Do("logs"); return true;
+                default: return false;
+            }
+        }
+    }
+
+    // ======================================================================== speaker test
+    public class SpeakerPage : Page
+    {
+        readonly Btn start, ok, silent, repeat, stop; readonly TextBlock head = new TextBlock(false), side = new TextBlock(false); readonly RoomMap map;
+        public SpeakerPage(Hands h) : base(h)
+        {
+            start = new Btn("Start the test", delegate { if (H.E != null) H.E.SpkStart(); }, "Enter");
+            ok = new Btn("Heard it there", delegate { Answer("ok", ""); }, "Enter"); silent = new Btn("Silent", delegate { Answer("silent", ""); }, "S"); repeat = new Btn("Play again", delegate { if (H.E != null) H.E.SpkRepeat(); }, "R"); stop = new Btn("Stop", delegate { if (H.E != null) H.E.SpkStop(); }, "Esc");
+            map = new RoomMap(delegate(string n) { if (Asking) Answer(n == S.Spk.Current ? "ok" : "wrong", n == S.Spk.Current ? "" : n); });
+            Body.Controls.AddRange(new Control[] { head, start, ok, silent, repeat, stop, map, side });
+        }
+        bool Asking { get { return S.Spk.Phase == "playing" || S.Spk.Phase == "waiting"; } }
+        void Answer(string what, string heard) { if (H.E != null && Asking) H.E.SpkAnswer(what, heard, S.Spk.Index); }
+
+        protected override void Show(State s)
+        {
+            var t = s.Spk; bool ask = Asking, over = t.Phase == "done" || t.Phase == "aborted";
+            head.Begin();
+            if (ask)
+            {
+                head.Add(Ui.Cap(t.CurrentLabel.Length > 0 ? t.CurrentLabel : t.Current) + " (" + (t.Current == "LFE" ? "SUB" : t.Current) + ")", t.Playing ? Col.Green : Col.White, Ui.Big);
+                head.Add("Speaker " + (t.Index + 1) + " of " + t.Total + ". " + (t.Playing ? "Playing pink noise ..." : "Did you hear it from the right place? If it came from somewhere else, click the speaker you heard."), Col.Gray);
+            }
+            else if (t.Phase == "starting") { head.Add("Getting ready", Col.White, Ui.Big); head.Add("Switching Roomfill off first, so that it can't spread the tones. It comes back afterwards (" + t.PrevMode + ")."); }
+            else
+            {
+                head.Add(t.Phase == "aborted" ? "Test stopped" : over ? "Finished" : "Does every speaker play in its place?", Col.White, Ui.Title);
+                if (over) head.Add(t.Summary, t.Results.Count > 0 && t.Results.All(r => r.Result == "ok") ? Col.Green : Col.Yellow);
+                else head.Add("Quiet pink noise, 2 seconds from each speaker in turn; you say whether it came from there. Roomfill is off while it runs. The phone can answer too.");
+            }
+            head.End();
+            side.Begin();
+            if (t.Phase == "error") side.Warn(t.Error);
+            if (!ask && t.Phase != "starting")
+            {
+                if (t.PreflightOk) side.Add("Ready: the TV is the output, in surround, and nothing else plays.", Col.Green, null, "\u25CF"); else if (t.Phase != "error") foreach (string i in t.PreflightIssues) side.Warn(i);
+            }
+            foreach (string f in t.Fixes) side.Add(f, over && t.Results.All(r => r.Result == "ok") ? Col.Green : Col.Yellow, null, "", 4);
+            if (over && t.PrevMode != "off") side.Add("Your mode (" + t.PrevMode + "): " + (t.ModeRestored ? "restored." : "coming back ..."), Col.Gray, null, "", 4);
+            if (over && t.ReportPath.Length > 0) side.Add("Saved: " + t.ReportPath, Col.DarkGray, Ui.Small, "", 4);
+            side.End();
+            map.Put(t.LayoutCh, "you", ask, delegate(string n)
+            {
+                var r = t.Results.FirstOrDefault(x => x.Expected == n); bool now = ask && t.Current == n; var b = new RoomMap.Box { Lit = now && t.Playing };
+                if (now) { b.C = Col.Cyan; b.Lines = new[] { t.Playing ? "playing" : "this one?" }; b.Ink = new[] { Col.Cyan }; }
+                else if (r != null) { b.C = r.Result == "ok" ? Col.Green : r.Result == "wrong" ? Col.Yellow : Col.Red; b.Lines = new[] { r.Result == "wrong" ? "heard at " + (r.HeardAt == "LFE" ? "SUB" : r.HeardAt) : r.Result }; b.Ink = new[] { b.C }; }
+                return b;
+            });
+            See(start, !ask && t.Phase != "starting"); start.Put(over ? "Run it again" : "Start the test", false, true); start.Fit();
+            See(ok, ask); See(silent, ask); See(repeat, ask); See(stop, ask || t.Phase == "starting");
+        }
+        protected override int Lay(int w)
+        {
+            int p = Ui.S(16), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(6);
+            y = Flow(new Control[] { start, ok, silent, repeat, stop }.Where(Seen), p, y, iw, Ui.S(8)) + Ui.S(14); if (y < Ui.S(60)) y = Ui.S(60);
+            int mw = w >= Ui.S(720) ? iw * 6 / 10 : iw; At(map, p, y, mw, Ui.S(RoomMap.Need + 30));
+            if (mw < iw) { int sw = iw - mw - p; At(side, p + mw + p, y, sw, side.HeightFor(sw) + 4); return Math.Max(map.Bottom, side.Bottom) + p; }
+            At(side, p, map.Bottom + p, iw, side.HeightFor(iw) + 4); return side.Bottom + p;
+        }
+        public override bool Key(Keys k)
+        {
+            if (k == Keys.Enter) { if (Asking) Answer("ok", ""); else if (H.E != null && S.Spk.Phase != "starting") H.E.SpkStart(); return true; }
+            if (k == Keys.Escape && S.Spk.Active) { if (H.E != null) H.E.SpkStop(); return true; }
+            if (k == Keys.S && Asking) { Answer("silent", ""); return true; }
+            if (k == Keys.R && Asking) { if (H.E != null) H.E.SpkRepeat(); return true; }
+            return S.Spk.Active;
+        }
+    }
+
+    // ======================================================================== room check and seats
+    public class RoomPage : Page
+    {
+        readonly TextBlock head = new TextBlock(false), side = new TextBlock(false), result = new TextBlock(false); readonly RoomMap map = new RoomMap(null); readonly Btn off, phone, firewall, stop; readonly Card progress, mic;
+        readonly List<Btn> use = new List<Btn>(), ren = new List<Btn>(); readonly List<TextBlock> info = new List<TextBlock>(); string seatSig = "-";
+        public RoomPage(Hands h) : base(h)
+        {
+            off = new Btn("No correction", delegate { H.Do("seat 0"); }, "0"); phone = new Btn("Measure with the phone", delegate { H.Do("web_on"); H.Go("phone"); }, "Shows the code for the phone; the measuring starts there, in its Room check tab  (P)");
+            firewall = new Btn("Fix the firewall", delegate { H.Do("firewall"); }, "Checks whether the phone can reach this PC, and repairs it  (F)"); stop = new Btn("Stop", delegate { if (H.E != null) H.E.RoomStop(); }, "Esc");
+            progress = new Card("Measuring", DrawProgress); mic = new Card("Phone microphone", DrawMic);
+            Body.Controls.AddRange(new Control[] { head, off, phone, firewall, stop, progress, mic, side, map, result });
+        }
+        void Seats(State s)
+        {
+            string sig = string.Join("|", s.Room.Seats.Select(x => x.Id.ToString()).ToArray()); if (sig == seatSig) return; seatSig = sig;
+            foreach (Control c in use.Cast<Control>().Concat(ren.Cast<Control>()).Concat(info.Cast<Control>()).ToList()) { Body.Controls.Remove(c); c.Dispose(); }
+            use.Clear(); ren.Clear(); info.Clear();
+            foreach (var x in s.Room.Seats)
+            {
+                int id = x.Id; var u = new Btn(x.Name, delegate { H.Do("seat " + id); }, "Correct the PC's sound for this seat  (" + id + ")"); var t = new TextBlock(false);
+                var r = new Btn("Rename", delegate { Rename(id); }); use.Add(u); ren.Add(r); info.Add(t); Body.Controls.Add(u); Body.Controls.Add(r); Body.Controls.Add(t);
+            }
+        }
+        void Rename(int id) { var x = S.Room.Seats.FirstOrDefault(q => q.Id == id); if (x == null) return; string n = H.Ask("New name for this seat", x.Name); if (!string.IsNullOrEmpty(n) && H.E != null) H.E.RoomRename(id, n); }
+
+        protected override void Show(State s)
+        {
+            var r = s.Room; Seats(s);
+            head.Begin(); head.Add("Seats", Col.White, Ui.Title);
+            head.Add(r.InUse != null ? "The PC's sound is corrected for " + r.InUse.Name + ". The TV's own apps are not affected." : r.ActiveSeat < 0 ? "Your own room.txt is in use." : r.Seats.Count == 0 ? "No seat is measured yet. The phone listens where your head goes, while the PC plays a sweep on each speaker." : "No correction is on. Choose the seat you are in.", r.InUse != null ? Col.Green : Col.Gray);
+            if (r.Error.Length > 0) head.Warn(r.Error); if (r.Learning) head.Add("Learning from the recordings ..."); head.End();
+            off.Put("No correction", r.ActiveSeat == 0, !r.Active && !s.Blind); phone.Put("Measure with the phone", false, true); See(stop, r.Active);
+            for (int i = 0; i < use.Count && i < r.Seats.Count; i++)
+            {
+                var x = r.Seats[i]; use[i].Put(x.Name, x.Id == r.ActiveSeat, !r.Active && x.Fix.Ok && !s.Blind); ren[i].Put("Rename", false, !r.Active); var t = info[i]; t.Begin();
+                if (!x.Fix.Ok) t.Add(x.Fix.Error, Col.Yellow, Ui.Small);
+                else t.Add("measured " + x.Measured.ToString("yyyy-MM-dd HH:mm") + (x.Fix.Channels.Count == 0 ? "" : Ui.N("; at most {0:0.0} dB quieter and {1:0.0} ms later", -x.Fix.Channels.Min(q => q.TrimDb), x.Fix.MaxDelayMs)), Col.DarkGray, Ui.Small);
+                t.End();
+            }
+            side.Begin(); if (r.PreflightOk) side.Add("The PC is ready to measure in " + (r.LayoutCh == 8 ? "7.1" : "5.1") + ".", Col.Green, null, "\u25CF"); else foreach (string i in r.PreflightIssues) side.Warn(i); side.End();
+            bool fix = r.InUse != null && r.InUse.Fix.Ok; See(map, fix); See(result, fix);
+            if (fix)
+            {
+                var a = r.InUse.Fix;
+                map.Put(a.LayoutCh, r.InUse.Name, false, delegate(string n)
+                {
+                    var c = a.Channels.FirstOrDefault(q => q.Name == n); if (c == null) return new RoomMap.Box { C = Col.DarkGray };
+                    bool q0 = c.TrimDb > -0.05, l0 = c.DelayMs < 0.05;
+                    return new RoomMap.Box { Lines = new[] { q0 ? "0 dB" : Ui.N("{0:0.0} dB", c.TrimDb), l0 ? "0 ms" : Ui.N("+{0:0.0} ms", c.DelayMs) }, Ink = new[] { q0 ? Col.DarkGray : Col.Yellow, l0 ? Col.DarkGray : Col.Cyan } };
+                });
+                result.Begin(); result.Add(a.Summary, Col.White); foreach (string n in a.Notes) result.Warn(n); result.End();
+            }
+            bool busy = r.Phase == "playing" || r.Phase == "probing" || r.Phase == "uploading" || r.Phase == "analyzing"; See(progress, busy);
+            progress.Title = r.Phase == "probing" ? "Checking the level" : r.Phase == "uploading" ? "Receiving the recording" : r.Phase == "analyzing" ? "Working it out" : "Measuring seat " + r.CurrentSeat; progress.Invalidate(); mic.Invalidate();
+        }
+        void DrawProgress(Cv v)
+        {
+            var r = S.Room; int l = Ui.S(130);
+            if (r.Phase == "uploading") { v.Text(r.UploadedBytes / 1024 + " of " + r.UploadTotalBytes / 1024 + " KB", 0, l); v.Bar(l, v.W - l, r.UploadTotalBytes > 0 ? (double)r.UploadedBytes / r.UploadTotalBytes : 0, Col.Green); }
+            else { v.Text((r.ActiveChannel.Length > 0 ? r.ActiveChannel + "  " : "") + r.ProgressPct + "%", 0, l, Col.White, Ui.Left, true); v.Bar(l, v.W - l, r.ProgressPct / 100.0, Col.Cyan); }
+            v.Next(); v.Text("Keep the room quiet, and the phone flat where your head goes.", 0, v.W, Col.Gray, Ui.Left, true);
+        }
+        void DrawMic(Cv v)
+        {
+            var m = S.Room.Mic ?? new ProbeMicStatus(); var p = S.Room.ProbeResult;
+            if (!m.MicOk) v.Text(S.WebOn ? "waiting: open Room check on the phone" : "the phone page is off", 0, v.W, Col.DarkGray);
+            else if (!m.ProcessingOff) v.Text("refused, the phone processes the sound: " + m.BadFlags, 0, v.W, Col.Red, Ui.Left, true);
+            else { double a = Math.Pow(10, Math.Max(-120, m.RmsDb) / 20); v.Text("raw, " + m.SampleRate + " Hz", 0, Ui.S(120), Col.Green); v.Meter(Ui.S(124), v.W - Ui.S(180), a, a); v.Text(Ui.Db(a), v.W - Ui.S(50), Ui.S(50), m.Clipping ? Col.Red : Col.White, Ui.Right); }
+            v.Next();
+            if (p != null) v.Text(Ui.N("level {0:0} dBFS: {1:0} dB above the noise, {2}", p.LevelDb, p.SnrDb, p.Ok ? "loud enough" : "too quiet"), 0, v.W, p.Ok ? Col.Green : Col.Yellow);
+        }
+        protected override int Lay(int w)
+        {
+            int p = Ui.S(16), iw = w - 2 * p; bool two = w >= Ui.S(860); int lw = two ? (iw - p) * 55 / 100 : iw, y = Ui.S(4);
+            int h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(8); int top = y;
+            int nw = Ui.S(150), bw = Ui.S(80), bh = Ui.S(32);
+            for (int i = 0; i < use.Count; i++)
+            {
+                int tw = lw - nw - bw - Ui.S(24), th = info[i].HeightFor(tw); At(use[i], p, y, nw, bh); At(info[i], p + nw + Ui.S(12), y + Math.Max(0, (bh - th) / 2 + Ui.S(2)), tw, Math.Max(bh, th)); At(ren[i], p + lw - bw, y, bw, bh); y += Math.Max(bh, th) + Ui.S(6);
+            }
+            if (use.Count > 0) { At(off, p, y, nw, bh); y += bh + Ui.S(16); } See(off, use.Count > 0 || S.Room.ActiveSeat != 0);
+            if (use.Count == 0 && S.Room.ActiveSeat != 0) { At(off, p, y, nw, bh); y += bh + Ui.S(16); }
+            var row = new List<Control> { phone, firewall }; if (S.Room.Active) row.Insert(0, stop); y = Flow(row, p, y, lw, Ui.S(8)) + Ui.S(12);
+            if (S.Room.Active || S.Room.Phase == "uploading") { At(progress, p, y, lw, Card.For(2)); y += Card.For(2) + Ui.S(Gap); }
+            At(mic, p, y, lw, Card.For(2)); y += Card.For(2) + Ui.S(Gap); h = side.HeightFor(lw); At(side, p, y, lw, h + 4); y += h + p;
+            if (S.Room.InUse == null || !S.Room.InUse.Fix.Ok) return y;
+            int mx = two ? p + lw + p : p, mw = two ? iw - lw - p : iw, my = two ? top : y; At(map, mx, my, mw, Ui.S(RoomMap.Need)); h = result.HeightFor(mw); At(result, mx, map.Bottom + Ui.S(10), mw, h + 4);
+            return Math.Max(y, result.Bottom + p);
+        }
+        public override bool Key(Keys k)
+        {
+            if (k == Keys.Escape && S.Room.Active) { if (H.E != null) H.E.RoomStop(); return true; }
+            if (S.Room.Active) return true;
+            if (k == Keys.C) { H.Do("seat_next"); return true; }
+            if (k == Keys.F) { H.Do("firewall"); return true; }
+            if (k == Keys.N && S.Room.InUse != null) { Rename(S.Room.InUse.Id); return true; }
+            if (k >= Keys.D0 && k <= Keys.D9) { H.Do("seat " + (k - Keys.D0)); return true; }
+            return false;
+        }
+    }
+
+    // ======================================================================== dialogue view
+    /// <summary>The last 12 seconds of sound: grey is left alone, amber is what the AI takes as dialogue. Brighter is louder.</summary>
+    public class Spectrogram : Control
+    {
+        DialogueSnapshot s = new DialogueSnapshot();
+        public Spectrogram() { AccessibleName = "Spectrogram of the last 12 seconds"; SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
+        public void Put(DialogueSnapshot x) { s = x; Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; g.Clear(Ui.T.Bg); int l = Ui.S(52), b = Ui.S(22); var r = new Rectangle(l, 0, Width - l, Height - b); if (r.Width < 10 || r.Height < 10) return;
+            using (var br = new SolidBrush(Color.FromArgb(0x10, 0x10, 0x14))) g.FillRectangle(br, r);
+            if (s.Cols > 1 && s.Db.GetLength(0) >= s.Cols)
+            {
+                int rows = DialogueTap.Rows; var px = new int[s.Cols * rows];
+                for (int y = 0; y < rows; y++) for (int x = 0; x < s.Cols; x++) px[y * s.Cols + x] = DialogueView.Rgb(s.Db[x, rows - 1 - y], s.Mask[x, rows - 1 - y], s.Top) | unchecked((int)0xFF000000);
+                using (var bmp = new Bitmap(s.Cols, rows, PixelFormat.Format32bppArgb))
+                {
+                    var d = bmp.LockBits(new Rectangle(0, 0, s.Cols, rows), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb); Marshal.Copy(px, 0, d.Scan0, px.Length); bmp.UnlockBits(d);
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear; g.PixelOffsetMode = PixelOffsetMode.Half;
+                    using (var a = new ImageAttributes()) { a.SetWrapMode(WrapMode.TileFlipXY); g.DrawImage(bmp, r, 0, 0, s.Cols, rows, GraphicsUnit.Pixel, a); }
+                }
+            }
+            double span = Math.Log(DialogueTap.HiHz / DialogueTap.LoHz);
+            foreach (var m in new[] { Tuple.Create(100.0, "100 Hz"), Tuple.Create(300.0, "300"), Tuple.Create(1000.0, "1 k"), Tuple.Create(3000.0, "3 k"), Tuple.Create(7000.0, "7 k") })
+            { int y = r.Bottom - (int)(Math.Log(m.Item1 / DialogueTap.LoHz) / span * r.Height); Ui.Text(g, m.Item2, Ui.Small, new Rectangle(0, y - Ui.S(9), l - Ui.S(6), Ui.S(18)), Ui.T.Dim, Ui.Right); }
+            double sec = DialogueView.Columns * DialogueTap.PerCol / 100.0;
+            Ui.Text(g, Ui.N("{0:0} s ago", sec), Ui.Small, new Rectangle(l, r.Bottom, Ui.S(80), b), Ui.T.Dim); Ui.Text(g, "now", Ui.Small, new Rectangle(r.Right - Ui.S(60), r.Bottom, Ui.S(60), b), Ui.T.Dim, Ui.Right);
+        }
+    }
+
+    public class DialoguePage : Page
+    {
+        readonly TextBlock head = new TextBlock(false); readonly Spectrogram pic = new Spectrogram(); readonly Card nums; readonly Btn ai; readonly Timer timer = new Timer { Interval = 100 };
+        DialogueTap tap; DialogueSnapshot last = new DialogueSnapshot();
+        public DialoguePage(Hands h) : base(h)
+        {
+            ai = new Btn("AI on", delegate { H.Do("ai_toggle"); }, "Turns the AI on or off  (A)"); nums = new Card("Right now", DrawNums) { Note = "amber: dialogue    grey: other sound    brighter: louder" };
+            Body.Controls.AddRange(new Control[] { head, ai, pic, nums }); timer.Tick += delegate { if (tap != null) Picture(tap.Snapshot(DialogueView.Columns)); };
+        }
+        public void Picture(DialogueSnapshot s) { last = s; pic.Put(s); }
+        public override void Front(bool on)
+        {
+            if (on && tap == null && H.E != null) { tap = new DialogueTap(); tap.Start(); timer.Start(); }
+            else if (!on && tap != null) { timer.Stop(); tap.Dispose(); tap = null; }
+        }
+        protected override void Dispose(bool d) { if (d) { Front(false); timer.Dispose(); } base.Dispose(d); }
+        protected override void Show(State s)
+        {
+            head.Begin(); head.Add("What the AI hears as speech", Col.White, Ui.Title); if (s.Blind) head.Add(s.D.Head, Col.Cyan); else { var t = DialogueView.Status(s.C, last); head.Add(t.T, t.C); } head.End();
+            ai.Put("AI on", s.C.Mode == "ai", !s.Blind && s.C.AiInstalled && !s.C.Suspended && s.Busy.Length == 0); nums.Invalidate();
+        }
+        void DrawNums(Cv v)
+        {
+            var shm = S.C.Shm; bool live = shm != null && shm.PluginFresh && shm.Mode == 1, on = live && S.C.Mode == "ai" && shm.SideFresh && shm.SideState == 1; int half = v.W / 2;
+            Action<int, string, bool, double, Col> bar = delegate(int x, string n, bool ok, double q, Col c) { v.Text(n, x, Ui.S(92), Col.Gray); if (ok) { v.Bar(x + Ui.S(96), half - Ui.S(160), q, c); v.Text(Ui.N("{0:0}%", 100 * q), x + half - Ui.S(60), Ui.S(44), Col.White, Ui.Right); } else v.Text("-", x + Ui.S(96), Ui.S(20), Col.DarkGray); };
+            bar(0, "Dialogue", on, live ? shm.Dialogue : 0, Col.Yellow); bar(half, "Centre share", live, live ? shm.CentreShare : 0, Col.Cyan); v.Next();
+            bar(0, "AI in use", live, live ? shm.NnWeight : 0, Col.Green); v.Text("Scene", half, Ui.S(92), Col.Gray); v.Text(on && shm.SceneId >= 1 && shm.SceneId <= 4 ? Dashboard.SceneNames[shm.SceneId - 1] : "-", half + Ui.S(96), Ui.S(80), Col.Magenta);
+            if (last.Dropped > 0) v.Text(last.Dropped + " missed", half + Ui.S(180), half - Ui.S(180), Col.Yellow, Ui.Right, true);
+        }
+        protected override int Lay(int w)
+        {
+            int p = Ui.S(16), iw = w - 2 * p, tw = iw - ai.Width - p, h = head.HeightFor(tw), y = Ui.S(4); At(head, p, y, tw, h); At(ai, p + iw - ai.Width, y, ai.Width, ai.Height); y += Math.Max(h, ai.Height) + Ui.S(8);
+            int ph = Math.Max(Ui.S(240), Height - y - Card.For(2) - Ui.S(Gap) - p); At(pic, p, y, iw, ph); y += ph + Ui.S(Gap); At(nums, p, y, iw, Card.For(2)); return y + Card.For(2) + p;
+        }
+        public override bool Key(Keys k) { if (k != Keys.A) return false; H.Do("ai_toggle"); return true; }
+    }
+
+    // ======================================================================== blind A/B test
+    public class AbPage : Page
+    {
+        readonly TextBlock head = new TextBlock(false), body = new TextBlock(false); readonly Btn start, stop, a, b, pa, pb, none; readonly Card prog, reveal;
+        public AbPage(Hands h) : base(h)
+        {
+            start = new Btn("Start the test", delegate { if (H.E != null) H.E.AbStart(); }, "Enter"); stop = new Btn("Stop the test", delegate { if (H.E != null) H.E.AbStop(); }, "Esc");
+            a = new Btn("A", delegate { Listen("A"); }, "Play A  (A or Left)") { Tile = true, Lines = new[] { "" } }; b = new Btn("B", delegate { Listen("B"); }, "Play B  (B or Right)") { Tile = true, Lines = new[] { "" } };
+            pa = new Btn("A is better", delegate { Vote("A"); }, "1"); none = new Btn("No difference", delegate { Vote("none"); }, "0"); pb = new Btn("B is better", delegate { Vote("B"); }, "2");
+            prog = new Card("Matching loudness", delegate(Cv v) { v.Bar(0, v.W, S.Ab.MatchPct / 100, Col.Cyan); }); reveal = new Card("What A and B were", DrawReveal);
+            Body.Controls.AddRange(new Control[] { head, start, stop, a, b, pa, none, pb, prog, body, reveal });
+        }
+        void Listen(string s) { if (H.E != null) H.E.AbListen(s); }
+        void Vote(string p) { if (H.E != null) H.E.AbVote(p, S.Ab.Index); }
+        bool Trial { get { return S.Ab.Active && S.Ab.Phase == "trial"; } }
+        static string Ear(bool on, bool heard) { return on ? "playing" : heard ? "heard" : "not heard yet"; }
+        protected override void Show(State st)
+        {
+            var s = st.Ab; bool t = Trial, end = !s.Active && s.Phase != "idle" && s.Reveal.Count > 0; head.Begin(); body.Begin();
+            if (t)
+            {
+                head.Add("Comparison " + (s.Index + 1) + " of " + s.Total, Col.White, Ui.Title); if (s.Note.Length > 0) head.Warn(s.Note);
+                head.Add(s.HeardA && s.HeardB ? "Which sounds better to you? Switch as often as you like before you decide." : "Listen to both, then vote.");
+            }
+            else if (s.Active) { head.Add(s.Phase == "matching" ? "Making them equally loud" : "Preparing", Col.White, Ui.Title); head.Add(s.Phase == "matching" ? "Keep it playing; this takes about 20 seconds." : "The sound will switch a few times."); }
+            else
+            {
+                head.Add(end ? (s.Phase == "done" ? "Finished: " : "Stopped early: ") + s.Summary : "Which do you really prefer?", Col.White, Ui.Title);
+                if (!end) head.Add("The original stereo, the upmix, or the upmix with AI: you play something, Roomfill makes them equally loud and hides two of them behind A and B. 9 short comparisons, about 5 minutes (8 without the AI). You can vote here or on the phone.");
+                if (s.Error.Length > 0) head.Warn(s.Error);
+                if (s.PreflightOk) head.Add("Ready: " + s.App + " is playing on the TV.", Col.Green, null, "\u25CF"); else foreach (string i in s.PreflightIssues) head.Warn(i);
+                if (end)
+                {
+                    Table("This test", s.Results); Table("All tests so far", s.AllTime); body.Add("Votes are kept in " + s.CsvPath, Col.DarkGray, Ui.Small, "", 8);
+                }
+            }
+            head.End(); body.End();
+            See(start, !s.Active); start.Put(s.Phase == "idle" ? "Start the test" : "Start again", false, true); start.Fit(); See(stop, s.Active); foreach (var x in new[] { a, b, pa, pb, none }) See(x, t);
+            See(prog, s.Active && !t); prog.Invalidate(); See(reveal, end); reveal.Invalidate(); See(body, end);
+            string la = Ear(s.Side == "A", s.HeardA), lb = Ear(s.Side == "B", s.HeardB); if (a.Lines[0] != la) { a.Lines = new[] { la }; a.Invalidate(); } if (b.Lines[0] != lb) { b.Lines = new[] { lb }; b.Invalidate(); }
+            bool can = s.HeardA && s.HeardB; a.Put("A", s.Side == "A", true); b.Put("B", s.Side == "B", true); pa.Put("A is better", false, can); pb.Put("B is better", false, can); none.Put("No difference", false, can);
+        }
+        void Table(string h, List<AbPairResult> l) { if (l.Count == 0) return; body.Add(h, Col.White, Ui.Bold, "", 8); foreach (var r in l) { body.Add(AbMath.Describe(r) + ": " + AbMath.Verdict(r), r.P < 0.05 ? Col.Green : Col.Gray); } }
+        void DrawReveal(Cv v)
+        {
+            int i = 0, q = (v.W - Ui.S(30)) / 3;
+            foreach (var x in S.Ab.Reveal)
+            {
+                v.Text((++i).ToString(), 0, Ui.S(26), Col.DarkGray); v.Text("A " + AbMath.Name(x.A), Ui.S(30), q, x.Pick == "A" ? Col.Green : Col.Gray); v.Text("B " + AbMath.Name(x.B), Ui.S(30) + q, q, x.Pick == "B" ? Col.Green : Col.Gray);
+                v.Text(!x.Valid ? "not counted" : x.Pick == "none" ? "no difference" : "you chose " + x.Pick, Ui.S(30) + 2 * q, q, Col.Gray); v.Next();
+            }
+        }
+        protected override int Lay(int w)
+        {
+            int p = Ui.S(16), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(8);
+            if (Trial)
+            {
+                int tw = Math.Min(Ui.S(300), (iw - p) / 2); At(a, p, y, tw, Ui.S(130)); At(b, p + tw + p, y, tw, Ui.S(130)); y += Ui.S(130) + p;
+                y = Flow(new Control[] { pa, none, pb }, p, y, iw, Ui.S(8)) + Ui.S(24); At(stop, p, y, stop.Width, stop.Height); return y + stop.Height + p;
+            }
+            if (S.Ab.Active) { At(prog, p, y, Math.Min(iw, Ui.S(500)), Card.For(1)); y += Card.For(1) + p; At(stop, p, y, stop.Width, stop.Height); return y + stop.Height + p; }
+            At(start, p, y, start.Width, start.Height); y += start.Height + Ui.S(12);
+            if (S.Ab.Phase == "idle" || S.Ab.Reveal.Count == 0) return y;
+            int rh = Card.For(S.Ab.Reveal.Count); h = body.HeightFor(iw); At(body, p, y, iw, h); y += h + Ui.S(12); At(reveal, p, y, iw, rh); return y + rh + p;
+        }
+        public override bool Key(Keys k)
+        {
+            if (k == Keys.Escape && S.Ab.Active) { if (H.E != null) H.E.AbStop(); return true; }
+            if (!S.Ab.Active) { if (k != Keys.Enter) return false; if (H.E != null) H.E.AbStart(); return true; }
+            if (Trial) switch (k)
+            {
+                case Keys.A: case Keys.Left: Listen("A"); break; case Keys.B: case Keys.Right: Listen("B"); break;
+                case Keys.D1: case Keys.NumPad1: Vote("A"); break; case Keys.D2: case Keys.NumPad2: Vote("B"); break; case Keys.D0: case Keys.NumPad0: Vote("none"); break;
+            }
+            return true;      // no other key may do anything while the test runs
+        }
+    }
+
+    // ======================================================================== phone
+    public class PhonePage : Page
+    {
+        class Code : Control
+        {
+            QrCode q; string url = "";
+            public Code() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); AccessibleName = "Code for the phone"; }
+            public void Put(string u) { if (u == url) return; url = u; q = u.Length > 0 ? QrCode.Encode(u) : null; Invalidate(); }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.Clear(Color.White); if (q == null) return; int n = q.Size + 8, m = Math.Min(Width, Height) / n, o = (Width - m * n) / 2;      // whole pixels, or a phone may not read it
+                for (int r = 0; r < q.Size; r++) for (int c = 0; c < q.Size; c++) if (q.Get(r, c)) e.Graphics.FillRectangle(Brushes.Black, o + (c + 4) * m, o + (r + 4) * m, m, m);
+            }
+        }
+        readonly TextBlock head = new TextBlock(false), side = new TextBlock(false); readonly Code code = new Code(); readonly Btn onoff, fix, forget, copy;
+        public PhonePage(Hands h) : base(h)
+        {
+            onoff = new Btn("Start the phone page", delegate { H.Do(S.WebOn ? "web_off" : "web_on"); }, "W"); fix = new Btn("Fix the firewall", delegate { H.Do("firewall"); }, "Checks whether the phone can reach this PC, and repairs it  (F)");
+            copy = new Btn("Copy the link", delegate { if (S.WebOn) H.Copy(S.C.Web.Url); }); forget = new Btn("Forget phones", delegate { H.Do("forget"); }, "Paired phones have to scan the code again  (X)");
+            Body.Controls.AddRange(new Control[] { head, onoff, fix, copy, forget, code, side });
+        }
+        protected override void Show(State s)
+        {
+            var w = s.C.Web; bool on = s.WebOn; head.Begin(); head.Add("Roomfill on the phone", Col.White, Ui.Title);
+            head.Add(on ? "Scan the code, then tap \"Open in the Roomfill app\" once. A paired phone connects by itself from then on." : "Status, sound modes, speaker test, blind test and room check, from the sofa. The page is off."); head.End();
+            onoff.Put(on ? "Stop the phone page" : "Start the phone page", false, true); onoff.Fit(); See(copy, on); See(code, on); See(side, on); See(forget, on && w.Paired); code.Put(on ? w.Url : "");
+            side.Begin();
+            if (on)
+            {
+                var n = w.Net;
+                if (w.LocalhostOnly) side.Warn("Only this PC can reach the page. Fix the firewall to let the phone in.");
+                else if (n == null) side.Add("Checking the firewall ...");
+                else if (!n.Checked) side.Warn(n.Summary);
+                else if (n.OkForLan) side.Add("Phones on this network can get in (" + n.NetworkProfile + (n.FirewallRemote == "LocalSubnet" ? "; nobody from outside" : "") + ").", Col.Green, null, "\u25CF");
+                else foreach (string i in n.Issues) side.Warn(i);
+                side.Add(w.ConnectedPhones > 0 ? w.ConnectedPhones + (w.ConnectedPhones == 1 ? " phone" : " phones") + " connected, last seen " + w.LastSeenSec + " s ago" : "No phone is connected.", w.ConnectedPhones > 0 ? Col.Green : Col.Gray);
+                side.Add(w.Paired ? "Paired: the phone app has its own key and reconnects while Roomfill runs here, also with this window closed." : "Not paired yet.");
+                side.Add("The link works until Roomfill exits.", Col.DarkGray); side.Add(w.Url, Col.DarkGray, Ui.Small);
+            }
+            side.End();
+        }
+        protected override int Lay(int w)
+        {
+            int p = Ui.S(16), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(8);
+            var row = new List<Control> { onoff, fix }; if (S.WebOn) { row.Add(copy); if (S.C.Web.Paired) row.Add(forget); } y = Flow(row, p, y, iw, Ui.S(8)) + p; if (!S.WebOn) return y;
+            int c = Ui.S(290); At(code, p, y, c, c); int x = w >= Ui.S(620) ? p + c + Ui.S(24) : p, sy = x > p ? y : y + c + p, sw = w - x - p; h = side.HeightFor(sw); At(side, x, sy, sw, h + 4); return Math.Max(y + c, sy + h) + p;
+        }
+        public override bool Key(Keys k)
+        {
+            switch (k) { case Keys.F: H.Do("firewall"); return true; case Keys.W: H.Do(S.WebOn ? "web_off" : "web_on"); return true; case Keys.X: if (S.WebOn && S.C.Web.Paired) H.Do("forget"); return true; default: return false; }
+        }
+    }
+}
+'@
+$DashSrc["App.cs"] = @'
+// Roomfill's window, part 5: the window itself, the icon in the notification area with its menu, and the start-up.
+// Closing the window leaves the icon (and the phone page) running; Exit in the menu ends it. One copy runs per sign-in:
+// starting it again brings the window up. Settings are a few values under HKCU, nothing is elevated.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("Roomfill")]
+[assembly: AssemblyProduct("Roomfill")]
+[assembly: AssemblyDescription("Surround for HDMI soundbars and receivers")]
+
+namespace RoomfillDash
+{
+    // ======================================================================== settings, start with Windows, one copy
+    public static class Prefs
+    {
+        const string Key = @"Software\Roomfill", RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "Roomfill";
+        public static string Get(string name) { try { using (var k = Registry.CurrentUser.OpenSubKey(Key)) return k == null ? "" : k.GetValue(name) as string ?? ""; } catch { return ""; } }
+        public static void Set(string name, string v) { try { using (var k = Registry.CurrentUser.CreateSubKey(Key)) k.SetValue(name, v); } catch { } }
+        static string Command { get { return "\"" + Assembly.GetExecutingAssembly().Location + "\" --tray"; } }
+        /// <summary>A Run entry, not a task: it needs no administrator and starts in the session where an icon can appear.</summary>
+        public static bool AutoStart
+        {
+            get { try { using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && string.Equals(k.GetValue(RunName) as string, Command, StringComparison.OrdinalIgnoreCase); } catch { return false; } }
+            set { using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) if (value) k.SetValue(RunName, Command); else k.DeleteValue(RunName, false); }
+        }
+    }
+
+    public sealed class SingleInstance : IDisposable
+    {
+        const string MutexName = @"Local\Roomfill.SingleInstance", SignalName = @"Local\Roomfill.Show";
+        Mutex one; EventWaitHandle show; readonly EventWaitHandle stop = new ManualResetEvent(false); Thread th;
+        public event Action Asked;
+        /// <summary>False: another copy runs already (it was asked to show itself).</summary>
+        public bool Take()
+        {
+            bool first; one = new Mutex(true, MutexName, out first);
+            if (!first)
+            {
+                // a copy that is just being replaced by an update goes away within moments
+                try { first = one.WaitOne(0); } catch (AbandonedMutexException) { first = true; }
+                if (!first) { one.Close(); one = null; EventWaitHandle s; AllowSetForegroundWindow(-1); if (EventWaitHandle.TryOpenExisting(SignalName, out s)) using (s) s.Set(); return false; }
+            }
+            show = new EventWaitHandle(false, EventResetMode.AutoReset, SignalName);
+            th = new Thread(delegate() { while (WaitHandle.WaitAny(new WaitHandle[] { show, stop }) == 0) { var a = Asked; if (a != null) a(); } }) { IsBackground = true, Name = "single instance" }; th.Start();
+            return true;
+        }
+        public void Dispose() { stop.Set(); if (th != null) th.Join(1000); if (show != null) show.Close(); if (one != null) { one.ReleaseMutex(); one.Close(); one = null; } }
+        [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
+    }
+
+    // ======================================================================== the menu
+    public static class Menus
+    {
+        class DarkColors : ProfessionalColorTable
+        {
+            public override Color ToolStripDropDownBackground { get { return Ui.T.Card; } }
+            public override Color ImageMarginGradientBegin { get { return Ui.T.Card; } }
+            public override Color ImageMarginGradientMiddle { get { return Ui.T.Card; } }
+            public override Color ImageMarginGradientEnd { get { return Ui.T.Card; } }
+            public override Color MenuBorder { get { return Ui.T.Line; } }
+            public override Color MenuItemBorder { get { return Ui.T.Hover; } }
+            public override Color MenuItemSelected { get { return Ui.T.Hover; } }
+            public override Color MenuItemSelectedGradientBegin { get { return Ui.T.Hover; } }
+            public override Color MenuItemSelectedGradientEnd { get { return Ui.T.Hover; } }
+            public override Color SeparatorDark { get { return Ui.T.Line; } }
+            public override Color SeparatorLight { get { return Ui.T.Card; } }
+        }
+        class DarkRenderer : ToolStripProfessionalRenderer
+        {
+            public DarkRenderer() : base(new DarkColors()) { RoundedEdges = false; }
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) { e.TextColor = e.Item.Enabled ? Ui.T.Text : Ui.T.Faint; base.OnRenderItemText(e); }
+            protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = Ui.T.Dim; base.OnRenderArrow(e); }
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) { Ui.Text(e.Graphics, "\u2713", Ui.Bold, e.ImageRectangle, Ui.T.Text, Ui.Center, true); }
+        }
+        /// <summary>Light menus are Windows' own; there is no dark one to ask for, so that is drawn here.</summary>
+        public static void Dress(ToolStripDropDown m) { if (Theme.WindowsIsDark()) m.Renderer = new DarkRenderer(); else m.RenderMode = ToolStripRenderMode.ManagerRenderMode; }
+
+        public static ToolStripMenuItem Item(string text, Action click, bool tick = false, bool on = true, string tip = "")
+        {
+            var i = new ToolStripMenuItem(text.Replace("&", "&&")) { Checked = tick, Enabled = on, ToolTipText = tip }; if (click != null) i.Click += delegate { click(); }; return i;
+        }
+        public static void Seats(ToolStripItemCollection to, State s, Action<string> run)
+        {
+            bool can = !s.Blind && !s.Room.Active; to.Add(Item("No correction", delegate { run("seat 0"); }, s.Room.ActiveSeat == 0, can)); if (s.Room.ActiveSeat < 0) to.Add(Item("Your own room.txt", null, true, false));
+            foreach (var x in s.Room.Seats) { int id = x.Id; to.Add(Item(x.Name, delegate { run("seat " + id); }, id == s.Room.ActiveSeat, can && x.Fix.Ok)); }
+            if (s.Room.Seats.Count == 0) to.Add(Item("no seat is measured yet", null, false, false));
+        }
+
+        /// <summary>The menu of the icon, made anew from the latest state each time it opens.</summary>
+        public static void Fill(ToolStripItemCollection m, State s, Action<string> run, Action<string> go, Action exit)
+        {
+            char k; string l, head = Ui.Split(s.D.Head, out k, out l); if (head.Length > 70) head = head.Substring(0, 67).TrimEnd() + "...";
+            var open = Item("Open Roomfill", delegate { go(""); }); open.Font = new Font(open.Font, FontStyle.Bold); m.Add(open); m.Add(Item(head.Length > 0 ? head : "starting ...", null, false, false)); m.Add(new ToolStripSeparator());
+            if (s.Blind) { m.Add(Item("Blind test ...", delegate { go("ab"); })); m.Add(new ToolStripSeparator()); m.Add(Item("Exit", exit)); return; }
+            var c = s.C; bool can = !c.Suspended && s.Busy.Length == 0;
+            if (c.AiInstalled) m.Add(Item("Surround + AI", delegate { run("ai"); }, c.Mode == "ai", can, "Stereo becomes surround, and the AI keeps dialogue in the centre."));
+            m.Add(Item("Surround", delegate { run("dsp"); }, c.Mode == "dsp", can, "Stereo becomes surround, without the AI.")); m.Add(Item("Original stereo", delegate { run("off"); }, c.Mode == "off", can, "Stereo stays on the front speakers. Real 5.1/7.1 still passes through."));
+            m.Add(new ToolStripSeparator());
+            m.Add(Item("Night mode", delegate { run("night"); }, c.Night > 0, can, "Holds back whatever is much louder than the dialogue."));
+            int b = c.Boost < .25 ? 0 : c.Boost < .75 ? 3 : 6; var v = Item("Voices: " + (b == 0 ? "normal" : "+" + b + " dB"), null, false, can);
+            foreach (int x in new[] { 0, 3, 6 }) { int n = x; v.DropDownItems.Add(Item(n == 0 ? "Normal" : "+" + n + " dB", delegate { run("boost " + n); }, b == n)); } m.Add(v);
+            var seat = Item("Seat: " + (s.Room.InUse != null ? s.Room.InUse.Name : s.Room.ActiveSeat < 0 ? "your own" : "off"), null); Seats(seat.DropDownItems, s, run); m.Add(seat);
+            m.Add(Item("Stereo only", delegate { run("layout"); }, c.Layout == "stereo", can, "Sets the TV output to two channels, for example for a headphone game."));
+            if (c.Au != null && c.Au.Target != null && c.Au.Target.Active && c.Au.Default != null && c.Au.Default.Id != c.Au.Target.Id) m.Add(Item("Play on the TV", delegate { run("output_tv"); }, false, true, "Makes the TV the Windows output."));
+            m.Add(new ToolStripSeparator());
+            foreach (var p in new[] { new[] { "speakers", "Speaker test ..." }, new[] { "room", "Seats and room check ..." }, new[] { "dialogue", "Dialogue view ..." }, new[] { "ab", "Blind test ..." }, new[] { "phone", "Phone ..." } }) { string to = p[0]; m.Add(Item(p[1], delegate { go(to); })); }
+            m.Add(new ToolStripSeparator());
+            if (c.Update.Ready) m.Add(Item("Update to " + c.Update.Version + " now", delegate { run("update"); }));
+            m.Add(Item("Repair", delegate { run("repair"); }, false, !c.Suspended, "Puts back whatever is missing. Windows asks for an administrator.")); m.Add(c.Suspended ? Item("Resume", delegate { run("resume"); }) : Item("Suspend", delegate { run("suspend"); }, false, true, "Switches everything off until you resume. Windows asks for an administrator."));
+            m.Add(Item("Start with Windows", delegate { try { Prefs.AutoStart = !Prefs.AutoStart; } catch (Exception e) { MessageBox.Show("Could not change it: " + e.Message, "Roomfill"); } }, Prefs.AutoStart)); m.Add(Item("Exit", exit));
+        }
+    }
+
+    // ======================================================================== the window
+    public class MainForm : Form
+    {
+        class Header : Control
+        {
+            public State S = new State(); public readonly Btn Act; public Action<char> Press = delegate { }; char key;
+            public Header() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); Act = new Btn("", delegate { Press(key); }); Act.Visible = false; Controls.Add(Act); }
+            string word = "", text = "";
+            // every headline starts with its state in capitals ("PAUSED   Windows plays to ...")
+            static readonly System.Text.RegularExpressions.Regex state = new System.Text.RegularExpressions.Regex(@"^(REAL SURROUND|TV OFF|BLIND TEST|[A-Z]{4,})\s+(.*)$");
+            public string Word { get { return word; } }
+            public static Col Ink(string sev) { return sev == "ok" ? Col.Green : sev == "info" ? Col.Cyan : sev == "warn" || sev == "pause" ? Col.Yellow : sev == "halt" || sev == "stop" ? Col.Red : Col.Gray; }
+            public void Put(State s)
+            {
+                S = s; string label; text = Ui.Split(s.D.Head, out key, out label); var m = state.Match(text);
+                word = m.Success ? Ui.Cap(m.Groups[1].Value.ToLowerInvariant()).Replace("Tv off", "TV off") : text.Length > 0 ? "" : "Starting ..."; if (m.Success) text = Ui.Cap(m.Groups[2].Value);
+                bool on = label.Length > 0 && !s.Blind; if (on && Act.Text != label) { Act.Text = label; Act.Fit(); PerformLayout(); } if (Act.Visible != on) Act.Visible = on; Invalidate();
+            }
+            protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); Act.Location = new Point(Width - Act.Width - Ui.S(16), Ui.S(16)); }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics; g.Clear(Ui.T.Bg); int p = Ui.S(16), w = Width - 2 * p - (Act.Visible ? Act.Width + p : 0); Col c = Ink(S.D.Sev);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias; using (var b = new SolidBrush(Ui.T.Of(c))) g.FillEllipse(b, p, Ui.S(17), Ui.S(11), Ui.S(11));
+                Ui.Text(g, word, Ui.Title, new Rectangle(p + Ui.S(20), Ui.S(10), w - Ui.S(20), Ui.S(25)), Ui.T.Text); Ui.Wrapped(g, text, Ui.Body, new Rectangle(p, Ui.S(37), w, Ui.S(36)), Ui.T.Dim);
+            }
+        }
+        class Bar : Control
+        {
+            string left = "", right = ""; public Bar() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
+            public void Put(string l, string r) { l = Ui.Cap(Ui.Clean(l)); if (l == left && r == right) return; left = l; right = r; AccessibleName = l; Invalidate(); }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics; g.Clear(Ui.T.Rail); int p = Ui.S(16), rw = Math.Min(Width / 2, Ui.Width(right, Ui.Small) + 4);
+                Ui.Text(g, left, Ui.Small, new Rectangle(p, 0, Width - 3 * p - rw, Height), Ui.T.Text, Ui.Left, true); Ui.Text(g, right, Ui.Small, new Rectangle(Width - p - rw, 0, rw, Height), Ui.T.Faint, Ui.Right, true);
+            }
+        }
+        class Rail : Panel { public Rail() { BackColor = Ui.T.Rail; } }
+
+        public static readonly string[] Names = { "status", "speakers", "room", "dialogue", "ab", "phone" };
+        static readonly string[] titles = { "Status", "Speaker test", "Seats and room", "Dialogue", "Blind test", "Phone" }, glyphs = { "\uE9D9", "\uE7F5", "\uE80F", "\uE8BD", "\uE8AB", "\uE8EA" };
+        static readonly Keys[] keys = { Keys.H, Keys.T, Keys.M, Keys.D, Keys.B, Keys.P };
+        public readonly Hands Hands = new Hands(); int dpi; bool dark; readonly bool test; State last = new State();
+        Header head; public string Headline { get { return head.Word; } }
+        Bar bar; Rail rail; Btn[] nav; Page[] pages; Btn repair, suspend, update; ToolTip tips; int cur; bool hadBlind;
+        public Page Current { get { return pages[cur]; } }
+        public string PageName { get { return Names[cur]; } }
+
+        /// <param name="testDpi">the self-test's scale; 0 = the screen's</param>
+        public MainForm(Engine e, int testDpi = 0, bool testDark = false)
+        {
+            test = testDpi > 0; Hands.E = e; Hands.Go = Go; Hands.Ask = Ask; Hands.Copy = delegate(string t) { try { Clipboard.SetText(t); if (e != null) e.Say("link copied"); } catch (ExternalException) { } };
+            Text = "Roomfill"; AutoScaleMode = AutoScaleMode.None; StartPosition = FormStartPosition.Manual; KeyPreview = true; Icon = RoomIcon.App();
+            dpi = test ? testDpi : 96; dark = test ? testDark : Theme.WindowsIsDark();
+            if (test) { ShowInTaskbar = false; FormBorderStyle = FormBorderStyle.None; Location = new Point(-20000, -20000); }
+            else { Place(); IntPtr h = Handle; dpi = Math.Max(96, GetDpiForWindow(h)); }
+            Build();
+        }
+
+        void Build()
+        {
+            SuspendLayout(); foreach (Control c in Controls.Cast<Control>().ToList()) { Controls.Remove(c); c.Dispose(); } if (tips != null) tips.Dispose();
+            Ui.Setup(dpi, dark); BackColor = Ui.T.Bg; ForeColor = Ui.T.Text; if (!test) Ui.DarkFrame(Handle, dark); MinimumSize = test ? Size.Empty : new Size(Ui.S(760), Ui.S(480));
+            tips = new ToolTip { ShowAlways = true }; head = new Header { Press = Press }; bar = new Bar(); rail = new Rail();
+            pages = new Page[] { new StatusPage(Hands), new SpeakerPage(Hands), new RoomPage(Hands), new DialoguePage(Hands), new AbPage(Hands), new PhonePage(Hands) };
+            nav = new Btn[pages.Length]; for (int i = 0; i < nav.Length; i++) { int n = i; nav[i] = new Btn(titles[i], delegate { Go(Names[n]); }, keys[i].ToString()) { Nav = true, Icon = glyphs[i] }; }
+            repair = new Btn("Repair", delegate { Hands.Do("repair"); }, "Puts back whatever is missing. Windows asks for an administrator.  (R)"); suspend = new Btn("Suspend", delegate { Hands.Do(last.C.Suspended ? "resume" : "suspend"); }, "Switches everything off until you resume. Windows asks for an administrator.  (S)"); update = new Btn("Update now", delegate { Hands.Do("update"); }, "Installs the new version at once instead of when nothing plays  (U)"); update.Visible = false;
+            rail.Controls.AddRange(nav); rail.Controls.AddRange(new Control[] { update, repair, suspend }); Controls.AddRange(new Control[] { rail, head, bar }); Controls.AddRange(pages);
+            foreach (Btn b in All(this).OfType<Btn>()) if (b.Hint.Length > 0) tips.SetToolTip(b, b.Hint);
+            for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == cur; ResumeLayout(false); Place2(); Put(last); if (Visible) pages[cur].Front(true);
+        }
+        public static IEnumerable<Control> All(Control c) { foreach (Control x in c.Controls) { yield return x; foreach (var y in All(x)) yield return y; } }
+
+        void Place2()
+        {
+            if (rail == null) return; int rw = Ui.S(180), hh = Ui.S(76), bh = Ui.S(28), w = ClientSize.Width, h = ClientSize.Height;
+            rail.Bounds = new Rectangle(0, 0, rw, h - bh); bar.Bounds = new Rectangle(0, h - bh, w, bh); head.Bounds = new Rectangle(rw, 0, w - rw, hh);
+            for (int i = 0; i < nav.Length; i++) nav[i].Bounds = new Rectangle(0, Ui.S(10) + i * Ui.S(42), rw, Ui.S(42));
+            int m = Ui.S(14), y = h - bh - m; foreach (var b in new[] { suspend, repair, update }) { y -= Ui.S(32); b.Bounds = new Rectangle(m, y, rw - 2 * m, Ui.S(32)); y -= Ui.S(6); }
+            foreach (var p in pages) p.Bounds = new Rectangle(rw, hh, w - rw, h - hh - bh);
+        }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); if (WindowState != FormWindowState.Minimized) Place2(); }
+
+        public void Put(State s)
+        {
+            last = s; if (pages == null) return;
+            if (s.Blind && !hadBlind) Go("ab"); hadBlind = s.Blind;      // started from the phone, perhaps
+            head.Put(s); var c = s.C; pages[cur].Put(s);
+            repair.Put("Repair", false, !c.Suspended && !s.Blind); suspend.Put(c.Suspended ? "Resume" : "Suspend", c.Suspended, !s.Blind); update.Visible = c.Update.Ready && !s.Blind;
+            string up = c.Update.Text(c.Installed).T, ver = c.Version.Length > 0 ? "Roomfill " + c.Version : "";
+            if (c.Installed.Length > 0 && c.Version.Length > 0 && c.Installed != c.Version) up = "installed is " + c.Installed + ": repair updates it";
+            string run = s.Spk.Active && PageName != "speakers" ? "speaker test running" : s.Room.Active && PageName != "room" ? "room check running" : "";
+            bar.Put(s.Msg.Length > 0 ? s.Msg : run, ver + (up.Length > 0 ? "   " + up : ""));
+        }
+
+        public void Go(string page)
+        {
+            int i = Array.IndexOf(Names, page); if (i < 0) return;
+            if (i != cur) { pages[cur].Front(false); int old = cur; cur = i; pages[i].Visible = true; pages[old].Visible = false; if (Visible) pages[i].Front(true); }
+            for (int n = 0; n < nav.Length; n++) nav[n].Put(titles[n], n == cur, true); pages[cur].Put(last);
+            if (page == "phone" && Hands.E != null && !Hands.E.WebRunning) Hands.Do("web_on");
+        }
+
+        /// <summary>What a letter does anywhere in the window; also the button beside the headline.</summary>
+        void Press(char k)
+        {
+            if (k == 'r') Hands.Do(last.C.Suspended ? "resume" : "repair"); else if (k == 's') Hands.Do("suspend"); else if (k == 'u') Hands.Do("update");
+            else { Keys q = (Keys)char.ToUpperInvariant(k); if (!pages[0].Key(q)) Key(q); }
+        }
+        public bool Key(Keys k)
+        {
+            if (pages[cur].Key(k)) return true;
+            int i = Array.IndexOf(keys, k); if (i >= 0) { Go(Names[i]); return true; }
+            if (k == Keys.Escape && cur != 0) { Go("status"); return true; }
+            if (k == Keys.Space) { Hands.Do("toggle"); return true; }
+            if (k == Keys.R || k == Keys.S || k == Keys.U) { Press(char.ToLowerInvariant((char)k)); return true; }
+            return false;
+        }
+        protected override bool ProcessCmdKey(ref Message m, Keys k)
+        {
+            if ((k & Keys.Modifiers) == 0)
+            {
+                bool button = ActiveControl is Btn || pages[cur].ActiveControlDeep() is Btn;      // Enter, Space and the arrows belong to a button that has the focus
+                if (!(button && ShowFocusCues && (k == Keys.Enter || k == Keys.Space || k == Keys.Left || k == Keys.Right)) && Key(k)) return true;
+            }
+            return base.ProcessCmdKey(ref m, k);
+        }
+
+        string Ask(string what, string now)
+        {
+            using (var f = new Form { Text = "Roomfill", FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.None, BackColor = Ui.T.Bg, ForeColor = Ui.T.Text, Font = Ui.Body, ClientSize = new Size(Ui.S(340), Ui.S(130)) })
+            {
+                var t = new TextBox { Text = now, MaxLength = 16, Bounds = new Rectangle(Ui.S(16), Ui.S(42), Ui.S(308), Ui.S(24)), BackColor = Ui.T.Card, ForeColor = Ui.T.Text, BorderStyle = BorderStyle.FixedSingle, AccessibleName = what };
+                var l = new Label { Text = what, Bounds = new Rectangle(Ui.S(14), Ui.S(14), Ui.S(310), Ui.S(22)) };
+                var ok = new Btn("Save", null) { DialogResult = DialogResult.OK, Location = new Point(Ui.S(154), Ui.S(84)) }; ok.Size = new Size(Ui.S(82), Ui.S(32)); var no = new Btn("Cancel", null) { DialogResult = DialogResult.Cancel, Bounds = new Rectangle(Ui.S(242), Ui.S(84), Ui.S(82), Ui.S(32)) };
+                f.Controls.AddRange(new Control[] { l, t, ok, no }); f.AcceptButton = ok; f.CancelButton = no; f.HandleCreated += delegate { Ui.DarkFrame(f.Handle, dark); }; t.SelectAll();
+                return f.ShowDialog(this) == DialogResult.OK ? t.Text.Trim() : null;
+            }
+        }
+
+        // ---------------------------------------------------------------- where it was, other screens, other colours
+        void Place()
+        {
+            var n = Prefs.Get("Window").Split(','); int[] v = n.Select(delegate(string x) { int i; return int.TryParse(x, NumberStyles.Integer, CultureInfo.InvariantCulture, out i) ? i : 0; }).ToArray();
+            var r = v.Length == 5 ? new Rectangle(v[0], v[1], v[2], v[3]) : Rectangle.Empty;
+            if (r.Width > 300 && r.Height > 200 && Screen.AllScreens.Any(s => { var x = Rectangle.Intersect(s.WorkingArea, r); return x.Width > 200 && x.Height > 100; })) { Bounds = r; if (v[4] == 1) WindowState = FormWindowState.Maximized; return; }
+            var a = Screen.PrimaryScreen.WorkingArea; Location = new Point(a.X + 40, a.Y + 40); float k = Math.Max(96, GetDpiForWindow(Handle)) / 96f;
+            int w = Math.Min(a.Width * 95 / 100, (int)(1180 * k)), h = Math.Min(a.Height * 95 / 100, (int)(960 * k)); Bounds = new Rectangle(a.X + (a.Width - w) / 2, a.Y + (a.Height - h) / 2, w, h);
+        }
+        public void Remember()
+        {
+            var r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds; if (r.Width < 300) return;
+            Prefs.Set("Window", string.Join(",", new[] { r.X, r.Y, r.Width, r.Height, WindowState == FormWindowState.Maximized ? 1 : 0 }.Select(x => x.ToString(CultureInfo.InvariantCulture)).ToArray()));
+        }
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+        [DllImport("user32.dll")] static extern int GetDpiForWindow(IntPtr h);
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x02E0 && !test && pages != null)      // WM_DPICHANGED: another screen, or another scale
+            {
+                int d = (int)(m.WParam.ToInt64() & 0xFFFF); var r = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
+                if (d >= 96 && d != dpi) { dpi = d; MinimumSize = Size.Empty; Bounds = new Rectangle(r.L, r.T, r.R - r.L, r.B - r.T); Build(); } return;
+            }
+            base.WndProc(ref m);
+            if (m.Msg == 0x0024 && test) { Marshal.WriteInt32(m.LParam, 32, 20000); Marshal.WriteInt32(m.LParam, 36, 20000); }      // WM_GETMINMAXINFO: pictures may be larger than the screen
+            if (m.Msg == 0x001A && !test && pages != null && Theme.WindowsIsDark() != dark) { dark = !dark; BeginInvoke(new Action(Build)); }      // WM_SETTINGCHANGE
+        }
+        protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (pages != null) pages[cur].Front(Visible); }
+    }
+
+    public static class ControlHelp
+    {
+        public static Control ActiveControlDeep(this Control c) { return MainForm.All(c).FirstOrDefault(x => x.Focused); }
+    }
+
+    // ======================================================================== the icon in the notification area
+    public sealed class TrayApp : ApplicationContext
+    {
+        readonly Engine engine; readonly SingleInstance one; readonly NotifyIcon icon = new NotifyIcon(); readonly ContextMenuStrip menu = new ContextMenuStrip(); readonly MainForm form; readonly SynchronizationContext ui;
+        State last = new State(); State next; string shown = ""; bool leaving;
+        /// <summary>A newer program is in this one's place: start it when this one has ended.</summary>
+        public bool Restart; public bool WindowOpen, WebOn;
+
+        public TrayApp(Engine e, SingleInstance s, bool hidden)
+        {
+            engine = e; one = s; ui = SynchronizationContext.Current; form = new MainForm(e); engine.Window = form.Handle;
+            Menus.Fill(menu.Items, last, engine.Do, Open, Exit); menu.ShowItemToolTips = true;
+            menu.Opening += delegate(object o, CancelEventArgs a) { Menus.Dress(menu); foreach (var i in menu.Items.Cast<ToolStripItem>().ToList()) { menu.Items.Remove(i); i.Dispose(); } Menus.Fill(menu.Items, last, engine.Do, Open, Exit); a.Cancel = false; };
+            icon.ContextMenuStrip = menu; icon.MouseClick += delegate(object o, MouseEventArgs a) { if (a.Button == MouseButtons.Left) Open(""); }; icon.BalloonTipClicked += delegate { Open(""); };
+            Show(last); icon.Visible = true;
+            form.FormClosing += Closing; form.VisibleChanged += delegate { Watch(); }; form.Resize += delegate { Watch(); };
+            engine.Updated += delegate(State x) { if (Interlocked.Exchange(ref next, x) == null) ui.Post(delegate { var n = Interlocked.Exchange(ref next, null); if (n != null && !leaving) Show(n); }, null); };
+            engine.Replaced += delegate { ui.Post(delegate { if (!leaving) { Restart = true; Exit(); } }, null); };
+            one.Asked += delegate { ui.Post(delegate { if (!leaving) Open(""); }, null); };
+            SystemEvents.SessionEnding += Ending; engine.Start(); if (!hidden) Open("");
+        }
+        void Watch() { if (!leaving) engine.Watching = form.Visible && form.WindowState != FormWindowState.Minimized; }
+
+        void Show(State s)
+        {
+            last = s; if (form.Visible) form.Put(s);
+            var k = s.D.Stages.Count == 0 && !s.Blind && !s.C.Suspended ? new Look { Lit = "", C = Col.Gray, Middle = Col.Gray } : RoomIcon.For(s); int size = SystemInformation.SmallIconSize.Width; string key = k.Key + "@" + size;
+            if (key != shown) { shown = key; var old = icon.Icon; icon.Icon = RoomIcon.Tray(size, k); if (old != null) old.Dispose(); }
+            char c; string l, t = "Roomfill: " + Ui.Split(s.D.Head.Length > 0 ? s.D.Head : "starting", out c, out l); if (t.Length > 63) t = t.Substring(0, 60).TrimEnd() + "..."; if (icon.Text != t) icon.Text = t;
+        }
+
+        /// <summary>The window, at a page ("" = where it was).</summary>
+        void Open(string page)
+        {
+            if (page.Length > 0) form.Go(page); form.Put(last);
+            if (!form.Visible) form.Show(); if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal; form.Activate(); SetForegroundWindow(form.Handle);
+        }
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+
+        void Closing(object o, FormClosingEventArgs a)
+        {
+            form.Remember(); if (leaving || a.CloseReason == CloseReason.WindowsShutDown || a.CloseReason == CloseReason.ApplicationExitCall) return;      // any other way of closing keeps the icon
+            a.Cancel = true; form.Hide();
+            if (Prefs.Get("TrayHint") != "1") { Prefs.Set("TrayHint", "1"); icon.ShowBalloonTip(8000, "Roomfill keeps running here", "Click the icon for the window, right-click it for the menu. Exit is in the menu.", ToolTipIcon.None); }
+        }
+        void Ending(object o, SessionEndingEventArgs a) { ui.Send(delegate { Exit(); }, null); }
+
+        void Exit()
+        {
+            if (leaving) return; WindowOpen = form.Visible; WebOn = engine.WebRunning; leaving = true; form.Remember(); form.Hide();
+            engine.Dispose();      // waits until a running test has put the mode back
+            SystemEvents.SessionEnding -= Ending; icon.Visible = false; icon.Dispose(); menu.Dispose(); form.Dispose(); ExitThread();
+        }
+    }
+
+    // ======================================================================== start-up
+    public static class Program
+    {
+        [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
+        [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
+        [DllImport("kernel32.dll")] static extern int GetFileType(IntPtr h);
+
+        /// <summary>A window program has no console of its own: write to the caller's, or into its pipe or file.</summary>
+        static void Console_()
+        {
+            int kind = GetFileType(GetStdHandle(-11)); bool pipe = kind == 1 || kind == 3;
+            if (!pipe) { AttachConsole(-1); try { Console.OutputEncoding = new UTF8Encoding(false); } catch { } }
+            Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
+        }
+
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            string script = Path.Combine(Install.Root, "Roomfill.ps1"), version = "", room = null, shots = null, ico = null; int port = 47621; var on = new HashSet<string>();
+            for (int i = 0; i < args.Length; i++)
+            {
+                string v = i + 1 < args.Length ? args[i + 1] : null; int p;
+                if (args[i] == "--script" && v != null) { script = v; i++; } else if (args[i] == "--version" && v != null) { version = v; i++; }
+                else if (args[i] == "--analyze-room" && v != null) { room = v; i++; } else if (args[i] == "--shots" && v != null) { shots = v; i++; } else if (args[i] == "--write-icon" && v != null) { ico = v; i++; }
+                else if (args[i] == "--port" && v != null) { if (int.TryParse(v, out p)) port = p; i++; } else on.Add(args[i]);
+            }
+            if (ico != null) { using (var f = File.Create(ico)) RoomIcon.Write(f); return 0; }
+            Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+            if (on.Contains("--once") || on.Contains("--selftest") || on.Contains("--check-net") || room != null || shots != null)
+            {
+                Console_();
+                return on.Contains("--selftest") ? SelfTest.Run(on) : room != null ? AnalyzeSaved(room) : shots != null ? SelfTest.Shots(shots) : on.Contains("--check-net") ? CheckNet(port) : Once(version);
+            }
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException); Application.ThreadException += delegate(object o, ThreadExceptionEventArgs e) { Install.Log("window: " + e.Exception); };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object o, UnhandledExceptionEventArgs e) { Install.Log("crash: " + e.ExceptionObject); };
+            bool restart, open, web;
+            using (var one = new SingleInstance())
+            {
+                if (!one.Take()) return 0;
+                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                using (var app = new TrayApp(new Engine(script, version, on.Contains("--companion"), port), one, on.Contains("--tray"))) { Application.Run(app); restart = app.Restart; open = app.WindowOpen; web = app.WebOn; }
+            }
+            if (restart) try { using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--script \"" + script + "\"" + (web ? " --companion" : "") + (open ? "" : " --tray")) { UseShellExecute = false })) { } } catch (Exception e) { Install.Log("restart: " + e.Message); }
+            return 0;
+        }
+
+        static int Once(string version)
+        {
+            var keeper = new KeeperInfo { Exe = Path.Combine(Install.Root, "RoomfillKeeper.exe") }; string device = Install.Conf("device", ""), eq = Install.EqDir();
+            var t0 = DateTime.Now; while ((DateTime.Now - t0).TotalSeconds < 5 && (!keeper.HookKnown || keeper.Looks < 2)) { keeper.Poll(); Thread.Sleep(100); }
+            Install.Gather(keeper, device, eq, version); Thread.Sleep(1100);      // the audio engine's CPU share needs two looks
+            foreach (var l in new Dashboard().Build(Install.Gather(keeper, device, eq, version), 104, 0)) Console.WriteLine(Fb.Text(l));
+            return 0;
+        }
+
+        static int CheckNet(int port)
+        {
+            var n = WebNetSetup.Check(port);
+            Console.WriteLine("port: " + n.Port); Console.WriteLine("network: " + n.NetworkProfile + (n.PublicNetwork ? " (Public)" : "")); Console.WriteLine("urlacl: " + (n.UrlAclOk ? "OK (" + n.UrlAclUser + ")" : "MISSING"));
+            Console.WriteLine("firewall: " + (n.FirewallExists ? (n.FirewallEnabled ? "ENABLED" : "DISABLED") + " portOk=" + n.FirewallPortOk + " profiles=" + n.FirewallProfiles + " remote=" + n.FirewallRemote : "MISSING"));
+            Console.WriteLine("okForLan: " + n.OkForLan); Console.WriteLine("summary: " + n.Summary);
+            return n.OkForLan ? 0 : 1;
+        }
+
+        /// <summary>--analyze-room folder: what the room check makes of full 5.1 recordings it saved (seat-1.wav, ...).</summary>
+        static int AnalyzeSaved(string dir)
+        {
+            foreach (string p in Directory.GetFiles(dir, "seat-*.wav").OrderBy(x => x))
+            {
+                int sr; var r = RoomProbeAnalyzer.AnalyzeSeat(ProbeSignal.BuildPlan(6, false, true, -18), RoomDsp.ReadWavMono(p, out sr), sr, 1, p);
+                Console.WriteLine(Ui.N("{0}: {1}/{2} chirps, drift {3:0.0} ppm, rms {4:0.000} ms  {5}", Path.GetFileName(p), r.RefsMatched, r.RefsTotal, r.ClockDriftPpm, r.ClockRmsMs, r.Error));
+                var fx = RoomProbeAnalyzer.Aggregate(6, new List<ProbeSeatRecord> { r });
+                File.WriteAllText(Path.ChangeExtension(Path.GetFileName(p), ".room.txt"), fx.ProposedRoomTxt);
+                Console.WriteLine("  " + fx.Summary + " " + string.Join(" ", fx.Notes.ToArray()));
+                foreach (var c in fx.Channels) Console.WriteLine(Ui.N("  {0,-4} {1,6:0.0} dB {2,5:0.0} ms   direct/echo {3:0.0} dB", c.Name, c.TrimDb, c.DelayMs, c.DirectDb));
+                foreach (var m in r.Channels) Console.WriteLine(Ui.N("  {0,-6} {1,7:0.00} ms {2,7:0.0} dB  snr {3,5:0.0}  {4} {5}", m.Name, m.ArrivalMs, m.LevelDb, m.SnrDb, m.Valid ? "ok" : "-", m.Note));
+            }
+            return 0;
+        }
+    }
+}
+'@
+$DashSrc["SelfTest.cs"] = @'
+// Roomfill's window: its self-test (--selftest) and its pictures (--shots). Made-up machines in, headlines, pages, menu and icon out.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
+namespace RoomfillDash
+{
+    // ======================================================================== self-test: the diagnosis for situations that can't be staged on demand
+    public static class SelfTest
+    {
+        static ShmView Shm(int mode = 1, int side = 1, string reason = "", int flags = 8 + 16 + 32)
+        {
+            var s = new ShmView { PluginFresh = true, SideFresh = true, TeleFresh = true, Rate = 48000, Mode = mode, Channels = 6, NnWeight = .97f, InferMs = 13.9f, LimiterDb = -0.2f,
+                SidePid = 1, MaskAge = 3, Hops = 360000, SideState = side, SceneId = 1, CpuOther = 22, Gpu = 30, OwnCpu = 7.5f, OwnMb = 310, Flags = flags, Vram = 1100, VramTot = 2048,
+                Temp = 41, Duty = 36, Reason = reason, Corr = .7f, CentreShare = .41f, RearShare = .16f, Dialogue = .62f, MixW = 1 };
+            s.Params = new float[] { 1, 1, .9f, .8f, .9f, 0, .5f, .5f, 0, 1, 0, 0 }; s.Score = new float[] { .71f, .12f, 0, .05f }; s.Applied = new float[] { .07f, -.18f, .07f };
+            s.InRms = new float[] { .1f, .09f }; s.InPeak = new float[] { .4f, .35f }; s.OutRms = new float[] { .05f, .05f, .1f, .01f, .03f, .03f, 0, 0 }; s.OutPeak = new float[] { .2f, .2f, .4f, .03f, .1f, .1f, 0, 0 };
+            return s;
+        }
+        static ShmView Extras(int mode, int side, float boost, float night) { var s = Shm(mode, side); s.Params[10] = boost; s.Params[11] = night; s.NightDb = -11.5f * night; return s; }
+        static Endpoint Ep(string id, string name, bool active = true) { return new Endpoint { Id = id, Name = name, Desc = name, FormFactor = 9, Active = active }; }
+        static readonly Endpoint Tv = Ep("tv", "INSIGNIA-TV (NVIDIA High Definition Audio)");
+        static Snap Au(Endpoint def, Endpoint tgt, params Session[] s) { var a = new Snap { Default = def, Target = tgt, TargetCount = 2, TargetPeaks = new float[] { .2f, .2f, .3f, 0, .1f, .1f } }; a.Sessions.AddRange(s); return a; }
+        static Session S(string p, bool active = true, bool onTarget = true, string dev = "INSIGNIA-TV") { return new Session { Process = p, Pid = p.Length, Active = active, Peak = .3f, Device = dev, OnTarget = onTarget }; }
+        static KeeperInfo K(string format = "5.1 (0x60F) 48000 Hz", bool present = true, bool hooked = true) { return new KeeperInfo { Format = format, Accepts = "5.1", Present = present, Hooked = hooked, HookKnown = true }; }
+
+        class Case { public bool Suspended, TvAsleep; public double Night, Boost; public string Shows, N, Mode = "ai", Layout = "auto", Head, StageLabel, StageText, Note; public ShmView Shm; public Snap Au; public KeeperInfo K; }
+
+        static List<Case> Cases()
+        {
+            var dead = Shm(); dead.SideFresh = false; dead.TeleFresh = false;
+            var hot = Shm(); hot.LimiterDb = -6.5f;
+            return new List<Case> {
+                new Case { N = "TV off", K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^STOPPED", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "TV off, keeper dead", K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true, DownFor = 200 }, Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = @"^STOPPED .*unplugged\. *$", Note = "keeper is not running", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "keeper just stopped", K = new KeeperInfo { HookKnown = true, Hooked = true, Present = true, Format = "5.1 (0x60F) 48000 Hz", Down = true, DownFor = 20 }, Shm = Shm(3, 3), Au = Au(Tv, Tv), Head = "^READY", Note = "restarts it within a minute", StageLabel = "TV / BAR", StageText = "on" },
+                new Case { N = "suspended on purpose", Suspended = true, K = new KeeperInfo { HookKnown = true, Hooked = true, Down = true, DownFor = 9999 }, Mode = "off", Au = Au(Tv, Tv, S("vlc")), Head = @"^SUSPENDED .*\[R\] resume$", StageLabel = "TV / BAR", StageText = "on" },
+                new Case { N = "Bluetooth headphones are the default", K = K(), Au = Au(Ep("bt", "Headphones (WH-1000XM4 Stereo)"), Tv, S("chrome", true, false, "Headphones (WH-1000XM4 Stereo)")), Head = @"^PAUSED .*Headphones \(WH-1000XM4.*\[O\]", StageLabel = "TV / BAR", StageText = "not in use", Shows = @"PAUSED  \d" },
+                new Case { N = "headphones default, vlc still on the TV", K = K(), Shm = Shm(1, 1), Au = Au(Ep("bt", "Headphones"), Tv, S("vlc"), S("chrome", true, false, "Headphones")), Head = "^UPMIXING +stereo from vlc", Note = "chrome -> Headphones", StageLabel = "TV / BAR", StageText = "not default" },
+                new Case { N = "layout set to stereo", Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV offers stereo only", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*stereo only", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV asleep, link still there", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = @"^TV OFF .*wakes\.$", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV asleep, vlc playing", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Shm = Shm(4), Au = Au(Tv, Tv, S("vlc")), Head = "^TV OFF .*vlc plays in stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV asleep, output gone", TvAsleep = true, K = K("", false), Au = Au(null, Ep("tv", "INSIGNIA-TV", false)), Head = "^TV OFF", StageLabel = "TV / BAR", StageText = "off" },
+                new Case { N = "TV asleep, surround still works", TvAsleep = true, K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "TV / BAR", StageText = "on" },
+                new Case { N = "TV asleep, layout set to stereo", TvAsleep = true, Layout = "stereo", K = K("stereo (0x3) 48000 Hz"), Au = Au(Tv, Tv), Head = "^HALTED .*layout is set to stereo", StageLabel = "WINDOWS MIX", StageText = "stereo" },
+                new Case { N = "TV asleep, headphones", TvAsleep = true, K = K("stereo (0x3) 48000 Hz"), Au = Au(Ep("bt", "Headphones"), Tv, S("chrome", true, false, "Headphones")), Head = "^PAUSED", StageLabel = "TV / BAR", StageText = "not in use" },
+                new Case { N = "TV asleep and not hooked", TvAsleep = true, K = K("stereo (0x3) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
+                new Case { N = "output not hooked", K = K("5.1 (0x60F) 48000 Hz", true, false), Au = Au(Tv, Tv), Head = "^HALTED .*not hooked", StageLabel = "EQUALIZER APO", StageText = "NOT hooked" },
+                new Case { N = "original stereo mode", Mode = "off", K = K(), Au = Au(Tv, Tv, S("vlc")), Head = "^ORIGINAL", StageLabel = "ROOMFILL", StageText = "bypass" },
+                new Case { N = "exclusive / bitstream", K = K(), Au = Au(Tv, Tv, S("vlc")), Head = "^BYPASSED vlc", StageLabel = "ROOMFILL", StageText = "asleep" },
+                new Case { N = "real 5.1 playing", K = K(), Shm = Shm(2, 3), Au = Au(Tv, Tv, S("vlc")), Head = "^REAL SURROUND +vlc sends", StageLabel = "ROOMFILL", StageText = "pass-thru" },
+                new Case { N = "upmixing with AI", K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc"), S("chrome", false)), Head = "^UPMIXING +stereo from vlc -> 6 ch, AI steering", StageLabel = "AI ASSIST", StageText = "ACTIVE" },
+                new Case { N = "AI yielding to a game", K = K(), Shm = Shm(1, 2, "steam app 440", 8 + 16 + 32 + 2), Au = Au(Tv, Tv, S("hl2")), Head = "^UPMIXING .*AI is paused", Note = @"AI paused: PC busy \(steam app 440\)", StageLabel = "AI ASSIST", StageText = "YIELDING" },
+                new Case { N = "AI sidecar dead", K = K(), Shm = dead, Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING .*AI not running", Note = "sidecar is not running", StageLabel = "AI ASSIST", StageText = "down" },
+                new Case { N = "DSP mode", Mode = "dsp", K = K(), Shm = Shm(1, 3), Au = Au(Tv, Tv, S("vlc")), Head = @"plain DSP\.$", StageLabel = "AI ASSIST", StageText = "off" },
+                new Case { N = "idle", K = K(), Shm = Shm(3, 3), Au = Au(Tv, Tv), Head = "^READY", StageLabel = "ROOMFILL", StageText = "idle" },
+                new Case { N = "other output playing too", K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc"), S("discord", true, false, "Headset")), Head = "^UPMIXING", Note = "also playing on other outputs: discord -> Headset", StageLabel = "APPS", StageText = "1 playing" },
+                new Case { N = "limiter working hard", K = K(), Shm = hot, Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", Note = @"limiter working hard \(-6.5 dB\)", StageLabel = "ROOMFILL", StageText = "UPMIX" },
+                new Case { N = "no Core Audio data", K = K(), Shm = Shm(1, 1), Au = null, Head = "^UPMIXING +stereo -> 6 ch", StageLabel = "ROOMFILL", StageText = "UPMIX" },
+                new Case { N = "night mode and voices on", Night = 1, Boost = 1, K = K(), Shm = Extras(1, 1, 1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "ROOMFILL", StageText = "UPMIX", Shows = @"night mode .*holding back 11.5 dB[\s\S]*voices +\+6 dB over the rest *$" },
+                new Case { N = "night mode, real 5.1", Night = 1, Boost = .5, K = K(), Shm = Extras(2, 3, .5f, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^REAL SURROUND", StageLabel = "ROOMFILL", StageText = "pass-thru", Note = "night mode / voices are shaping it", Shows = @"voices +\+3 dB over the rest *$" },
+                new Case { N = "voices without the AI", Mode = "dsp", Boost = 1, K = K(), Shm = Extras(1, 3, 1, 0), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "AI ASSIST", StageText = "off", Shows = @"voices .*waits for the AI" },
+                new Case { N = "night mode, old plugin", Night = 1, K = K(), Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), Head = "^UPMIXING", StageLabel = "ROOMFILL", StageText = "UPMIX", Note = @"isn't using them.*\[R\]" },
+                new Case { N = "7.1 output", K = K("7.1 (0x63F) 48000 Hz"), Shm = ((Func<ShmView>)(() => { var s = Shm(1, 1); s.Channels = 8; return s; }))(), Au = Au(Tv, Tv, S("vlc")), Head = "-> 8 ch", StageLabel = "WINDOWS MIX", StageText = "7.1 48 kHz" },
+            };
+        }
+
+        /// <summary>All of it, or the parts named with --only=.</summary>
+        public static int Run(HashSet<string> part)
+        {
+            var dead = Shm(); dead.SideFresh = false; dead.TeleFresh = false;
+            var cases = Cases();
+            int fail = 0;
+            foreach (var t in cases)
+            {
+                var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "test", Installed = "test", AiInstalled = true, Suspended = t.Suspended, TvAsleep = t.TvAsleep, Update = new UpdateInfo { State = "ready", Version = "10.20.30" }, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost };
+                var d = Dashboard.Diagnose(c);
+                bool ok = Regex.IsMatch(d.Head, t.Head);
+                var st = d.Stages.FirstOrDefault(s => s.Label == t.StageLabel);
+                ok &= st != null && st.Text == t.StageText;
+                if (t.Note != null) ok &= Regex.IsMatch(string.Join("\n", d.Notes.Select(n => n.T).ToArray()), t.Note);
+                int wide = -1;
+                try
+                {
+                    var fr = new Dashboard().Build(c, 104, 5); wide = fr.Count(l => Fb.Len(l) > 104);
+                    if (t.Shows != null) ok &= Regex.IsMatch(string.Join("\n", fr.Select(l => string.Concat(l.Select(g => g.T).ToArray())).ToArray()), t.Shows, RegexOptions.Multiline);
+                } catch (Exception e) { Console.WriteLine("      render error: " + e); }
+                ok &= wide == 0;
+                Console.WriteLine((ok ? "PASS  " : "FAIL  ") + t.N.PadRight(38) + d.Head);
+                if (!ok) { fail++; Console.WriteLine("      stage " + t.StageLabel + " = " + (st == null ? "?" : st.Text) + " (want " + t.StageText + "); notes: " + string.Join(" | ", d.Notes.Select(n => n.T).ToArray()) + "; lines over 104: " + wide); }
+            }
+            // every combination of states must give a headline, a text frame that fits and clean JSON
+            int combos = 0, broken = 0; string firstBroken = "";
+            var bt = Ep("bt", "Headphones (a very long Bluetooth name that goes on and on Stereo)"); var off = Ep("tv", "INSIGNIA-TV", false);
+            var snaps = new Snap[] { null, new Snap(), Au(null, null), Au(null, off), Au(bt, null), Au(bt, off, S("chrome", true, false, "Headphones")), Au(bt, Tv), Au(bt, Tv, S("vlc")), Au(Tv, Tv), Au(Tv, Tv, S("vlc"), S("a process with a really long name.exe"), S("discord", true, false, "Headset")) };
+            var oddShm = Shm(1, 1); oddShm.Rate = 96000; oddShm.InferMs = float.NaN; oddShm.LimiterDb = float.NegativeInfinity; oddShm.Dialogue = float.NaN; oddShm.Corr = float.NaN; oddShm.CentreShare = float.PositiveInfinity; oddShm.SceneId = 99; oddShm.Channels = 0; oddShm.Reason = "";
+            foreach (string mo in new[] { "off", "dsp", "ai", "matrix", "weird" }) foreach (string la in new[] { "auto", "stereo", "" })
+                foreach (var ki in new[] { new KeeperInfo(), K(), K("", false), K("stereo (0x3) 48000 Hz"), K("5.1 (0x60F) 48000 Hz", true, false), K("?") })
+                    foreach (var sn in snaps) foreach (var sh in new[] { null, Shm(0, 0), Shm(1, 1), Shm(1, 2), Shm(2, 3), Shm(3, 3), Shm(4, 0), Shm(77, 77), dead, oddShm })
+                    {
+                        combos++;
+                        try
+                        {
+                            var x = new Ctx { Shm = sh, Au = sn, K = ki, Mode = mo, Layout = la, Version = "test", Installed = "", AiInstalled = combos % 2 == 0, Night = combos % 3 == 0 ? 1 : 0, Boost = combos % 5 == 0 ? .5 : 0, TvAsleep = combos % 11 < 4 };
+                            var dg = Dashboard.Diagnose(x); var fr = new Dashboard().Build(x, combos % 7 == 0 ? 80 : 104, 5);
+                            string js = Json.BuildState(x, dg, new List<Tuple<string, string, Col>>(), null, null, null, false);
+                            int wmax = fr.Max(l => Fb.Len(l)), wlim = combos % 7 == 0 ? 80 : 104;
+                            if (dg.Head.Length < 5 || (wmax > wlim && wlim == 104) || Regex.IsMatch(js, @"[:,\[]-?(NaN|Infinity)")) { broken++; if (firstBroken.Length == 0) firstBroken = "width " + wmax + "/" + wlim + ", json " + (Regex.IsMatch(js, @"[:,\[]-?(NaN|Infinity)")) + ", mode " + mo + ": " + dg.Head; }
+                        }
+                        catch (Exception e) { broken++; if (firstBroken.Length == 0) firstBroken = e.ToString(); }
+                    }
+            Console.WriteLine((broken == 0 ? "PASS  " : "FAIL  ") + combos + " state combinations draw and export cleanly" + (broken == 0 ? "" : ": " + broken + " don't, first: " + firstBroken)); if (broken > 0) fail++;
+            var cc = new Ctx { Shm = Shm(1, 1), Au = Au(Tv, Tv, S("vlc")), K = K(), Mode = "ai", Version = "test", AiInstalled = true };
+            var dash = new Dashboard(); var sw = Stopwatch.StartNew();
+            for (int i = 0; i < 200; i++) dash.Build(cc, 104, 5);
+            Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "frame build: {0:0.00} ms", sw.Elapsed.TotalMilliseconds / 200));
+            const string tun = "# Night 1\r\nBoost 0.5\r\ncompanion = on\r\nNight 1\r\n";
+            bool tk = Install.TuningValue(tun, "Night") == 1 && Install.TuningValue(tun, "Boost") == .5 && Install.TuningValue("Center 0.9", "Night") == 0 && Install.TuningValue("Night 7", "Night") == 1
+                && Engine.NextBoost(0) == "boost 3" && Engine.NextBoost(.5) == "boost 6" && Engine.NextBoost(1) == "boost 0";
+            Console.WriteLine((tk ? "PASS  " : "FAIL  ") + "night mode / voices are read from tuning.txt, voices go off, +3, +6"); if (!tk) fail++;
+            // --only a,b runs just those parts, so that they can run side by side
+            string want = part.FirstOrDefault(x => x.StartsWith("--only=")); var only = want == null ? null : want.Substring(7).Split(',');
+            Action<string, Func<int>> run = delegate(string n, Func<int> f) { if (only != null && !only.Contains(n)) return; var t0 = Stopwatch.StartNew(); fail += f(); Console.WriteLine(Ui.N("      {0}: {1:0.0} s", n, t0.Elapsed.TotalSeconds)); };
+            for (int i = 0; i < Views.Length; i++) { int n = i; run("view" + n, delegate { return Look(cases, Views[n]); }); }
+            run("window", delegate { return Window(cases); }); run("qr", QrSelfTest.Run); run("speakers", SpeakerTestSelfTest.Run); run("room", RoomProbeSelfTest.Run); run("web", WebSelfTest.Run); run("dialogue", DialogueSelfTest.Run); run("ab", AbSelfTest.Run);
+            var ui = UpdateInfo.Parse("state=ready\r\nversion=1.2.3\r\n"); bool uk = ui.Ready && ui.Version == "1.2.3" && !UpdateInfo.Parse("").Ready && UpdateInfo.Parse(null).State == "" && UpdateInfo.Parse("state=failed\nversion=2").Text("1").T.Contains("1 kept");
+            Console.WriteLine((uk ? "PASS  " : "FAIL  ") + "update state is read"); if (!uk) fail++;
+            // dialogue view: what it says in each situation, and that it fits
+            var dlOff = Shm(1, 3); var dlDead = Shm(1, 1); dlDead.SideFresh = false;
+            var dlMask = new DialogueSnapshot { AnyMask = true };
+            foreach (var t in new[] {
+                new { N = "AI steering", Mode = "ai", Shm = Shm(1, 1), Want = "^AI ACTIVE" }, new { N = "AI off", Mode = "dsp", Shm = dlOff, Want = @"AI is off.*\[A\]" },
+                new { N = "AI yielding", Mode = "ai", Shm = Shm(1, 2, "steam app 440"), Want = @"^AI PAUSED.*steam app 440" }, new { N = "AI not running", Mode = "ai", Shm = dlDead, Want = "isn't running" },
+                new { N = "real 5.1", Mode = "ai", Shm = Shm(2, 3), Want = "^REAL SURROUND" }, new { N = "nothing playing", Mode = "ai", Shm = Shm(3, 3), Want = "^READY" },
+                new { N = "audio engine asleep", Mode = "ai", Shm = (ShmView)null, Want = "^READY" }, new { N = "original stereo", Mode = "off", Shm = Shm(0, 3), Want = "^ORIGINAL" } })
+            {
+                var dc = new Ctx { Shm = t.Shm, Au = Au(Tv, Tv), K = K(), Mode = t.Mode, Version = "test", AiInstalled = true };
+                string said = DialogueView.Status(dc, dlMask).T; bool ok = Regex.IsMatch(said, t.Want);
+                Console.WriteLine((ok ? "PASS  " : "FAIL  ") + "dialogue view: " + t.N + "  " + said); if (!ok) fail++;
+            }
+            Console.WriteLine();
+            Console.WriteLine((fail > 0 ? "FAILED: " : "ALL PASSED: ") + fail + " failure(s)");
+            return fail;
+        }
+
+        // ======================================================================== the window, drawn off the screen
+        class Scene { public string Name, Page; public State S; }
+
+        static State Make(Case t)
+        {
+            var c = new Ctx { Shm = t.Shm, Au = t.Au, K = t.K, Mode = t.Mode, Layout = t.Layout, Version = "0.5.0", Installed = "0.5.0", AiInstalled = true, Suspended = t.Suspended, TvAsleep = t.TvAsleep, Audiodg = "1.0%", Night = t.Night, Boost = t.Boost, Web = Phone(true, 1) };
+            return new State { C = c, D = Dashboard.Diagnose(c), Room = Seats(1), Spk = Spk("idle", 6), Events = new List<Tuple<string, string, Col>> { Tuple.Create("12:00:01", "mode -> ai", Col.Cyan), Tuple.Create("12:00:00", "vlc started playing", Col.DarkCyan) } };
+        }
+        static WebInfo Phone(bool ok, int phones)
+        {
+            return new WebInfo { Running = true, Host = "10.0.0.15", Port = 47621, Url = "http://10.0.0.15:47621/?t=0123456789abcdef0123456789abcdef", ConnectedPhones = phones, LastSeenSec = 2, Paired = phones > 0,
+                Net = new WebNetStatus { Checked = true, OkForLan = ok, NetworkProfile = "Private", FirewallRemote = "LocalSubnet", Issues = ok ? new List<string>() : new List<string> { "missing firewall rule 'Roomfill Companion' (TCP 47621)", "missing URL ACL for http://+:47621/" } } };
+        }
+        static SpeakerTestSnapshot Spk(string phase, int ch)
+        {
+            var o = TestSignal.OrderFor(ch).ToList(); var s = new SpeakerTestSnapshot { Phase = phase, LayoutCh = ch, PreflightOk = phase != "error", Channels = o, Total = ch, PrevMode = "ai" };
+            if (phase == "error") { s.Error = "another app is playing on the TV (vlc): pause it first"; s.PreflightIssues = new List<string> { s.Error }; }
+            if (phase == "playing" || phase == "waiting") { s.Index = 2; s.Current = o[2].Name; s.CurrentLabel = o[2].Label; s.Playing = phase == "playing"; }
+            int n = phase == "done" ? ch : phase == "idle" || phase == "error" ? 0 : 2; for (int i = 0; i < n; i++) s.Results.Add(new SpeakerAnswer { Expected = o[i].Name, Result = i == 1 ? "wrong" : i == 4 ? "silent" : "ok", HeardAt = i == 1 ? "LFE" : "", By = "pc", At = "12:00:00" });
+            if (phase == "done") { s.ModeRestored = true; s.Summary = "speaker test: 4/6 ok, FR heard at LFE, silent: SL"; s.ReportPath = @"C:\ProgramData\Roomfill\speaker-test-20261221-120000.txt"; s.Fixes.Add("silent rear(s): rears may be asleep, unplugged, or not paired. Note: Windows' built-in Speaker test isn't trustworthy here."); }
+            return s;
+        }
+        static RoomProbeSnapshot Seats(int active, int ch = 6)
+        {
+            var fix = new RoomAnalysis { Ok = true, LayoutCh = ch, MaxDelayMs = 12.3, Summary = "Uncorrected, the rears are 5.5 ms late and 9.3 dB quieter here.", Notes = new List<string> { "the rears stay 4 dB too quiet here: raise the rear level on the bar, then measure again." } };
+            foreach (var sp in TestSignal.OrderFor(ch)) fix.Channels.Add(new RoomChannelSummary { Name = sp.Name, IsLfe = sp.Name == "LFE", DelayMs = sp.Name == "C" ? 0 : 12.3, TrimDb = sp.Name == "SL" ? 0 : -10.4, SeatsValid = 1 });
+            return new RoomProbeSnapshot { Phase = "idle", LayoutCh = ch, PreflightOk = true, ActiveSeat = active, Seats = new List<SavedSeat> { new SavedSeat { Id = 1, Name = "Sixteen letters!", Fix = fix, Measured = new DateTime(2026, 12, 22, 21, 31, 0) }, new SavedSeat { Id = 2, Name = "Bed", Fix = new RoomAnalysis { Error = "seat 2: only 3 of 7 timing chirps were found; the room was too loud, or the phone moved" } }, new SavedSeat { Id = 3, Name = "Couch", Fix = fix, Measured = new DateTime(2026, 12, 22, 21, 40, 0) } } };
+        }
+
+        static List<Scene> Scenes(List<Case> cases)
+        {
+            var l = new List<Scene>(); foreach (var t in cases) l.Add(new Scene { Name = "status, " + t.N, Page = "status", S = Make(t) });
+            Func<State> basis = delegate { return Make(cases.First(t => t.N == "upmixing with AI")); }; Action<string, string, Action<State>> add = delegate(string page, string name, Action<State> f) { var s = basis(); f(s); l.Add(new Scene { Name = page + ", " + name, Page = page, S = s }); };
+            add("status", "starting", delegate(State s) { s.C = new Ctx(); s.D = new Diag(); s.Room = new RoomProbeSnapshot(); s.Events.Clear(); });
+            add("status", "update ready, busy", delegate(State s) { s.C.Update = new UpdateInfo { State = "ready", Version = "10.20.30" }; s.Busy = "ai"; s.Msg = "working: ai ..."; });
+            foreach (string ph in new[] { "idle", "error", "starting", "playing", "waiting", "done", "aborted" }) foreach (int ch in new[] { 6, 8 }) { string p = ph; int n = ch; add("speakers", p + " " + n, delegate(State s) { s.Spk = Spk(p, n); }); }
+            add("room", "no seats", delegate(State s) { s.Room = new RoomProbeSnapshot { PreflightIssues = new List<string> { "the TV is not the Windows output: switch back first", "vlc is playing: pause it first" } }; });
+            add("room", "seat in use", delegate(State s) { }); add("room", "7.1", delegate(State s) { s.Room = Seats(3, 8); }); add("room", "off", delegate(State s) { s.Room = Seats(0); }); add("room", "own room.txt", delegate(State s) { s.Room = Seats(-1); });
+            add("room", "measuring", delegate(State s) { s.Room = Seats(1); s.Room.Phase = "playing"; s.Room.ActiveChannel = "FL + FR (pair)"; s.Room.ProgressPct = 42; s.Room.Mic = new ProbeMicStatus { MicOk = true, ProcessingOff = true, SampleRate = 48000, RmsDb = -31 }; s.Room.ProbeResult = new ProbeLevelResult { LevelDb = -18, SnrDb = 31, Ok = true }; });
+            add("room", "uploading, bad mic", delegate(State s) { s.Room = Seats(1); s.Room.Phase = "uploading"; s.Room.UploadedBytes = 5000000; s.Room.UploadTotalBytes = 12000000; s.Room.Error = "the recording is too short"; s.Room.Mic = new ProbeMicStatus { MicOk = true, BadFlags = "echoCancellation, noiseSuppression, autoGainControl" }; });
+            add("dialogue", "active", delegate(State s) { }); add("dialogue", "off", delegate(State s) { s.C.Mode = "off"; s.D = Dashboard.Diagnose(s.C); });
+            int k = 0; foreach (var ab in AbSelfTest.Samples()) { var x = ab; add("ab", "sample " + ++k, delegate(State s) { s.Ab = x; if (x.Active) { s.C = AbJson.Hide(s.C); s.D = AbJson.HiddenDiag(); } }); }
+            add("phone", "ok", delegate(State s) { }); add("phone", "blocked", delegate(State s) { s.C.Web = Phone(false, 0); }); add("phone", "off", delegate(State s) { s.C.Web = null; }); add("phone", "this PC only", delegate(State s) { s.C.Web.LocalhostOnly = true; });
+            return l;
+        }
+
+        static DialogueSnapshot Voice()
+        {
+            int n = DialogueView.Columns; var d = new DialogueSnapshot { Cols = n, Db = new float[n, DialogueTap.Rows], Mask = new float[n, DialogueTap.Rows], AnyMask = true };
+            for (int x = 0; x < n; x++) for (int y = 0; y < DialogueTap.Rows; y++) { bool talk = x % 30 < 18; double f = Math.Sin(y * 1.3 + Math.Sin(x * .25) * 2); d.Db[x, y] = (float)(-62 + (talk && y < 28 ? 26 * Math.Max(0, f) : 0) + 14 * Math.Sin(x * .11 + y * .4)); d.Mask[x, y] = talk && y < 28 && f > .2 ? .9f : .05f; }
+            return d;
+        }
+
+        /// <summary>What is wrong with how a window is laid out: things outside their parent, on top of each other, or cut text.</summary>
+        static string Flaw(MainForm f)
+        {
+            foreach (Control c in MainForm.All(f).Where(x => x.Visible))
+            {
+                if (c.Parent is Page) continue;       // a page's body scrolls
+                var room = new Rectangle(Point.Empty, c.Parent.ClientSize); if (c.Width < 1 || c.Height < 1) return c.GetType().Name + " \"" + c.AccessibleName + "\" is empty";
+                if (!room.Contains(c.Bounds)) return c.GetType().Name + " \"" + c.AccessibleName + "\" " + c.Bounds + " is outside " + room;
+                foreach (Control d in c.Parent.Controls) if (d != c && d.Visible && d.Parent is Panel) { var o = Rectangle.Intersect(c.Bounds, d.Bounds); if (o.Width > 1 && o.Height > 1) return "\"" + c.AccessibleName + "\" lies on \"" + d.AccessibleName + "\""; }
+            }
+            return Ui.Cut.Count > 0 ? "cut: " + Ui.Cut[0] : "";
+        }
+        static Bitmap Photo(MainForm f, Scene s) { Ui.Cut.Clear(); f.Go(s.Page); f.Put(s.S); if (f.Current is DialoguePage) ((DialoguePage)f.Current).Picture(Voice()); f.PerformLayout(); var b = new Bitmap(f.ClientSize.Width, f.ClientSize.Height); f.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); return b; }
+
+        class View { public int Dpi, W, H; public bool Dark; }
+        static readonly View[] Views = { new View { Dpi = 96, W = 760, H = 480 }, new View { Dpi = 96, W = 1140, H = 850, Dark = true }, new View { Dpi = 96, W = 1800, H = 1000 }, new View { Dpi = 120, W = 940, H = 640, Dark = true }, new View { Dpi = 144, W = 1140, H = 850 }, new View { Dpi = 288, W = 1140, H = 700, Dark = true } };
+
+        /// <summary>Every page in every situation at one size: nothing may be cut, overlap or fail.</summary>
+        static int Look(List<Case> cases, View v)
+        {
+            var bad = new List<string>(); var scenes = Scenes(cases);
+            using (var f = new MainForm(null, v.Dpi, v.Dark))
+            {
+                f.ClientSize = new Size(Ui.S(v.W), Ui.S(v.H)); f.Show(); if (f.ClientSize.Width != Ui.S(v.W)) bad.Add("size: the window is " + f.ClientSize);
+                foreach (var s in scenes) { try { using (Photo(f, s)) { } string w = Flaw(f); if (w.Length > 0) bad.Add(s.Name + ": " + w); } catch (Exception e) { bad.Add(s.Name + ": " + e); } }
+            }
+            Console.WriteLine((bad.Count == 0 ? "PASS  " : "FAIL  ") + "window: every page in " + scenes.Count + " situations at " + v.W + "x" + v.H + ", " + v.Dpi + " dpi, " + (v.Dark ? "dark" : "light") + (bad.Count == 0 ? "" : "  (" + bad.Count + ": " + string.Join("\n        ", bad.GroupBy(x => x.Substring(x.IndexOf(": ") + 2)).Take(12).Select(g => g.Count() + "x " + g.First()).ToArray()) + ")"));
+            return bad.Count == 0 ? 0 : 1;
+        }
+
+        static int Window(List<Case> cases)
+        {
+            int fail = 0; Action<bool, string, string> check = delegate(bool ok, string name, string got) { Console.WriteLine((ok ? "PASS  " : "FAIL  ") + "window: " + name + (ok || got.Length == 0 ? "" : "  (" + got + ")")); if (!ok) fail++; };
+            var scenes = Scenes(cases);
+            var up = scenes.First(s => s.Name == "status, upmixing with AI").S; var blind = scenes.First(s => s.S.Blind && s.S.Ab.Phase == "trial").S; var log = new List<string>();
+            using (var f = new MainForm(null, 96, false))
+            {
+                f.Hands.Spy = log.Add; f.ClientSize = new Size(1140, 850); f.Show(); f.Put(up); check(f.Headline == "Upmixing" && f.PageName == "status", "headline word", f.Headline);
+                foreach (var k in new[] { Keys.D1, Keys.D2, Keys.A, Keys.N, Keys.V, Keys.C, Keys.L, Keys.O, Keys.E, Keys.G, Keys.Space, Keys.R, Keys.S }) f.Key(k);
+                string got = string.Join(" ", log.ToArray()); check(got == "upmix off ai_toggle night voices seat_next layout output_tv tuning logs toggle repair suspend", "the keys of the old dashboard still work", got);
+                string went = ""; foreach (var k in new[] { Keys.T, Keys.M, Keys.D, Keys.B, Keys.P, Keys.H }) { f.Key(k); went += f.PageName + " "; } check(went == "speakers room dialogue ab phone status ", "and open the pages", went);
+                f.Put(blind); check(f.PageName == "ab", "a blind test started on the phone comes to the front", f.PageName);
+                f.Go("status"); f.Put(blind); string told = string.Join(", ", MainForm.All(f.Current).OfType<Btn>().Where(b => b.On && b.Visible && b.Text != blind.Room.InUse.Name).Select(b => b.Text).ToArray()); check(told == "", "the status page doesn't give the mode away", told);
+                f.Go("ab"); told = string.Join("|", MainForm.All(f).Where(x => x.Visible).Select(x => x.Text + " " + x.AccessibleName + " " + (x is Btn && ((Btn)x).Lines != null ? string.Join(" ", ((Btn)x).Lines) : "")).ToArray()); check(!Regex.IsMatch(told, "upmix|original|surround|dsp|\\bAI\\b", RegexOptions.IgnoreCase), "the blind test's own page doesn't either", told);
+                log.Clear(); f.Go("ab"); foreach (var k in new[] { Keys.D1, Keys.N, Keys.R, Keys.T }) f.Key(k); check(log.Count == 0 && f.PageName == "ab", "no other key does anything during a trial", string.Join(" ", log.ToArray()) + f.PageName);
+            }
+            log.Clear();
+            using (var m = new ContextMenuStrip())
+            {
+                Menus.Fill(m.Items, up, log.Add, delegate(string p) { log.Add("page " + p); }, delegate { log.Add("exit"); }); Func<string, ToolStripMenuItem> it = delegate(string t) { return m.Items.OfType<ToolStripMenuItem>().First(x => x.Text.StartsWith(t)); };
+                foreach (string t in new[] { "Open", "Surround + AI", "Original", "Night", "Repair", "Suspend", "Speaker", "Phone", "Exit" }) it(t).PerformClick(); it("Voices").DropDownItems[2].PerformClick(); it("Seat:").DropDownItems[0].PerformClick();
+                string got = string.Join("|", log.ToArray()); check(got == "page |ai|off|night|repair|suspend|page speakers|page phone|exit|boost 6|seat 0", "tray menu: every item does its thing", got);
+                check(it("Surround + AI").Checked && !it("Original").Checked && it("Seat:").Text == "Seat: Sixteen letters!", "tray menu: ticks", "");
+                m.Items.Clear(); Menus.Fill(m.Items, blind, log.Add, delegate { }, delegate { }); string all = string.Join("|", m.Items.OfType<ToolStripMenuItem>().Select(x => x.Text + x.Checked).ToArray()); check(!all.Contains("Surround") && !all.Contains("True"), "tray menu: says nothing during a blind test", all);
+            }
+            Func<string, string> look = delegate(string n) { return RoomIcon.For(scenes.First(s => s.Name == "status, " + n).S).Key; };
+            var looks = new[] { "upmixing with AI", "real 5.1 playing", "original stereo mode", "idle", "output not hooked", "AI sidecar dead", "suspended on purpose" }.Select(look).ToArray(); check(looks.Distinct().Count() == looks.Length, "tray icon: each situation has its own look", string.Join(" ", looks));
+            check(RoomIcon.For(blind).Key == RoomIcon.For(new State { Ab = new AbSnapshot { Active = true }, C = new Ctx { Mode = "ai" } }).Key, "tray icon: the same whatever mode a blind test plays", "");
+            using (var ms = new MemoryStream()) { RoomIcon.Write(ms); ms.Position = 0; using (var i = new Icon(ms, 32, 32)) check(i.Width == 32 && ms.Length > 2000 && ms.Length < 60000, "program icon", i.Width + " px, " + ms.Length + " bytes"); }
+            char key; string label, text = Ui.Split("HALTED   the TV output is not hooked into the audio engine.  [R] repair", out key, out label); check(key == 'r' && label == "Repair" && text == "HALTED the TV output is not hooked into the audio engine.", "a headline's advice becomes a button", key + "/" + label + "/" + text);
+            text = Ui.Split("AI PAUSED: the PC is busy.", out key, out label); check(key == '\0' && label == "" && text == "AI PAUSED: the PC is busy.", "one without advice stays as it is", text);
+            return fail;
+        }
+
+        /// <summary>--shots folder: the pages as pictures, for the README and for looking them over.</summary>
+        public static int Shots(string dir)
+        {
+            Directory.CreateDirectory(dir); var scenes = Scenes(Cases()); foreach (var x in scenes) foreach (var q in x.S.Room.Seats) if (q.Id == 1) q.Name = "Sofa";
+            foreach (var v in new[] { new { Dpi = 96, W = 1180, H = 920, Dark = true, N = "dark" }, new { Dpi = 96, W = 1140, H = 850, Dark = false, N = "light" }, new { Dpi = 144, W = 940, H = 640, Dark = false, N = "small" } })
+                using (var f = new MainForm(null, v.Dpi, v.Dark))
+                {
+                    f.ClientSize = new Size(Ui.S(v.W), Ui.S(v.H)); f.Show(); for (int i = 0; i < 130; i++) { var s = scenes.First(x => x.Name == "status, upmixing with AI").S; s.C.Shm.Corr = (float)(.6 + .3 * Math.Sin(i * .15)); s.C.Shm.CentreShare = (float)(.4 + .15 * Math.Sin(i * .3)); s.C.Shm.Dialogue = (float)(.5 + .4 * Math.Sin(i * .4)); s.C.Shm.CpuOther = (float)(25 + 9 * Math.Sin(i * .5)); f.Put(s); }
+                    foreach (var s in scenes) using (var b = Photo(f, s)) b.Save(Path.Combine(dir, v.N + " " + Regex.Replace(s.Name, @"[^\w, .+-]", "") + ".png"));
+                }
+            var up = scenes.Where(s => s.Page == "status").GroupBy(s => RoomIcon.For(s.S).Key).Select(g => g.First()).ToList();
+            using (var b = new Bitmap(up.Count * 100, 200)) using (var g = Graphics.FromImage(b)) { g.Clear(Color.FromArgb(0x1F, 0x1F, 0x1F)); g.FillRectangle(Brushes.WhiteSmoke, 0, 100, b.Width, 100); for (int i = 0; i < up.Count; i++) { var k = RoomIcon.For(up[i].S); foreach (int y in new[] { 0, 100 }) { using (var x = RoomIcon.Picture(16, k, false)) g.DrawImage(x, i * 100 + 6, y + 40, 16, 16); using (var x = RoomIcon.Picture(64, k, false)) g.DrawImage(x, i * 100 + 30, y + 18, 64, 64); } Console.WriteLine(i + ": " + up[i].Name); } b.Save(Path.Combine(dir, "icons.png")); }
+            using (var b = RoomIcon.Picture(256, new Look { Lit = "C FL FR SL SR", C = Col.Green, Middle = Col.Cyan }, true)) b.Save(Path.Combine(dir, "app.png"));
+            return 0;
+        }
+    }
+}
+'@
+$DashManifest = @'
+<?xml version="1.0" encoding="utf-8"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity version="1.0.0.0" name="Roomfill" type="win32" />
+  <!-- asInvoker: only repair, suspend, resume and updates need an administrator, and they ask when they are used. -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false" /></requestedPrivileges></security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" /></application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+'@
 function Show-Dashboard {
     $exe = Join-Path $Root "RoomfillDash.exe"
-    if (-not (Test-Path $exe)) { Warn "the dashboard is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
+    if (-not (Test-Path $exe)) { Warn "the window is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
     $a = @("--version", $Version, "--script", $(if ($PSCommandPath) { $PSCommandPath } else { Join-Path $Root "Roomfill.ps1" }))
-    if ($Once) { $a += "--once" }
-    & $exe @a
+    # a window program: PowerShell only waits for it, and only sees what it prints, through a pipe
+    if ($Once) { try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }; & $exe @a "--once" | Out-Host; return }
+    Start-Process $exe -ArgumentList ($a | ForEach-Object { "`"$_`"" })
 }
 
 # ------------------------------------------------------------------------------------------ commands that do not need admin
@@ -11922,7 +12457,13 @@ if ($Command -eq "setup-companion") {
 if ($Command -eq "uninstall") {
     Step "Uninstalling Roomfill"
     foreach ($t in "Roomfill Care", "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
-    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe|RoomfillDash\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    # "Start with Windows" and the window's place, for whoever is signed in (this may run as another administrator)
+    foreach ($h in Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'S-1-5-21-[\d-]+$' }) {
+        $run = "Registry::$($h.Name)\Software\Microsoft\Windows\CurrentVersion\Run"; $v = (Get-ItemProperty $run -Name Roomfill -ErrorAction SilentlyContinue).Roomfill
+        if ($v -and $v -like "*RoomfillDash.exe*") { Remove-ItemProperty $run -Name Roomfill -ErrorAction SilentlyContinue }
+        Remove-Item "Registry::$($h.Name)\Software\Roomfill" -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $keeper = Join-Path $Root "RoomfillKeeper.exe"
     if (Test-Path $keeper) { (Invoke-Native $keeper @("--unhook")).Out | ForEach-Object { Say "  $_" } }
     $EqDir = Get-EqDir
@@ -12005,7 +12546,7 @@ try {
     if (-not $pluginOk) { Warn "no plugin ($_): falling back to Equalizer APO's own matrix upmix" }
 }
 
-Step "4/7 Keeper (hooks the output, restores 7.1/5.1 when the bar powers on) and dashboard"
+Step "4/7 Keeper (hooks the output, restores 7.1/5.1 when the bar powers on) and window"
 $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw ".NET Framework 4 compiler not found: $csc" }
 $ks = Join-Path $Root "Keeper.cs"; $kexe = Join-Path $Root "RoomfillKeeper.exe"
@@ -12036,17 +12577,19 @@ if (Test-Path "$pdll.new") {
 if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Keeper" | Out-Null; Ok "keeper installed, not started: Roomfill is suspended" }
 else { Start-ScheduledTask -TaskName "Roomfill Keeper"; Ok "keeper running as SYSTEM" }
 Set-CareTask; Ok "care task: heals and updates (Roomfill.ps1 updates off keeps the healing only)"
-$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $sts = Join-Path $Root "SpeakerTest.cs"; $rps = Join-Path $Root "RoomProbe.cs"; $dvs = Join-Path $Root "Dialogue.cs"; $abs = Join-Path $Root "AbTest.cs"; $mos = Join-Path $Root "Mouse.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
-[IO.File]::WriteAllText($ds, $DashCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($qs, $QrCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($ws, $WebCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($sts, $SpeakerTestCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($rps, $RoomProbeCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($dvs, $DialogueCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($abs, $AbTestCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($mos, $MouseCs, [Text.Encoding]::UTF8)
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$built\RoomfillDash.exe", "/r:System.Core.dll", $ds, $qs, $ws, $sts, $rps, $dvs, $abs, $mos)
-if ($r.Code -eq 0) { Set-Program "$built\RoomfillDash.exe" $dexe; Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
+$dexe = Join-Path $Root "RoomfillDash.exe"; $dnew = "$built\RoomfillDash.exe"
+foreach ($f in $DashSrc.Keys) { [IO.File]::WriteAllText((Join-Path $Root $f), $DashSrc[$f], [Text.Encoding]::UTF8) }
+[IO.File]::WriteAllText((Join-Path $Root "app.manifest"), $DashManifest, [Text.Encoding]::UTF8)
+Remove-Item (Join-Path $Root "Mouse.cs") -Force -ErrorAction SilentlyContinue      # of the console dashboard, up to 0.4.0
+$da = @("/nologo", "/optimize", "/target:winexe", "/out:$dnew", "/win32manifest:$(Join-Path $Root 'app.manifest')", "/r:System.Core.dll", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll") + @($DashSrc.Keys | ForEach-Object { Join-Path $Root $_ })
+$r = Invoke-Native $csc $da
+if ($r.Code -eq 0) {
+    # the program draws its own icon: build it, let it write the .ico, build it again with that
+    $ico = Join-Path $Root "Roomfill.ico"; Remove-Item $ico -Force -ErrorAction SilentlyContinue
+    try { $null = (Start-Process $dnew -ArgumentList "--write-icon", "`"$ico`"" -PassThru -WindowStyle Hidden).WaitForExit(20000) } catch { }
+    if (Test-Path $ico) { $r2 = Invoke-Native $csc ($da + "/win32icon:$ico"); if ($r2.Code -ne 0) { $r = Invoke-Native $csc $da } }
+}
+if ($r.Code -eq 0) { Set-Program $dnew $dexe; Ok "window built (RoomfillDash.exe)" } else { Warn "window build failed: $($r.Out | Select-Object -Last 3)" }
 $wp = Get-CompanionPort
 $url = "http://+:$wp/"
 $userName = $null
@@ -12131,11 +12674,11 @@ Step "7/7 Extras"
 $dashExe = Join-Path $Root "RoomfillDash.exe"
 if (-not $NoDesktop -and (Test-Path $dashExe)) {
     $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $Desktop "Roomfill.lnk"))
-    $lnk.TargetPath = $dashExe; $lnk.WorkingDirectory = $Root; $lnk.Description = "Roomfill surround dashboard"; $lnk.IconLocation = "$env:WINDIR\System32\mmres.dll,0"
+    $lnk.TargetPath = $dashExe; $lnk.WorkingDirectory = $Root; $lnk.Description = "Roomfill surround"; $lnk.IconLocation = "$dashExe,0"
     $lnk.Save()
-    # up to 0.3.0 the desktop had these as well; the dashboard does what the toggle did
+    # up to 0.3.0 the desktop had these as well; the window does what the toggle did
     foreach ($old in "Roomfill.cmd", "Roomfill toggle.cmd", "Roomfill status.cmd", "Roomfill VLC passthrough.cmd") { Remove-Item (Join-Path $Desktop $old) -Force -ErrorAction SilentlyContinue }
-    Ok "desktop: Roomfill (dashboard)"
+    Ok "desktop: Roomfill (the window; closing it leaves its icon in the notification area)"
 }
 $vlc = @("${env:ProgramFiles}\VideoLAN\VLC\vlc.exe", "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($vlc) {
@@ -12144,7 +12687,7 @@ if ($vlc) {
     Ok "VLC passthrough.cmd in $Root (drop a file on it)"
 }
 if ($WakeFix -or (Get-ConfValue "wakefix" "0") -eq "1") { try { Ok (Set-WakeFix $true) } catch { Warn "$_" } }
-if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Desktop" -ErrorAction SilentlyContinue | Out-Null; Stop-Parts; Warn "Roomfill is still suspended: 'Roomfill.ps1 resume' or [R] in the dashboard brings it back" }
+if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Desktop" -ErrorAction SilentlyContinue | Out-Null; Stop-Parts; Warn "Roomfill is still suspended: 'Roomfill.ps1 resume' or Resume in its window brings it back" }
 if ($Atmos) {
     $wg = Get-Command winget -ErrorAction SilentlyContinue
     if ($wg) {
@@ -12154,4 +12697,4 @@ if ($Atmos) {
     } else { Warn "winget not found: install Dolby Access from the Microsoft Store for Atmos" }
 }
 Show-Status
-Say "`nDone. 'Roomfill' on the desktop opens the dashboard (Space flips the upmix). Run 'Roomfill.ps1 repair' any time." Green
+Say "`nDone. 'Roomfill' on the desktop opens the window; its icon in the notification area switches modes too. Run 'Roomfill.ps1 repair' any time." Green

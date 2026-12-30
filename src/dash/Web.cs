@@ -1,5 +1,5 @@
 // Web.cs: optional LAN companion web server inside RoomfillDash.exe (R0).
-// Starts only while the dashboard is open and companion=on (or toggled with [W] / [P]).
+// Starts only while Roomfill's window or icon runs and companion=on (or toggled with [W] / [P]).
 // Pure C# 5 / .NET Framework 4; no external dependencies.
 using System;
 using System.Collections.Generic;
@@ -636,7 +636,7 @@ namespace RoomfillDash
                 {
                     Status = 403,
                     ContentType = path.StartsWith("/api/") ? "application/json; charset=utf-8" : "text/plain; charset=utf-8",
-                    Body = path.StartsWith("/api/") ? "{\"ok\":false,\"error\":\"forbidden\"}" : "Forbidden: open the URL shown in RoomfillDash ([P]).\n"
+                    Body = path.StartsWith("/api/") ? "{\"ok\":false,\"error\":\"forbidden\"}" : "Forbidden: open the URL shown on the Phone page of the Roomfill window.\n"
                 };
             }
 
@@ -1414,7 +1414,7 @@ namespace RoomfillDash
             "<div id='r-body'><div class='muted'>Loading room check state...</div></div>" +
             "<div id='r-msg' class='msg'></div></div>" +
             "</section>" +
-            "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>On the PC for now: press D in the Roomfill dashboard.</p></div></section>" +
+            "<section id='t-dlg' class='hide'><div class='card'><div class='h'>DIALOGUE</div><p class='muted'>On the PC for now: the Dialogue page of the Roomfill window.</p></div></section>" +
             "</main><script>" +
             "var app=window.RoomfillApp||null,linkTok=(/[?&]t=([0-9a-f]+)/.exec(location.search)||[])[1]||'';" +
             "if(location.search.indexOf('t=')>=0&&history.replaceState)history.replaceState(null,'',location.pathname);" +

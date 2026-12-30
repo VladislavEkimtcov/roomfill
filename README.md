@@ -33,53 +33,19 @@ It picks your HDMI/S-PDIF output by itself; with several connected, pass `-Devic
 | `-NoDesktop` | no desktop shortcut |
 | `-WakeFix` | after the TV reconnects, redraw a blank wallpaper and put the taskbar back to its width (also `Roomfill.ps1 wakefix on\|off` later). Off by default. |
 
-Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, `RoomfillDash.exe`. No admin is needed. It redraws 4 times a second and costs about 3% of one CPU core. This frame was captured on the developer's PC with a test signal:
+Afterwards, running it (or **Roomfill** on the desktop) opens the window, `RoomfillDash.exe`. It is a plain Windows program, built on your machine by the compiler Windows ships: nothing extra to install, also on Windows 10 IoT Enterprise LTSC. No admin is needed.
 
-```
-╭ ROOMFILL 0.3.0 ─────────────────────────────────────────────────────────────────────── ● LIVE  09:46:50 ╮
-│  MODE  ► SURROUND UPMIX  + AI     ○ original stereo                         layout auto -> 5.1 (0x60F) │
-╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- APPS ──────────► WINDOWS MIX ───► EQUALIZER APO ─► ROOMFILL ──────► AI ASSIST ─────► TV / BAR
- ● silent         ● 5.1 48 kHz     ● hooked         ● UPMIX          ● ACTIVE         ● on
- UPMIXING  stereo -> 6 ch, AI steering dialogue to the centre.
+![The Roomfill window: status page with signal path, levels, upmix and AI (made-up values)](docs/window.png)
 
-── LEVELS ──────────────── dBFS, from the plugin    ── UPMIX ───────────────────────────── limiter -0.4 dB
-  in  L   ██████████░░░░┃░░░░░░░░░░░  -36.9           width       ██░░░░░░░░ corr  0.78 ▆▆▆▆▆▆▇▇▇▇█████
-      R   ██████████░░░░┃░░░░░░░░░░░  -37.7           to centre   ████░░░░░░        37% ▓▓▓▓▓▓▓▓▓▓▓▓▓▒▒
-  out FL  ███████░░░░┃░░░░░░░░░░░░░░  -44.5           to rears    ██░░░░░░░░        15% ░░░░░░░░░░░░░░░
-      FR  ███████░░░░┃░░░░░░░░░░░░░░  -44.5           dials       centre 0.89  rears 0.81  lock 0.90
-      C   █████████░░░░░┃░░░░░░░░░░░  -38.5           by scene           -0.01        +0.01        0.00
-      LFE ░░░░░░░░░░░░░░░░░░░░░░░░░░   -inf           upmixed     0m 33s so far, 100% wet
-      SL  █████░░░░┃░░░░░░░░░░░░░░░░  -49.0
-      SR  █████░░░░┃░░░░░░░░░░░░░░░░  -49.6         ── AI ──────────────────────── DeepFilterNet3 + YAMNet
-                                                      state       ● ACTIVE  on GPU (DirectML)
-── SOURCES ──────────────────────────────────────     dialogue    █░░░░░░░░░        10% ▒▒▒░░░░░░░░░░░░
-  no app has audio open                               inference    13.8 ms w 0.95 age  0 ▃▃▄▃▄▄▃▃▃▃▄▃▄▄▃
-                                                      scene       speech ░░░░░░ 0.03 music  ░░░░░░ 0.01
-                                                                  crowd  ░░░░░░ 0.00 nature ░░░░░░ 0.07
+**The icon** in the notification area shows five speakers around you: all lit while surround plays, only the front two for original stereo, a red middle when something is broken, grey when paused. Click it for the window, right-click it for modes, night mode, voices, seats and the rest. Closing the window leaves the icon running, and the phone page with it; **Exit** is in the menu. **Start with Windows** is there too, off unless you tick it. A second start brings the running one to the front.
 
-── RESOURCES ──────────────────────────────────────────────────────────────────────────────────────────────
-  AI process  CPU  8.6%   RAM   95 MB   GPU time 37.3%      audio engine CPU asleep
-  this PC     CPU   22% ▂▃▃▃▃▂▂▂▂▂▂▂▂▂▂▂   GPU  28% ▃▃▃▃▃▄▄▄▄▃▃▃▃▃▃▃   VRAM 1.1/2.0 GB   39 C
-  yield guard armed: backs off above 85% CPU / 75% GPU, or for games, unless VLC plays
+The window follows Windows' light or dark colours and the scale of the screen it is on. On the developer's PC (i5-2400) it took 1 to 4% of one CPU core while open and under 1% with only the icon.
 
-── EVENTS ─────────────────────────────────────────────────────────────────────────────────────────────────
-  09:46:23  TV format -> 5.1 (0x60F) 48000 Hz
-───────────────────────────────────────────────────────────────────────────────────────────────────────────
- MODES  [1] surround upmix  [2] original stereo  [Space] switch  [A] AI on/off  [N] night  [V] voices
- TOOLS  [L] output stereo   [O] send Windows to TV   [E] tuning   [G] logs   [Q] quit
- CARE   [R] repair   [S] suspend   up to date
+The pages: **Status** (below), **Speaker test**, **Seats and room**, **Dialogue** (the last 12 seconds as a spectrogram, tinted where the AI hears speech), **Blind test** and **Phone**. On the status page:
 
-
-
-
-
-
-```
-
-- **Signal path:** apps → Windows mix → Equalizer APO → Roomfill → AI → TV, with each stage's state. The line under it explains what is happening, or why something is **halted** or **stopped**:
-  - **paused**: Windows is playing to Bluetooth headphones instead of the TV. Roomfill leaves other outputs alone, the AI rests, and both carry on when the TV is the output again (`O` sends it back);
-  - the TV is off (shown as **TV OFF** when the TV itself says so, through TV Scenes; surround comes back when it wakes);
+- **Signal path:** apps → Windows mix → Equalizer APO → Roomfill → AI → TV, with each stage's state. The headline above explains what is happening, or why something is **halted** or **stopped**:
+  - **paused**: Windows is playing to Bluetooth headphones instead of the TV. Roomfill leaves other outputs alone, the AI rests, and both carry on when the TV is the output again (**Play on the TV** sends it back);
+  - the TV is off (shown as **TV off** when the TV itself says so, through TV Scenes; surround comes back when it wakes);
   - the output is stereo, by your layout or because eARC is renegotiating;
   - an app holds the device exclusively (bitstream);
   - the AI is paused because a game is running.
@@ -90,19 +56,17 @@ Afterwards, running it (or **Roomfill** on the desktop) opens a live dashboard, 
 - **Resources:** the AI process's CPU, RAM and GPU time; the PC's CPU, GPU, VRAM and temperature; and the yield guard.
 - **Events:** the last few changes, such as mode switches, the AI yielding, scene changes, apps starting, or the output changing.
 
-**Night mode and voices (`[N]`, `[V]`, or the phone's Modes tab; both off by default):** night mode holds back whatever is much louder than the dialogue, so an explosion comes down by 10 dB or more while the talking stays where it is. Voices lifts dialogue 3 or 6 dB relative to everything else without making the total louder. In stereo, voices needs the AI, which finds the speech; for real 5.1/7.1 the centre channel stands in for it, so both also work on films that otherwise pass through untouched. Neither works in original stereo mode, where the plugin isn't loaded.
+**Night mode and voices (also in the icon's menu and the phone's Modes tab; both off by default):** night mode holds back whatever is much louder than the dialogue, so an explosion comes down by 10 dB or more while the talking stays where it is. Voices lifts dialogue 3 or 6 dB relative to everything else without making the total louder. In stereo, voices needs the AI, which finds the speech; for real 5.1/7.1 the centre channel stands in for it, so both also work on films that otherwise pass through untouched. Neither works in original stereo mode, where the plugin isn't loaded.
 
-**Blind A/B test (`[B]`, or the A/B tab on the phone):** play something in stereo and find out whether you really prefer the original, the upmix, or the upmix with AI. Roomfill first makes them equally loud on what is playing (about 20 seconds), then hides two of them behind A and B, nine times. Neither screen shows which is which until the end, when you get the votes per pair and whether they could be chance. Votes are kept in `C:\ProgramData\Roomfill\ab.csv`. Your mode comes back when the test ends; if the dashboard was killed, it comes back at the next start.
+**Blind A/B test (the Blind test page, or the A/B tab on the phone):** play something in stereo and find out whether you really prefer the original, the upmix, or the upmix with AI. Roomfill first makes them equally loud on what is playing (about 20 seconds), then hides two of them behind A and B, nine times. Neither screen shows which is which until the end, when you get the votes per pair and whether they could be chance. Votes are kept in `C:\ProgramData\Roomfill\ab.csv`. Your mode comes back when the test ends; if Roomfill was killed, it comes back at the next start.
 
-Every `[key] label` is also a button: click it. To mark text, use the window's menu (Edit, Mark).
-
-`1` / `2` / `Space` switch between the two modes. **Surround upmix** spreads stereo over 5.1/7.1, with the AI if it's installed; **original stereo** plays on front left/right only. `A` keeps the upmix and turns the AI on or off. `L` flips the output to stereo (for example, headphones gaming) and back. `O` makes the TV the Windows output. `E` opens the tuning, `G` the logs, `R` runs a repair. The same things work as commands:
+**Keys**, for a keyboard on the sofa: `1` / `2` surround or original stereo, `Space` switches between them, `A` AI on or off, `N` night mode, `V` voices, `C` next seat, `L` stereo output (for example, headphones gaming) and back, `O` makes the TV the Windows output, `E` tuning, `G` logs, `R` repair, `S` suspend, `U` update. `H` `T` `M` `D` `B` `P` open the pages, `Esc` goes back or stops a test. The same things work as commands:
 
 ```powershell
-Roomfill.ps1 dashboard -Once # one frame as plain text, for logs or ssh
+Roomfill.ps1 dashboard -Once # the state as plain text, for logs or ssh
 Roomfill.ps1 status          # plain text: what is running, what the sink accepts, current scene
 Roomfill.ps1 ai | dsp | off  # AI upmix / plain upmix / no upmix (real surround always passes)
-Roomfill.ps1 toggle          # off <-> ai   (Space in the dashboard)
+Roomfill.ps1 toggle          # off <-> ai   (Space in the window)
 Roomfill.ps1 night on | off  # tame loud effects
 Roomfill.ps1 boost 0 | 3 | 6 # voices, dB over the rest
 Roomfill.ps1 stereo          # e.g. for headphones gaming; "surround" goes back
@@ -122,21 +86,21 @@ The script lives in `C:\Program Files\Roomfill\Roomfill.ps1` after install. Tuni
 | `LFE` | extra sub feed; receivers already bass-manage | 0 |
 | `RearDelay` | 0..24 ms surround delay | 0.5 = 12 ms |
 | `Sharpness` | higher = only tightly centred content goes to the centre | 0.5 |
-| `Boost` | voices over the rest: 1 = 6 dB (`[V]` sets it) | 0 |
-| `Night` | night mode strength (`[N]` sets 0 or 1) | 0 |
+| `Boost` | voices over the rest: 1 = 6 dB (**Voices** sets it) | 0 |
+| `Night` | night mode strength (**Night mode** sets 0 or 1) | 0 |
 
 Up to 0.3.0, `DialogLock`, `RearDelay` and `Sharpness` never reached the plugin and always ran at their defaults (it reports parameter names cut to 8 characters and Equalizer APO didn't match them). They work now, so check those lines if you changed them.
 
 ## Phone
 
-**P** shows a code for the phone page: status, modes, speaker test, A/B, room check. It works in any browser, except that browsers keep the microphone from plain `http://` pages. The small [Android app](android/README.md) shows the same page with the microphone and stays paired. After pairing, the page starts together with the dashboard; `companion=off` in `C:\ProgramData\Roomfill\keeper.conf` stops that.
+The **Phone** page shows a code for the phone page: status, modes, speaker test, A/B, room check. It works in any browser, except that browsers keep the microphone from plain `http://` pages. The small [Android app](android/README.md) shows the same page with the microphone and stays paired. After pairing, the page starts together with Roomfill's icon; `companion=off` in `C:\ProgramData\Roomfill\keeper.conf` stops that.
 
 ## Seats
 
 Each place you sit gets its own correction: how much quieter and later each speaker plays, so all of them reach you together and balanced. It covers the PC's surround sound only, not the TV's own apps.
 
 - **Measure:** phone, Room check tab: name the seat, put the phone where your head goes, run the level probe, then the sweep.
-- **Switch:** one tap on the Status tab, or `C` in the dashboard (off, then each seat in turn). The map shows what is done to each speaker.
+- **Switch:** one tap on the Status tab, or the Seat menu in the window or of the icon. The map shows what is done to each speaker.
 - **The rules:** speakers are only ever turned down. The nearer or louder ones wait for and come down to the others; the sub follows the front speakers. If the rears are far too weak, the front comes down 6 dB at most and the page says what is left to do on the bar.
 - **Recordings are kept** in `C:\ProgramData\Roomfill\room` and listed in `seats.txt` there. When a new version reads them better, the seats are learned anew by themselves. A repeat that fails leaves the old measurement alone.
 
@@ -144,8 +108,8 @@ Each place you sit gets its own correction: how much quieter and later each spea
 
 The task `Roomfill Care` runs as SYSTEM every 15 minutes:
 
-- **Healing:** it starts a keeper that stopped, switches disabled tasks back on, and runs a repair (at most once a day) if files or tasks are missing. It also puts back the firewall rule for the phone page (TCP 47621, local subnet only, on private and public networks alike) if it is lost; a rule you switched off by hand stays off. A repair keeps your mode and layout. `suspend` (or **S**) turns everything off until `resume` (**R**), and healing leaves that alone.
-- **Updates:** every 4 hours it asks GitHub which release is the latest: one anonymous request. A newer `Roomfill.ps1` is checked and staged in `C:\Program Files\Roomfill\update`, and installed once nothing has played for 10 seconds, or at once with **U**. An open dashboard restarts itself as the new one. If the new version doesn't come up, the previous one is put back and that release is skipped. `Roomfill.ps1 updates off` stops the looking; healing stays.
+- **Healing:** it starts a keeper that stopped, switches disabled tasks back on, and runs a repair (at most once a day) if files or tasks are missing. It also puts back the firewall rule for the phone page (TCP 47621, local subnet only, on private and public networks alike) if it is lost; a rule you switched off by hand stays off. A repair keeps your mode and layout. `suspend` turns everything off until `resume`, and healing leaves that alone.
+- **Updates:** every 4 hours it asks GitHub which release is the latest: one anonymous request. A newer `Roomfill.ps1` is checked and staged in `C:\Program Files\Roomfill\update`, and installed once nothing has played for 10 seconds, or at once with **Update now**. The running window or icon restarts itself as the new one. If the new version doesn't come up, the previous one is put back and that release is skipped. `Roomfill.ps1 updates off` stops the looking; healing stays.
 
 What it did is in `C:\Program Files\Roomfill\update\care.log`.
 
@@ -162,7 +126,7 @@ app audio ─► Windows mixer (6 or 8 ch) ─► Equalizer APO ─► Roomfill.
 |---|---|---|
 | [Equalizer APO](https://sourceforge.net/projects/equalizerapo/) 1.4.2 | `C:\Program Files\EqualizerAPO` | The audio-engine host (GPL-2.0, downloaded from SourceForge, pinned). Existing Equalizer APO configs are kept: Roomfill adds one marked block to `config.txt`, scoped to your output. |
 | `Roomfill.dll` | `EqualizerAPO\VSTPlugins\Roomfill` | VST2, 8 in / 8 out. STFT upmix (960-point vorbis window, 480 hop), 20 ms fixed latency. All state is initialised, non-finite audio is guarded, output limited to −0.3 dBFS. |
-| `RoomfillDash.exe` | `C:\Program Files\Roomfill` | The dashboard, compiled on your machine from `src/dash/Dash.cs` like the keeper. It reads the shared memory, Core Audio and the keeper's status. The only thing it changes itself is the Windows default output (`O`); mode and layout changes go through `Roomfill.ps1`. |
+| `RoomfillDash.exe` | `C:\Program Files\Roomfill` | The window and the icon (.NET Framework 4.8, WinForms), compiled on your machine from `src/dash` like the keeper. It reads the shared memory, Core Audio and the keeper's status. The only thing it changes itself is the Windows default output (**Play on the TV**); mode and layout changes go through `Roomfill.ps1`. |
 | `RoomfillKeeper.exe` | `C:\Program Files\Roomfill` | Compiled on your machine from `src/keeper/Keeper.cs` with the .NET Framework compiler Windows ships. Runs as SYSTEM. Hooks Equalizer APO into every endpoint with your output's name (TVs move between HDMI pins) exactly as DeviceSelector would, so either can undo the other. Sets the layout on device events and every 30 s. |
 | `RoomfillDesk.exe` (only with `wakefix on`) | `C:\Program Files\Roomfill` | Compiled on your machine from `src/desk/Desk.cs`. Runs in your session. Windows can leave a black desktop and a wider side taskbar when a TV reconnects; for a minute after a screen change it checks for both and puts them back. Unlock the taskbar and drag it, and it remembers the new width. On Windows 11 only the wallpaper part applies. |
 | AI sidecar | `C:\ProgramData\Roomfill` | Python 3.12 via [uv](https://github.com/astral-sh/uv), pinned packages, [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) ONNX (pinned commit) and YAMNet ONNX (release asset, converted from Google's MediaPipe float32 TFLite). Runs at sign-in in your session. |
@@ -211,9 +175,13 @@ Measured on an i5-2400 with a GT 1030:
 src/plugin/      roomfill.cpp (+ minimal VST2 ABI, shared-memory layout), test_host.cpp, build.cmd (VS 2022 Build Tools)
 src/sidecar/     roomfill_ai.py   (--offline, --scene, --bench, --selftest)
 src/keeper/      Keeper.cs        (--status, --once, --unhook)
-src/dash/        Dash.cs          the dashboard (--once, --selftest: diagnosis checks for mocked situations)
-                 Dialogue.cs      the dialogue view ([D]): spectrogram of the input, tinted where the AI hears speech
-                 AbTest.cs        the blind A/B test ([B] and the phone's A/B tab)
+src/dash/        App.cs           the window, the icon and its menu, start-up (--tray, --once, --selftest [--only=...], --shots folder)
+                 Pages.cs, Ui.cs  the six pages; colours, buttons, cards and the icon's drawing
+                 Engine.cs        what the window asks for: looks 4 times a second, runs the commands
+                 Dash.cs          readings and diagnosis: shared memory, Core Audio, keeper, the headline
+                 Dialogue.cs      the dialogue view's data; AbTest.cs, SpeakerTest.cs, RoomProbe.cs: the tests
+                 Web.cs, Qr.cs    the phone page and its code
+                 SelfTest.cs      made-up machines through diagnosis, every page at six sizes, menu and icon
 src/Roomfill.template.ps1         installer/toggle; tools/bundle.py splices the sources in -> Roomfill.ps1
 tools/heights/   can this PC reach the height speakers? edid.ps1 (what the sink says), heights.cpp (what Windows and the driver do); not in the release
 tests/           test material and checks (speech mix with ground truth, masks, provider parity, yield, scenes)

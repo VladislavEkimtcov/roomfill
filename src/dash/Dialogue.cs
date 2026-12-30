@@ -1,4 +1,4 @@
-// RoomfillDash, dialogue view ([D]): what the AI hears as speech, right now.
+// RoomfillDash, dialogue view: what the AI hears as speech, right now.
 // A scrolling spectrogram of the stereo input (mid = (L+R)/2) with the AI's dialogue mask as a tint.
 // Read-only, and it only costs anything while the view is open: DialogueTap runs a reader thread between
 // Start() and Stop(), pulling the plugin's shared-memory rings (shm_layout.h) into its own ~12 s history.
@@ -270,8 +270,7 @@ namespace RoomfillDash
     public static class DialogueView
     {
         public const float Range = 55;              // dB from full brightness to black
-        const int Left = 8;
-        public static int Columns(int W) { return Math.Max(20, Math.Min(DialogueTap.History / DialogueTap.PerCol - 3, W - Left - 2)); }
+        public const int Columns = DialogueTap.History / DialogueTap.PerCol - 3;
 
         /// <summary>Grey for sound the AI leaves alone, amber for what it takes as dialogue. Few steps, so runs stay long.</summary>
         public static int Rgb(float db, float mask, float top)
@@ -292,7 +291,7 @@ namespace RoomfillDash
             if (live && shm.Mode == 1)
             {
                 if (c.Mode != "ai") return new Seg("The AI is off, and there is nothing to draw without it.  [A] turn it on", Col.Yellow);
-                if (!shm.SideFresh) return new Seg("The AI isn't running, so nothing is tinted.  [Esc] then [R] repair", Col.Yellow);
+                if (!shm.SideFresh) return new Seg("The AI isn't running, so nothing is tinted.  [R] repair", Col.Yellow);
                 if (shm.SideState == 2) return new Seg("AI PAUSED: the PC is busy (" + shm.Reason + "). Nothing new is tinted until it resumes.", Col.Yellow);
                 if (shm.SideState == 1 && s.AnyMask) return new Seg("AI ACTIVE: amber is what it hears as dialogue and steers to the centre.", Col.Green);
                 return new Seg("The AI is starting...", Col.DarkGray);
@@ -300,93 +299,6 @@ namespace RoomfillDash
             return new Seg(Dashboard.Diagnose(c).Head, Col.Yellow);      // off, halted, silent, bypassed
         }
 
-        static string F(string fmt, params object[] a) { return string.Format(CultureInfo.InvariantCulture, fmt, a); }
-
-        public static List<List<Seg>> Build(Ctx c, DialogueSnapshot s, bool color, string msg, int W)
-        {
-            var f = new Fb();
-            string title = " DIALOGUE VIEW ";
-            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan);
-            f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length)), Col.DarkGray); f.W(Glyph.TR, Col.DarkGray); f.NL();
-            var st = Status(c, s);
-            foreach (string ln in Dashboard.Wrap(st.T, W - 3, 0)) { f.W("  " + ln.TrimStart(), st.C); f.NL(); }
-            f.NL();
-
-            // the picture: two rows per line
-            int cols = s.Cols, lines = DialogueTap.Rows / 2;
-            var marks = new Dictionary<int, string>();
-            foreach (var m in new[] { new { Hz = 100.0, T = "100" }, new { Hz = 300.0, T = "300" }, new { Hz = 1000.0, T = "1k" }, new { Hz = 3000.0, T = "3k" }, new { Hz = 7200.0, T = "7k Hz" } })
-                marks[(int)(Math.Log(m.Hz / DialogueTap.LoHz) / Math.Log(DialogueTap.HiHz / DialogueTap.LoHz) * DialogueTap.Rows) / 2] = m.T;
-            for (int y = lines - 1; y >= 0; y--)
-            {
-                string t; if (!marks.TryGetValue(y, out t)) t = "";
-                f.W(t.PadLeft(Left - 2) + " ", Col.DarkGray); f.W(t.Length > 0 ? "\u2524" : Glyph.V, Col.DarkGray);
-                for (int x = 0; x < cols; )
-                {
-                    int x0 = x;
-                    if (color)
-                    {
-                        int up = Rgb(s.Db[x, 2 * y + 1], s.Mask[x, 2 * y + 1], s.Top), lo = Rgb(s.Db[x, 2 * y], s.Mask[x, 2 * y], s.Top);
-                        while (x < cols && Rgb(s.Db[x, 2 * y + 1], s.Mask[x, 2 * y + 1], s.Top) == up && Rgb(s.Db[x, 2 * y], s.Mask[x, 2 * y], s.Top) == lo) x++;
-                        f.Px(new string('\u2580', x - x0), up, lo);
-                    }
-                    else
-                    {
-                        bool amber; char ch = Shade(s, x, y, out amber); bool a2 = amber;
-                        while (x < cols && Shade(s, x, y, out a2) == ch && a2 == amber) x++;
-                        f.W(new string(ch, x - x0), amber ? Col.Yellow : Col.Gray);
-                    }
-                }
-                f.NL();
-            }
-            double sec = cols * DialogueTap.PerCol / 100.0;
-            f.W(new string(' ', Left - 1) + "\u2514", Col.DarkGray);
-            string l1 = F(" {0:0} s ago ", sec), mid = F(" {0:0} s ", sec / 2), r1 = " now ";
-            int g1 = Math.Max(1, cols / 2 - l1.Length - mid.Length / 2), g2 = Math.Max(1, cols - l1.Length - g1 - mid.Length - r1.Length);
-            f.W(l1 + Glyph.Rep(Glyph.H, g1) + mid + Glyph.Rep(Glyph.H, g2) + r1, Col.DarkGray); f.NL();
-            f.Pad(Left);
-            if (color)
-            {
-                f.W("other sound ", Col.DarkGray); foreach (float d in new[] { -44f, -30f, -15f, 0f }) f.Px("\u2588\u2588", Rgb(d, 0, 0), 0);
-                f.W("    dialogue ", Col.DarkGray); foreach (float d in new[] { -44f, -30f, -15f, 0f }) f.Px("\u2588\u2588", Rgb(d, 1, 0), 0);
-                f.W("    brighter = louder", Col.DarkGray);
-            }
-            else { f.W("other sound", Col.Gray); f.W("   dialogue", Col.Yellow); f.W("   denser = louder", Col.DarkGray); }
-            f.NL(); f.NL();
-
-            // numbers
-            var shm = c.Shm; bool live = shm != null && shm.PluginFresh && shm.Mode == 1;
-            bool ai = live && c.Mode == "ai" && shm.SideFresh && shm.SideState == 1;
-            Bar(f, "dialogue now", ai, live ? shm.Dialogue : 0, Col.Yellow); f.W("    ");
-            Bar(f, "centre share", live, live ? shm.CentreShare : 0, Col.Cyan); f.NL();
-            Bar(f, "AI in use", live, live ? shm.NnWeight : 0, Col.Green); f.W("    ");
-            f.W("scene        ", Col.DarkGray);
-            f.W(ai && shm.SceneId >= 1 && shm.SceneId <= 4 ? Dashboard.SceneNames[shm.SceneId - 1] : "-", Col.Magenta);
-            if (s.Dropped > 0) f.W("    " + s.Dropped + " frames missed", Col.DarkYellow);
-            f.NL();
-
-            f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-            f.W(" "); f.W("[A]", Col.Cyan); f.W(" AI on/off   "); f.W("[Esc]/[D]/[Q]", Col.Cyan); f.W(" back"); f.NL();
-            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-            return f.Lines;
-        }
-
-        static void Bar(Fb f, string name, bool on, double x, Col col)
-        {
-            f.W("  " + name.PadRight(13), Col.DarkGray);
-            if (on) { Dashboard.Frac(f, x, 16, col); f.W(F(" {0,3:0}%", 100 * Math.Max(0, Math.Min(1, x))), Col.White); }
-            else f.W("-".PadRight(21), Col.DarkGray);
-        }
-
-        static char Shade(DialogueSnapshot s, int x, int y, out bool amber)
-        {
-            amber = false; float a = s.Db[x, 2 * y], b = s.Db[x, 2 * y + 1];
-            if (float.IsNaN(a) || float.IsNaN(b)) return ' ';
-            bool hi = b > a; float d = hi ? b : a, m = hi ? s.Mask[x, 2 * y + 1] : s.Mask[x, 2 * y];
-            int i = (int)Math.Max(0, Math.Min(4, Math.Floor((d - s.Top + Range) / Range * 5)));
-            amber = i > 0 && m >= 0.5f;
-            return " \u2591\u2592\u2593\u2588"[i];
-        }
     }
 
     // ======================================================================== self-test: synthetic rings with known tones and masks

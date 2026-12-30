@@ -496,80 +496,6 @@ namespace RoomfillDash
         public static Diag HiddenDiag() { return new Diag { Sev = "info", Head = "BLIND TEST running: which mode is playing stays hidden until it ends." }; }
     }
 
-    public static class AbView
-    {
-        static void Keys(Fb f, params string[] kv) { f.W(" "); for (int i = 0; i < kv.Length; i += 2) { f.W("[" + kv[i] + "]", Col.Cyan); f.W(" " + kv[i + 1] + "   "); } f.NL(); }
-        static void Para(Fb f, string t, Col c, int W) { foreach (string l in Dashboard.Wrap(t, W - 6, 0)) { f.W("  " + l.TrimStart(), c); f.NL(); } }
-
-        public static List<List<Seg>> Build(AbSnapshot s, string msg, int W)
-        {
-            var f = new Fb(); string title = " BLIND A/B TEST ";
-            f.W(Glyph.TL, Col.DarkGray); f.W(title, Col.Cyan); f.W(Glyph.Rep(Glyph.H, Math.Max(1, W - 2 - title.Length)), Col.DarkGray); f.W(Glyph.TR, Col.DarkGray); f.NL(); f.NL();
-            if (s.Phase == "trial" && s.Active)
-            {
-                f.W("  Trial " + (s.Index + 1) + " of " + s.Total, Col.White); f.W("   on " + (s.App.Length > 0 ? s.App : "the current sound"), Col.DarkGray); f.NL();
-                f.W("  "); f.W(Glyph.Rep(Glyph.Full, 3 * s.Index), Col.Green); f.W(Glyph.Rep(Glyph.Light, 3 * (s.Total - s.Index)), Col.DarkGray); f.NL(); f.NL();
-                if (s.Note.Length > 0) { Para(f, s.Note, Col.Yellow, W); f.NL(); }
-                for (int row = 0; row < 3; row++)
-                {
-                    foreach (string x in new[] { "A", "B" })
-                    {
-                        bool on = s.Side == x, heard = x == "A" ? s.HeardA : s.HeardB;
-                        string t = row == 1 ? (on ? Glyph.Arrow + "  " + x + "  playing" : "   " + x + (heard ? "  heard" : "")) : "";
-                        f.W("    "); f.W("   " + t.PadRight(21), on ? Col.UpOn : heard ? Col.Gray : Col.DarkGray);
-                    }
-                    f.NL();
-                }
-                f.NL();
-                Para(f, s.HeardA && s.HeardB ? "Which sounds better to you? Switch as often as you like before you decide." : "Listen to both, then vote.", Col.White, W);
-                f.NL(); f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-                Keys(f, "A", "play A", "B", "play B"); Keys(f, "1", "prefer A", "2", "prefer B", "0", "no difference", "P", "phone", "Esc", "stop the test");
-            }
-            else if (s.Active)
-            {
-                Para(f, s.Phase == "matching" ? "Matching loudness on what is playing. Keep it playing; this takes about 20 seconds." : "Preparing: the sound will switch a few times.", Col.White, W); f.NL();
-                f.W("  "); Dashboard.Frac(f, s.MatchPct / 100, 40, Col.Cyan); f.NL(); f.NL();
-                f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL(); Keys(f, "P", "phone", "Esc", "stop");
-            }
-            else
-            {
-                if (s.Error.Length > 0) { Para(f, Glyph.Warn + " " + s.Error, Col.Yellow, W); f.NL(); }
-                if (s.Phase == "idle" || s.Reveal.Count == 0)
-                {
-                    Para(f, "Which do you really prefer: the original stereo, the upmix, or the upmix with AI? You play something; Roomfill makes them equally loud and swaps them behind A and B. You vote without knowing which is which.", Col.Gray, W); f.NL();
-                    Para(f, "9 short comparisons, about 5 minutes (8 without the AI). Vote here or on the phone.", Col.DarkGray, W); f.NL();
-                }
-                else
-                {
-                    f.W("  " + (s.Phase == "done" ? "Finished: " : "Stopped early: ") + s.Summary, Col.White); f.NL(); f.NL();
-                    Table(f, "THIS TEST", s.Results, W); Table(f, "ALL TESTS SO FAR", s.AllTime, W);
-                    f.W("  What A and B were:", Col.DarkGray); f.NL();
-                    int k = 0;
-                    foreach (var v in s.Reveal)
-                    {
-                        k++; f.W("  " + k.ToString().PadLeft(3) + "  ", Col.DarkGray);
-                        f.W(("A " + AbMath.Name(v.A)).PadRight(20), v.Pick == "A" ? Col.Green : Col.Gray); f.W(("B " + AbMath.Name(v.B)).PadRight(20), v.Pick == "B" ? Col.Green : Col.Gray);
-                        f.W(v.Valid ? v.Pick == "none" ? "no difference" : "you chose " + v.Pick : "not counted", Col.DarkGray); f.NL();
-                    }
-                    f.NL(); f.W("  votes: " + s.CsvPath, Col.DarkGray); f.NL(); f.NL();
-                }
-                if (s.PreflightOk) { f.W("  " + Glyph.On + " Ready: " + s.App + " is playing on the TV.", Col.Green); f.NL(); }
-                else foreach (string i in s.PreflightIssues) Para(f, Glyph.Warn + " " + i, Col.Yellow, W);
-                f.NL(); f.W(Glyph.Rep(Glyph.H, W), Col.DarkGray); f.NL();
-                Keys(f, "Enter", s.Phase == "idle" ? "start" : "start again", "P", "phone", "Esc", "back");
-            }
-            if (!string.IsNullOrEmpty(msg)) { f.W("  " + msg, Col.Green); f.NL(); }
-            return f.Lines;
-        }
-        static void Table(Fb f, string head, List<AbPairResult> l, int W)
-        {
-            if (l.Count == 0) return;
-            f.W("  " + head, Col.Cyan); f.NL();
-            foreach (var r in l) { f.W("    " + AbMath.Describe(r).PadRight(54), Col.White); f.W(AbMath.Verdict(r), r.P < 0.05 ? Col.Green : Col.DarkGray); f.NL(); }
-            f.NL();
-        }
-    }
-
     // ======================================================================== self-test: a fake Roomfill with known gains
     public static class AbSelfTest
     {
@@ -640,7 +566,7 @@ namespace RoomfillDash
                         played &= Until(delegate { var q = r.T.Snapshot(); return x == "A" ? q.HeardA : q.HeardB; });
                         string m = r.Mode(); seen.Add(m); double net = (m == "ai" ? 3.0 : m == "dsp" ? 1.0 : 0) + r.Trim();
                         level &= Math.Abs(net) < 0.05 && r.Trim() <= 0;
-                        var sn = r.T.Snapshot(); string js = AbJson.ToJson(sn), scr = string.Concat(AbView.Build(sn, "", 104).SelectMany(l => l).Select(s => s.T).ToArray());
+                        var sn = r.T.Snapshot(); string js = AbJson.ToJson(sn), scr = sn.Note + sn.Error + sn.Summary;
                         blind &= sn.Reveal.Count == 0 && sn.Results.Count == 0 && !Regex.IsMatch(js + scr, "upmix|original stereo|\"dsp|\"ai\"|\"off\"|Preamp|trim", RegexOptions.IgnoreCase);
                     }
                     string other = r.Mode(); bool ai = false;
@@ -654,7 +580,7 @@ namespace RoomfillDash
                 var end = r.T.Snapshot();
                 Check(played && seen.Count == 3, "A and B really switch, all three modes come up");
                 Check(level, "every mode ends up equally loud (+3, +1, 0 dB in)");
-                Check(blind, "neither screen gives a mode away during the test");
+                Check(blind, "what the window and the phone are told gives no mode away during the test");
                 Check(end.Phase == "done" && end.Votes == 9 && end.Results.Count == 3 && end.Results.Where(x => x.X == "ai").All(x => x.XWins == 3 && x.YWins == 0) && end.Results.Single(x => x.X == "dsp").Same == 3, "results name the right winner", string.Join("; ", end.Results.Select(AbMath.Describe).ToArray()));
                 Check(r.Text() == Rig.Original && !File.Exists(r.F.Backup), "the original mode text is back, byte for byte");
                 Check(File.ReadAllLines(Path.Combine(r.Dir, "ab.csv")).Length == 10 && end.AllTime.Sum(x => x.XWins + x.YWins + x.Same) == 9, "ab.csv has 9 votes and feeds the all-time tally");

@@ -11,7 +11,7 @@ Roomfill: one script that gives a Windows PC proper surround on an HDMI soundbar
 
 Run it again at any time: it repairs whatever is missing and keeps your mode and layout. Every download is pinned by SHA-256.
 
-  .\Roomfill.ps1                      live dashboard once installed (signal path, meters, AI, mode keys); otherwise install
+  .\Roomfill.ps1                      opens the window once installed (signal path, meters, AI, modes; it lives in the notification area); otherwise install
   .\Roomfill.ps1 install -Device "HDMI-NAME" -Layout 5.1 -NoAI -Atmos      install or repair (asks for admin)
   .\Roomfill.ps1 dashboard [-Once] | status | ai | dsp | off | toggle | surround | stereo
   .\Roomfill.ps1 night on | off         night mode: loud effects come down, dialogue stays
@@ -40,9 +40,9 @@ param(
     [switch]$NoDesktop,
     [switch]$WakeFix,
     [switch]$RemoveEqualizerAPO,
-    [switch]$Once,                # dashboard: print one frame and exit
+    [switch]$Once,                # dashboard: print the state as text and exit
     [switch]$Now,                 # update: install at once, don't wait for silence
-    [switch]$Quiet,               # mode/layout commands: print only the result line (used by the dashboard)
+    [switch]$Quiet,               # mode/layout commands: print only the result line (used by the window)
     [string]$Source = ""          # local folder with release assets (offline install / testing)
 )
 
@@ -544,7 +544,7 @@ function Set-CareTask {
     Register-ScheduledTask -TaskName "Roomfill Care" -Action (New-ScheduledTaskAction -Execute "powershell.exe" -Argument $arg) -Trigger $trg -Settings $set `
         -Principal (New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest) -Force | Out-Null
 }
-# A running program can be renamed but not overwritten: the old one keeps running, and the dashboard notices and starts the new one.
+# A running program can be renamed but not overwritten: the old one keeps running, and the window notices and starts the new one.
 function Set-Program([string]$new, [string]$dst) {
     Get-ChildItem "$dst.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     if (Test-Path $dst) { Move-Item $dst "$dst.old$(Get-Random)" -Force }
@@ -552,37 +552,54 @@ function Set-Program([string]$new, [string]$dst) {
     Get-ChildItem "$dst.old*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-# ------------------------------------------------------------------------------------------ dashboard (RoomfillDash.exe, built at install)
-$DashCs = @'
+# ------------------------------------------------------------------------------------------ the window and its icon (RoomfillDash.exe, built at install)
+$DashSrc = [ordered]@{}
+$DashSrc["Dash.cs"] = @'
 @@DASH@@
 '@
-$QrCs = @'
+$DashSrc["Qr.cs"] = @'
 @@QR@@
 '@
-$WebCs = @'
+$DashSrc["Web.cs"] = @'
 @@WEB@@
 '@
-$SpeakerTestCs = @'
+$DashSrc["SpeakerTest.cs"] = @'
 @@SPEAKERTEST@@
 '@
-$RoomProbeCs = @'
+$DashSrc["RoomProbe.cs"] = @'
 @@ROOMPROBE@@
 '@
-$DialogueCs = @'
+$DashSrc["Dialogue.cs"] = @'
 @@DIALOGUE@@
 '@
-$AbTestCs = @'
+$DashSrc["AbTest.cs"] = @'
 @@ABTEST@@
 '@
-$MouseCs = @'
-@@MOUSE@@
+$DashSrc["Engine.cs"] = @'
+@@ENGINE@@
+'@
+$DashSrc["Ui.cs"] = @'
+@@UI@@
+'@
+$DashSrc["Pages.cs"] = @'
+@@PAGES@@
+'@
+$DashSrc["App.cs"] = @'
+@@APP@@
+'@
+$DashSrc["SelfTest.cs"] = @'
+@@SELFTEST@@
+'@
+$DashManifest = @'
+@@MANIFEST@@
 '@
 function Show-Dashboard {
     $exe = Join-Path $Root "RoomfillDash.exe"
-    if (-not (Test-Path $exe)) { Warn "the dashboard is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
+    if (-not (Test-Path $exe)) { Warn "the window is not built yet: run '.\Roomfill.ps1 repair' (admin)"; Show-Status; return }
     $a = @("--version", $Version, "--script", $(if ($PSCommandPath) { $PSCommandPath } else { Join-Path $Root "Roomfill.ps1" }))
-    if ($Once) { $a += "--once" }
-    & $exe @a
+    # a window program: PowerShell only waits for it, and only sees what it prints, through a pipe
+    if ($Once) { try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }; & $exe @a "--once" | Out-Host; return }
+    Start-Process $exe -ArgumentList ($a | ForEach-Object { "`"$_`"" })
 }
 
 # ------------------------------------------------------------------------------------------ commands that do not need admin
@@ -680,7 +697,13 @@ if ($Command -eq "setup-companion") {
 if ($Command -eq "uninstall") {
     Step "Uninstalling Roomfill"
     foreach ($t in "Roomfill Care", "Roomfill Keeper", "Roomfill AI", "Roomfill Desktop") { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
-    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'roomfill_ai\.py|RoomfillKeeper\.exe|RoomfillDesk\.exe|RoomfillDash\.exe' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    # "Start with Windows" and the window's place, for whoever is signed in (this may run as another administrator)
+    foreach ($h in Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'S-1-5-21-[\d-]+$' }) {
+        $run = "Registry::$($h.Name)\Software\Microsoft\Windows\CurrentVersion\Run"; $v = (Get-ItemProperty $run -Name Roomfill -ErrorAction SilentlyContinue).Roomfill
+        if ($v -and $v -like "*RoomfillDash.exe*") { Remove-ItemProperty $run -Name Roomfill -ErrorAction SilentlyContinue }
+        Remove-Item "Registry::$($h.Name)\Software\Roomfill" -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $keeper = Join-Path $Root "RoomfillKeeper.exe"
     if (Test-Path $keeper) { (Invoke-Native $keeper @("--unhook")).Out | ForEach-Object { Say "  $_" } }
     $EqDir = Get-EqDir
@@ -763,7 +786,7 @@ try {
     if (-not $pluginOk) { Warn "no plugin ($_): falling back to Equalizer APO's own matrix upmix" }
 }
 
-Step "4/7 Keeper (hooks the output, restores 7.1/5.1 when the bar powers on) and dashboard"
+Step "4/7 Keeper (hooks the output, restores 7.1/5.1 when the bar powers on) and window"
 $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw ".NET Framework 4 compiler not found: $csc" }
 $ks = Join-Path $Root "Keeper.cs"; $kexe = Join-Path $Root "RoomfillKeeper.exe"
@@ -794,17 +817,19 @@ if (Test-Path "$pdll.new") {
 if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Keeper" | Out-Null; Ok "keeper installed, not started: Roomfill is suspended" }
 else { Start-ScheduledTask -TaskName "Roomfill Keeper"; Ok "keeper running as SYSTEM" }
 Set-CareTask; Ok "care task: heals and updates (Roomfill.ps1 updates off keeps the healing only)"
-$ds = Join-Path $Root "Dash.cs"; $qs = Join-Path $Root "Qr.cs"; $ws = Join-Path $Root "Web.cs"; $sts = Join-Path $Root "SpeakerTest.cs"; $rps = Join-Path $Root "RoomProbe.cs"; $dvs = Join-Path $Root "Dialogue.cs"; $abs = Join-Path $Root "AbTest.cs"; $mos = Join-Path $Root "Mouse.cs"; $dexe = Join-Path $Root "RoomfillDash.exe"
-[IO.File]::WriteAllText($ds, $DashCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($qs, $QrCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($ws, $WebCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($sts, $SpeakerTestCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($rps, $RoomProbeCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($dvs, $DialogueCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($abs, $AbTestCs, [Text.Encoding]::UTF8)
-[IO.File]::WriteAllText($mos, $MouseCs, [Text.Encoding]::UTF8)
-$r = Invoke-Native $csc @("/nologo", "/optimize", "/target:exe", "/out:$built\RoomfillDash.exe", "/r:System.Core.dll", $ds, $qs, $ws, $sts, $rps, $dvs, $abs, $mos)
-if ($r.Code -eq 0) { Set-Program "$built\RoomfillDash.exe" $dexe; Ok "dashboard built (RoomfillDash.exe)" } else { Warn "dashboard build failed: $($r.Out | Select-Object -Last 3)" }
+$dexe = Join-Path $Root "RoomfillDash.exe"; $dnew = "$built\RoomfillDash.exe"
+foreach ($f in $DashSrc.Keys) { [IO.File]::WriteAllText((Join-Path $Root $f), $DashSrc[$f], [Text.Encoding]::UTF8) }
+[IO.File]::WriteAllText((Join-Path $Root "app.manifest"), $DashManifest, [Text.Encoding]::UTF8)
+Remove-Item (Join-Path $Root "Mouse.cs") -Force -ErrorAction SilentlyContinue      # of the console dashboard, up to 0.4.0
+$da = @("/nologo", "/optimize", "/target:winexe", "/out:$dnew", "/win32manifest:$(Join-Path $Root 'app.manifest')", "/r:System.Core.dll", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll") + @($DashSrc.Keys | ForEach-Object { Join-Path $Root $_ })
+$r = Invoke-Native $csc $da
+if ($r.Code -eq 0) {
+    # the program draws its own icon: build it, let it write the .ico, build it again with that
+    $ico = Join-Path $Root "Roomfill.ico"; Remove-Item $ico -Force -ErrorAction SilentlyContinue
+    try { $null = (Start-Process $dnew -ArgumentList "--write-icon", "`"$ico`"" -PassThru -WindowStyle Hidden).WaitForExit(20000) } catch { }
+    if (Test-Path $ico) { $r2 = Invoke-Native $csc ($da + "/win32icon:$ico"); if ($r2.Code -ne 0) { $r = Invoke-Native $csc $da } }
+}
+if ($r.Code -eq 0) { Set-Program $dnew $dexe; Ok "window built (RoomfillDash.exe)" } else { Warn "window build failed: $($r.Out | Select-Object -Last 3)" }
 $wp = Get-CompanionPort
 $url = "http://+:$wp/"
 $userName = $null
@@ -889,11 +914,11 @@ Step "7/7 Extras"
 $dashExe = Join-Path $Root "RoomfillDash.exe"
 if (-not $NoDesktop -and (Test-Path $dashExe)) {
     $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $Desktop "Roomfill.lnk"))
-    $lnk.TargetPath = $dashExe; $lnk.WorkingDirectory = $Root; $lnk.Description = "Roomfill surround dashboard"; $lnk.IconLocation = "$env:WINDIR\System32\mmres.dll,0"
+    $lnk.TargetPath = $dashExe; $lnk.WorkingDirectory = $Root; $lnk.Description = "Roomfill surround"; $lnk.IconLocation = "$dashExe,0"
     $lnk.Save()
-    # up to 0.3.0 the desktop had these as well; the dashboard does what the toggle did
+    # up to 0.3.0 the desktop had these as well; the window does what the toggle did
     foreach ($old in "Roomfill.cmd", "Roomfill toggle.cmd", "Roomfill status.cmd", "Roomfill VLC passthrough.cmd") { Remove-Item (Join-Path $Desktop $old) -Force -ErrorAction SilentlyContinue }
-    Ok "desktop: Roomfill (dashboard)"
+    Ok "desktop: Roomfill (the window; closing it leaves its icon in the notification area)"
 }
 $vlc = @("${env:ProgramFiles}\VideoLAN\VLC\vlc.exe", "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($vlc) {
@@ -902,7 +927,7 @@ if ($vlc) {
     Ok "VLC passthrough.cmd in $Root (drop a file on it)"
 }
 if ($WakeFix -or (Get-ConfValue "wakefix" "0") -eq "1") { try { Ok (Set-WakeFix $true) } catch { Warn "$_" } }
-if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Desktop" -ErrorAction SilentlyContinue | Out-Null; Stop-Parts; Warn "Roomfill is still suspended: 'Roomfill.ps1 resume' or [R] in the dashboard brings it back" }
+if ($suspended) { Disable-ScheduledTask -TaskName "Roomfill Desktop" -ErrorAction SilentlyContinue | Out-Null; Stop-Parts; Warn "Roomfill is still suspended: 'Roomfill.ps1 resume' or Resume in its window brings it back" }
 if ($Atmos) {
     $wg = Get-Command winget -ErrorAction SilentlyContinue
     if ($wg) {
@@ -912,4 +937,4 @@ if ($Atmos) {
     } else { Warn "winget not found: install Dolby Access from the Microsoft Store for Atmos" }
 }
 Show-Status
-Say "`nDone. 'Roomfill' on the desktop opens the dashboard (Space flips the upmix). Run 'Roomfill.ps1 repair' any time." Green
+Say "`nDone. 'Roomfill' on the desktop opens the window; its icon in the notification area switches modes too. Run 'Roomfill.ps1 repair' any time." Green
