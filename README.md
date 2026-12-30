@@ -39,7 +39,7 @@ Afterwards, running it (or **Roomfill** on the desktop) opens the window, `Roomf
 
 **The icon** in the notification area shows five speakers around you: all lit while surround plays, only the front two for original stereo, a red middle when something is broken, grey when paused. Click it for the window, right-click it for modes, night mode, voices, seats and the rest. Closing the window leaves the icon running, and the phone page with it; **Exit** is in the menu. **Start with Windows** is there too, off unless you tick it. A second start brings the running one to the front.
 
-The window follows Windows' light or dark colours and the scale of the screen it is on. On the developer's PC (i5-2400) it took 1 to 4% of one CPU core while open and under 1% with only the icon.
+Everything fits on one screen, nothing scrolls: a smaller window gets smaller text instead. The window follows Windows' light or dark colours and the scale of the screen it is on. On the developer's PC (i5-2400) it took 1 to 4% of one CPU core while open and under 1% with only the icon.
 
 The pages: **Status** (below), **Speaker test**, **Seats and room**, **Dialogue** (the last 12 seconds as a spectrogram, tinted where the AI hears speech), **Blind test** and **Phone**. On the status page:
 

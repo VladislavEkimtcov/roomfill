@@ -129,7 +129,7 @@ namespace RoomfillDash
         {
             public State S = new State(); public readonly Btn Act; public Action<char> Press = delegate { }; char key;
             public Header() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); Act = new Btn("", delegate { Press(key); }); Act.Visible = false; Controls.Add(Act); }
-            string word = "", text = "";
+            string word = "", text = "", seen = "";
             // every headline starts with its state in capitals ("PAUSED   Windows plays to ...")
             static readonly System.Text.RegularExpressions.Regex state = new System.Text.RegularExpressions.Regex(@"^(REAL SURROUND|TV OFF|BLIND TEST|[A-Z]{4,})\s+(.*)$");
             public string Word { get { return word; } }
@@ -138,14 +138,15 @@ namespace RoomfillDash
             {
                 S = s; string label; text = Ui.Split(s.D.Head, out key, out label); var m = state.Match(text);
                 word = m.Success ? Ui.Cap(m.Groups[1].Value.ToLowerInvariant()).Replace("Tv off", "TV off") : text.Length > 0 ? "" : "Starting ..."; if (m.Success) text = Ui.Cap(m.Groups[2].Value);
-                bool on = label.Length > 0 && !s.Blind; if (on && Act.Text != label) { Act.Text = label; Act.Fit(); PerformLayout(); } if (Act.Visible != on) Act.Visible = on; Invalidate();
+                bool on = label.Length > 0 && !s.Blind; if (on && Act.Text != label) { Act.Text = label; Act.Fit(); PerformLayout(); } if (Act.Visible != on) Act.Visible = on; string now = word + "|" + text + "|" + s.D.Sev; if (now != seen) { seen = now; Invalidate(); }
             }
-            protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); Act.Location = new Point(Width - Act.Width - Ui.S(16), Ui.S(16)); }
+            protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); Act.Location = new Point(Width - Act.Width - Ui.S(12), (Height - Act.Height) / 2); }
             protected override void OnPaint(PaintEventArgs e)
             {
-                var g = e.Graphics; g.Clear(Ui.T.Bg); int p = Ui.S(16), w = Width - 2 * p - (Act.Visible ? Act.Width + p : 0); Col c = Ink(S.D.Sev);
-                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias; using (var b = new SolidBrush(Ui.T.Of(c))) g.FillEllipse(b, p, Ui.S(17), Ui.S(11), Ui.S(11));
-                Ui.Text(g, word, Ui.Title, new Rectangle(p + Ui.S(20), Ui.S(10), w - Ui.S(20), Ui.S(25)), Ui.T.Text); Ui.Wrapped(g, text, Ui.Body, new Rectangle(p, Ui.S(37), w, Ui.S(36)), Ui.T.Dim);
+                var g = e.Graphics; g.Clear(Ui.T.Bg); int p = Ui.S(12), w = Width - 2 * p - (Act.Visible ? Act.Width + p : 0); Col c = Ink(S.D.Sev);
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias; using (var b = new SolidBrush(Ui.T.Of(c))) g.FillEllipse(b, p, (Height - Ui.S(11)) / 2, Ui.S(11), Ui.S(11));
+                int x = p + Ui.S(18), tw = Ui.Width(word, Ui.Title), rest = p + w - x - tw - p, th = Ui.Height(text, Ui.Body, rest);
+                Ui.Text(g, word, Ui.Title, new Rectangle(x, 0, tw + 2, Height), Ui.T.Text); if (th > Height) Ui.Cut.Add(text); Ui.Wrapped(g, text, Ui.Body, new Rectangle(x + tw + p, Math.Max(0, (Height - th) / 2), rest, Math.Min(Height, th + 2)), Ui.T.Dim);
             }
         }
         class Bar : Control
@@ -165,7 +166,7 @@ namespace RoomfillDash
         static readonly Keys[] keys = { Keys.H, Keys.T, Keys.M, Keys.D, Keys.B, Keys.P };
         public readonly Hands Hands = new Hands(); int dpi; bool dark; readonly bool test; State last = new State();
         Header head; public string Headline { get { return head.Word; } }
-        Bar bar; Rail rail; Btn[] nav; Page[] pages; Btn repair, suspend, update; ToolTip tips; int cur; bool hadBlind;
+        Bar bar; Rail rail; Btn[] nav; Page[] pages; Btn repair, suspend, update, tuning, logs, tv; ToolTip tips; int cur; bool hadBlind;
         public Page Current { get { return pages[cur]; } }
         public string PageName { get { return Names[cur]; } }
 
@@ -183,26 +184,35 @@ namespace RoomfillDash
         void Build()
         {
             SuspendLayout(); foreach (Control c in Controls.Cast<Control>().ToList()) { Controls.Remove(c); c.Dispose(); } if (tips != null) tips.Dispose();
-            Ui.Setup(dpi, dark); BackColor = Ui.T.Bg; ForeColor = Ui.T.Text; if (!test) Ui.DarkFrame(Handle, dark); MinimumSize = test ? Size.Empty : new Size(Ui.S(760), Ui.S(480));
+            fit = Fitting; Ui.Setup(fit, dark); BackColor = Ui.T.Bg; ForeColor = Ui.T.Text; if (!test) Ui.DarkFrame(Handle, dark); MinimumSize = test ? Size.Empty : new Size(760 * dpi / 96, 460 * dpi / 96);
             tips = new ToolTip { ShowAlways = true }; head = new Header { Press = Press }; bar = new Bar(); rail = new Rail();
             pages = new Page[] { new StatusPage(Hands), new SpeakerPage(Hands), new RoomPage(Hands), new DialoguePage(Hands), new AbPage(Hands), new PhonePage(Hands) };
             nav = new Btn[pages.Length]; for (int i = 0; i < nav.Length; i++) { int n = i; nav[i] = new Btn(titles[i], delegate { Go(Names[n]); }, keys[i].ToString()) { Nav = true, Icon = glyphs[i] }; }
             repair = new Btn("Repair", delegate { Hands.Do("repair"); }, "Puts back whatever is missing. Windows asks for an administrator.  (R)"); suspend = new Btn("Suspend", delegate { Hands.Do(last.C.Suspended ? "resume" : "suspend"); }, "Switches everything off until you resume. Windows asks for an administrator.  (S)"); update = new Btn("Update now", delegate { Hands.Do("update"); }, "Installs the new version at once instead of when nothing plays  (U)"); update.Visible = false;
-            rail.Controls.AddRange(nav); rail.Controls.AddRange(new Control[] { update, repair, suspend }); Controls.AddRange(new Control[] { rail, head, bar }); Controls.AddRange(pages);
+            tuning = new Btn("Tuning", delegate { Hands.Do("tuning"); }, "Opens tuning.txt  (E)"); logs = new Btn("Logs", delegate { Hands.Do("logs"); }, "Opens the log folder  (G)"); tv = new Btn("Play on the TV", delegate { Hands.Do("output_tv"); }, "Makes the TV the Windows output  (O)"); tv.Visible = false;
+            rail.Controls.AddRange(nav); rail.Controls.AddRange(new Control[] { tv, update, tuning, logs, repair, suspend }); Controls.AddRange(new Control[] { rail, head, bar }); Controls.AddRange(pages);
             foreach (Btn b in All(this).OfType<Btn>()) if (b.Hint.Length > 0) tips.SetToolTip(b, b.Hint);
-            for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == cur; ResumeLayout(false); Place2(); Put(last); if (Visible) pages[cur].Front(true);
+            for (int i = 0; i < pages.Length; i++) { pages[i].Visible = i == cur; nav[i].Put(titles[i], i == cur, true); } ResumeLayout(false); Place2(); Put(last); if (Visible) pages[cur].Front(true);
         }
         public static IEnumerable<Control> All(Control c) { foreach (Control x in c.Controls) { yield return x; foreach (var y in All(x)) yield return y; } }
 
         void Place2()
         {
-            if (rail == null) return; int rw = Ui.S(180), hh = Ui.S(76), bh = Ui.S(28), w = ClientSize.Width, h = ClientSize.Height;
+            if (rail == null) return; int rw = Ui.S(160), hh = Ui.S(44), bh = Ui.S(24), w = ClientSize.Width, h = ClientSize.Height;
             rail.Bounds = new Rectangle(0, 0, rw, h - bh); bar.Bounds = new Rectangle(0, h - bh, w, bh); head.Bounds = new Rectangle(rw, 0, w - rw, hh);
-            for (int i = 0; i < nav.Length; i++) nav[i].Bounds = new Rectangle(0, Ui.S(10) + i * Ui.S(42), rw, Ui.S(42));
-            int m = Ui.S(14), y = h - bh - m; foreach (var b in new[] { suspend, repair, update }) { y -= Ui.S(32); b.Bounds = new Rectangle(m, y, rw - 2 * m, Ui.S(32)); y -= Ui.S(6); }
+            for (int i = 0; i < nav.Length; i++) nav[i].Bounds = new Rectangle(0, Ui.S(6) + i * Ui.S(36), rw, Ui.S(36));
+            int m = Ui.S(10), g = Ui.S(6), bt = Ui.S(Btn.High), half = (rw - 2 * m - g) / 2, y = h - bh - m - bt;
+            repair.Bounds = new Rectangle(m, y, half, bt); suspend.Bounds = new Rectangle(rw - m - half, y, half, bt); y -= bt + g; tuning.Bounds = new Rectangle(m, y, half, bt); logs.Bounds = new Rectangle(rw - m - half, y, half, bt);
+            y -= bt + g; update.Bounds = new Rectangle(m, y, rw - 2 * m, bt); y -= bt + g; tv.Bounds = new Rectangle(m, y, rw - 2 * m, bt);
             foreach (var p in pages) p.Bounds = new Rectangle(rw, hh, w - rw, h - hh - bh);
         }
-        protected override void OnResize(EventArgs e) { base.OnResize(e); if (WindowState != FormWindowState.Minimized) Place2(); }
+        /// <summary>The least room everything needs, at 96 dpi. A smaller window gets a smaller scale instead of scroll bars.</summary>
+        const int NeedW = 1120, NeedH = 620; int fit; bool dragging;
+        int Fitting { get { return Math.Max(48, Math.Min(dpi, Math.Min(ClientSize.Width * 96 / NeedW, ClientSize.Height * 96 / NeedH))); } }
+        public void Refit() { if (pages != null && WindowState != FormWindowState.Minimized && Fitting != fit) Build(); }
+        protected override void OnResizeBegin(EventArgs e) { dragging = true; base.OnResizeBegin(e); }
+        protected override void OnResizeEnd(EventArgs e) { dragging = false; base.OnResizeEnd(e); Refit(); }
+        protected override void OnResize(EventArgs e) { base.OnResize(e); if (WindowState == FormWindowState.Minimized) return; Place2(); if (!dragging) Refit(); }
 
         public void Put(State s)
         {
@@ -210,6 +220,7 @@ namespace RoomfillDash
             if (s.Blind && !hadBlind) Go("ab"); hadBlind = s.Blind;      // started from the phone, perhaps
             head.Put(s); var c = s.C; pages[cur].Put(s);
             repair.Put("Repair", false, !c.Suspended && !s.Blind); suspend.Put(c.Suspended ? "Resume" : "Suspend", c.Suspended, !s.Blind); update.Visible = c.Update.Ready && !s.Blind;
+            tv.Visible = !s.Blind && c.Au != null && c.Au.Target != null && c.Au.Target.Active && (c.Au.Default == null || c.Au.Default.Id != c.Au.Target.Id);
             string up = c.Update.Text(c.Installed).T, ver = c.Version.Length > 0 ? "Roomfill " + c.Version : "";
             if (c.Installed.Length > 0 && c.Version.Length > 0 && c.Installed != c.Version) up = "installed is " + c.Installed + ": repair updates it";
             string run = s.Spk.Active && PageName != "speakers" ? "speaker test running" : s.Room.Active && PageName != "room" ? "room check running" : "";
@@ -268,7 +279,7 @@ namespace RoomfillDash
             var r = v.Length == 5 ? new Rectangle(v[0], v[1], v[2], v[3]) : Rectangle.Empty;
             if (r.Width > 300 && r.Height > 200 && Screen.AllScreens.Any(s => { var x = Rectangle.Intersect(s.WorkingArea, r); return x.Width > 200 && x.Height > 100; })) { Bounds = r; if (v[4] == 1) WindowState = FormWindowState.Maximized; return; }
             var a = Screen.PrimaryScreen.WorkingArea; Location = new Point(a.X + 40, a.Y + 40); float k = Math.Max(96, GetDpiForWindow(Handle)) / 96f;
-            int w = Math.Min(a.Width * 95 / 100, (int)(1180 * k)), h = Math.Min(a.Height * 95 / 100, (int)(960 * k)); Bounds = new Rectangle(a.X + (a.Width - w) / 2, a.Y + (a.Height - h) / 2, w, h);
+            int w = Math.Min(a.Width * 95 / 100, (int)(1140 * k)), h = Math.Min(a.Height * 95 / 100, (int)(655 * k)); Bounds = new Rectangle(a.X + (a.Width - w) / 2, a.Y + (a.Height - h) / 2, w, h);
         }
         public void Remember()
         {

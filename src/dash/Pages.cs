@@ -20,8 +20,8 @@ namespace RoomfillDash
 
     public abstract class Page : Panel
     {
-        protected readonly Hands H; protected readonly Panel Body = new Panel(); protected const int Gap = 10; public State S = new State();
-        protected Page(Hands h) { H = h; AutoScroll = true; BackColor = Body.BackColor = Ui.T.Bg; Controls.Add(Body); HandleCreated += delegate { Ui.DarkBars(Handle, Ui.T.Dark); }; }
+        protected readonly Hands H; protected readonly Panel Body = new Panel(); protected const int Gap = 8; public State S = new State();
+        protected Page(Hands h) { H = h; BackColor = Body.BackColor = Ui.T.Bg; Controls.Add(Body); }
         /// <summary>Places everything for this width and returns the height used.</summary>
         protected abstract int Lay(int w);
         protected abstract void Show(State s);
@@ -31,13 +31,10 @@ namespace RoomfillDash
         public void Put(State s) { S = s; Show(s); Arrange(); }
         public void Arrange()
         {
-            if (Width < 50) return;
-            int bar = SystemInformation.VerticalScrollBarWidth, w = Width, h = Lay(w); if (h > Height) { w -= bar; h = Lay(w); }
-            var want = new Size(w, Math.Max(h, 1)); if (Body.Size != want) Body.Size = want;
+            if (Width < 50) return; var want = new Size(Width, Math.Max(Lay(Width), 1)); if (Body.Size != want) Body.Size = want;      // it fits: the window picks its scale so that nothing has to scroll
         }
         protected override void OnResize(EventArgs e) { base.OnResize(e); Arrange(); }
-        /// <summary>A click must not make the page jump.</summary>
-        protected override Point ScrollToControl(Control c) { return c is Btn && !((Btn)c).Focused ? DisplayRectangle.Location : base.ScrollToControl(c); }
+        public int Used { get { return Body.Height; } }
         protected static void At(Control c, int x, int y, int w, int h) { var r = new Rectangle(x, y, w, h); if (c.Bounds != r) c.Bounds = r; }
         /// <summary>Left to right, on to the next line when full. Returns the bottom.</summary>
         protected static int Flow(IEnumerable<Control> l, int x, int y, int w, int gap)
@@ -55,7 +52,7 @@ namespace RoomfillDash
     // ======================================================================== status
     public class StatusPage : Page
     {
-        readonly Btn ai, dsp, off, night, v0, v3, v6, seat, stereo, tv, tuning, logs; readonly List<Control> groups = new List<Control>(); readonly Group seatGroup;
+        readonly Btn ai, dsp, off, night, v0, v3, v6, seat, stereo; readonly List<Control> groups = new List<Control>(); readonly Group seatGroup;
         readonly Card path, levels, sources, upmix, aiCard, res, events; readonly History hist = new History();
 
         public StatusPage(Hands h) : base(h)
@@ -65,13 +62,11 @@ namespace RoomfillDash
             off = new Btn("Original stereo", delegate { H.Do("off"); }, "Stereo stays on the front speakers; real 5.1/7.1 still passes through  (2)");
             night = new Btn("Night mode", delegate { H.Do("night"); }, "Holds back whatever is much louder than the dialogue  (N)");
             v0 = new Btn("Normal", delegate { H.Do("boost 0"); }, "Voices as they are  (V goes round)"); v3 = new Btn("+3 dB", delegate { H.Do("boost 3"); }, "Voices 3 dB over the rest  (V goes round)"); v6 = new Btn("+6 dB", delegate { H.Do("boost 6"); }, "Voices 6 dB over the rest  (V goes round)");
-            seat = new Btn("Off", SeatMenu, "The seat the PC's sound is corrected for  (C goes round)"); seat.Fit(130);
+            seat = new Btn("Off", SeatMenu, "The seat the PC's sound is corrected for  (C goes round)"); seat.Fit(118);
             stereo = new Btn("Stereo only", delegate { H.Do("layout"); }, "Sets the TV output to two channels, for example for a headphone game  (L)");
-            tv = new Btn("Play on the TV", delegate { H.Do("output_tv"); }, "Makes the TV the Windows output  (O)");
-            tuning = new Btn("Tuning", delegate { H.Do("tuning"); }, "Opens tuning.txt  (E)"); logs = new Btn("Logs", delegate { H.Do("logs"); }, "Opens the log folder  (G)");
             seatGroup = new Group("Seat", false, seat);
-            groups.AddRange(new Control[] { new Group("Sound", true, ai, dsp, off), new Group("Voices", true, v0, v3, v6), new Group("Loud effects", false, night), seatGroup, new Group("Output", false, tv, stereo), new Group("Files", false, tuning, logs) });
-            path = new Card("Signal path", DrawPath); levels = new Card("Levels", DrawLevels); sources = new Card("Sources", DrawSources); upmix = new Card("Upmix", DrawUpmix);
+            groups.AddRange(new Control[] { new Group("Sound", true, ai, dsp, off), new Group("Voices", true, v0, v3, v6), new Group("Loud effects", false, night), seatGroup, new Group("Output", false, stereo) });
+            path = new Card("", DrawPath) { AccessibleName = "Signal path" }; levels = new Card("Levels", DrawLevels); sources = new Card("Sources", DrawSources); upmix = new Card("Upmix", DrawUpmix);
             aiCard = new Card("AI", DrawAi) { Note = "DeepFilterNet3 + YAMNet" }; res = new Card("Resources", DrawRes); events = new Card("Events", DrawEvents);
             Body.Controls.AddRange(groups.ToArray()); Body.Controls.AddRange(new Control[] { path, levels, sources, upmix, aiCard, res, events });
         }
@@ -89,37 +84,28 @@ namespace RoomfillDash
             night.Put("Night mode", c.Night > 0, can);
             v0.Put("Normal", c.Boost < .25 && !s.Blind, can); v3.Put("+3 dB", c.Boost >= .25 && c.Boost < .75, can); v6.Put("+6 dB", c.Boost >= .75, can);
             string name = s.Room.InUse != null ? s.Room.InUse.Name : s.Room.ActiveSeat < 0 ? "Your own" : "Off"; bool wide = seat.Text != name;
-            seat.Put(name, s.Room.ActiveSeat != 0, !s.Blind); if (wide) { seat.Fit(130); seatGroup.Arrange(); }
-            stereo.Put("Stereo only", c.Layout == "stereo", can); tv.Put("Play on the TV", false, !s.Blind && c.Au != null && c.Au.Target != null && c.Au.Target.Active && (c.Au.Default == null || c.Au.Default.Id != c.Au.Target.Id));
+            seat.Put(name, s.Room.ActiveSeat != 0, !s.Blind); if (wide) { seat.Fit(118); seatGroup.Arrange(); }
+            stereo.Put("Stereo only", c.Layout == "stereo", can);
             var shm = c.Shm;
             if (shm != null && shm.PluginFresh) { hist.Push("corr", shm.Corr); hist.Push("centre", shm.CentreShare); hist.Push("rear", shm.RearShare); hist.Push("dlg", shm.Dialogue); hist.Push("infer", shm.InferMs); }
             if (shm != null && shm.TeleFresh) { hist.Push("cpu", shm.CpuOther); hist.Push("gpu", shm.Gpu); }
             bool live = Live;
             levels.Note = live ? "dBFS, from the plugin" : c.Au != null && c.Au.TargetPeaks.Length > 0 ? "peaks, from Windows" : "";
             upmix.Note = live ? Ui.N("limiter {0:0.0} dB", shm.LimiterDb) : "";
-            path.Note = "layout " + c.Layout + (c.K.Format.Length > 0 ? " \u2192 " + c.K.Format.Replace(" 48000 Hz", "") : "");
-            foreach (var x in new[] { path, levels, sources, upmix, aiCard, res, events }) x.Invalidate();
+            foreach (var x in new[] { path, levels, sources, upmix, aiCard, res, events }) x.Tick();
         }
         bool Live { get { return S.C.Shm != null && S.C.Shm.PluginFresh; } }
 
-        /// <summary>The six stages in one row, or in two when the window is narrow.</summary>
-        static int Across(int n, int w) { return w >= n * Ui.S(124) ? n : 3; }
-        int NotesHeight(int w) { int h = 0; foreach (var n in S.D.Notes) h += Ui.Height(Ui.Clean(n.T), Ui.Body, w - Ui.S(18)) + Ui.S(4); return h; }
+        int NotesHeight(int w) { int h = 0; foreach (var n in S.D.Notes) h += Ui.Height(Ui.Clean(n.T), Ui.Body, w - Ui.S(18)) + Ui.S(2); return h; }
 
+        /// <summary>Everything at once: the switches, the signal path, and three columns of two cards. The lower row takes what is left.</summary>
         protected override int Lay(int w)
         {
-            int p = Ui.S(16), g = Ui.S(Gap), iw = w - 2 * p, y = Flow(groups, p, Ui.S(4), iw, Ui.S(18)) + Ui.S(12);
-            int pw = iw - 2 * Ui.S(Card.Pad), h = Ui.S(Card.Head) + Ui.S(4) + (S.D.Stages.Count > Across(6, pw) ? 2 : 1) * Ui.S(44) + NotesHeight(pw) + Ui.S(4); At(path, p, y, iw, h); y += h + g;
-            bool wide = w >= Ui.S(640); int cw = wide ? (iw - g) / 2 : iw, x2 = wide ? p + cw + g : p;
-            int lv = Live && S.C.Shm.Channels == 8 ? 10 : 8, up = 8, total = Math.Max(lv + 5, up + 6);
-            if (wide)
-            {
-                At(levels, p, y, cw, Card.For(lv)); At(sources, p, y + Card.For(lv) + g, cw, Card.For(total - lv));
-                At(upmix, x2, y, cw, Card.For(up)); At(aiCard, x2, y + Card.For(up) + g, cw, Card.For(total - up)); y += Card.For(up) + g + Card.For(total - up) + g;
-                At(res, p, y, cw, Card.For(6)); At(events, x2, y, cw, Card.For(6)); return y + Card.For(6) + p;
-            }
-            foreach (var t in new[] { Tuple.Create(levels, lv), Tuple.Create(sources, 5), Tuple.Create(upmix, up), Tuple.Create(aiCard, 6), Tuple.Create(res, 6), Tuple.Create(events, 6) }) { At(t.Item1, p, y, cw, Card.For(t.Item2)); y += Card.For(t.Item2) + g; }
-            return y + p - g;
+            int p = Ui.S(12), g = Ui.S(Gap), iw = w - 2 * p, y = Flow(groups, p, 0, iw, Ui.S(14)) + g;
+            int h = Ui.S(6 + 36 + 5) + NotesHeight(iw - 2 * Ui.S(Card.Pad)); At(path, p, y, iw, h); y += h + g;
+            int cw = (iw - 2 * g) / 3, up = Card.For(Live && S.C.Shm.Channels == 8 ? 10 : 8), low = Math.Max(Card.For(7), Height - y - up - g - p);
+            At(levels, p, y, cw, up); At(upmix, p + cw + g, y, cw, up); At(aiCard, p + 2 * (cw + g), y, cw, up); y += up + g;
+            At(sources, p, y, cw, low); At(res, p + cw + g, y, cw, low); At(events, p + 2 * (cw + g), y, cw, low); return y + low + p;
         }
 
         // ---------------------------------------------------------------- drawing
@@ -127,19 +113,19 @@ namespace RoomfillDash
         {
             var g = v.G; int n = S.D.Stages.Count, y = v.Y;
             if (n == 0) { v.Text(S.Blind ? "hidden while the blind test runs" : "looking ...", 0, v.W, Col.DarkGray); return; }
-            int across = Across(n, v.W), cell = v.W / across, top = y;
+            int cell = v.W / n;
             for (int i = 0; i < n; i++)
             {
-                var st = S.D.Stages[i]; int col = i % across, x = v.X + col * cell; y = top + i / across * Ui.S(44);
-                Ui.Text(g, st.Label == "EQUALIZER APO" ? "Equalizer APO" : st.Label == "TV / BAR" ? "TV / soundbar" : st.Label == "AI ASSIST" ? "AI" : Ui.Cap(st.Label.ToLowerInvariant()), Ui.Small, new Rectangle(x, y, cell - Ui.S(18), Ui.S(18)), Ui.T.Dim);
-                v.Y = y + Ui.S(19); v.Dot(col * cell, st.C); Ui.Text(g, Ui.Clean(st.Text), Ui.Bold, new Rectangle(x + Ui.S(13), v.Y, cell - Ui.S(29), Ui.S(20)), Ui.T.Of(st.C));
-                if (i < n - 1 && col < across - 1) Ui.Text(g, "\u203A", Ui.Title, new Rectangle(x + cell - Ui.S(18), y + Ui.S(6), Ui.S(17), Ui.S(24)), Ui.T.Faint);
+                var st = S.D.Stages[i]; int x = v.X + i * cell;
+                Ui.Text(g, st.Label == "EQUALIZER APO" ? "Equalizer APO" : st.Label == "TV / BAR" ? "TV / soundbar" : st.Label == "AI ASSIST" ? "AI" : Ui.Cap(st.Label.ToLowerInvariant()), Ui.Small, new Rectangle(x, y, cell - Ui.S(18), Ui.S(17)), Ui.T.Dim);
+                v.Y = y + Ui.S(17); v.Dot(i * cell, st.C); Ui.Text(g, Ui.Clean(st.Text), Ui.Bold, new Rectangle(x + Ui.S(13), v.Y, cell - Ui.S(29), Ui.S(18)), Ui.T.Of(st.C));
+                if (i < n - 1) Ui.Text(g, "\u203A", Ui.Title, new Rectangle(x + cell - Ui.S(18), y + Ui.S(6), Ui.S(17), Ui.S(24)), Ui.T.Faint);
             }
-            y += Ui.S(44);
+            y += Ui.S(38);
             foreach (var note in S.D.Notes)
             {
                 string t = Ui.Clean(note.T); int w = v.W - Ui.S(18), h = Ui.Height(t, Ui.Body, w);
-                Ui.Text(g, "\u25B2", Ui.Small, new Rectangle(v.X, y, Ui.S(18), Ui.S(18)), Ui.T.Of(note.C)); Ui.Wrapped(g, t, Ui.Body, new Rectangle(v.X + Ui.S(18), y, w, h + 2), Ui.T.Of(note.C)); y += h + Ui.S(4);
+                Ui.Text(g, "\u25B2", Ui.Small, new Rectangle(v.X, y, Ui.S(18), Ui.S(18)), Ui.T.Of(note.C)); Ui.Wrapped(g, t, Ui.Body, new Rectangle(v.X + Ui.S(18), y, w, h + 2), Ui.T.Of(note.C)); y += h + Ui.S(2);
             }
         }
 
@@ -167,11 +153,11 @@ namespace RoomfillDash
 
         void DrawSources(Cv v)
         {
-            var l = S.C.Au == null ? new List<Session>() : S.C.Au.Sessions.Where(s => s.Process != "system sounds" || s.Active).OrderBy(s => s.Active ? 0 : 1).ThenBy(s => -s.Peak).Take(5).ToList();
+            var l = S.C.Au == null ? new List<Session>() : S.C.Au.Sessions.Where(s => s.Process != "system sounds" || s.Active).OrderBy(s => s.Active ? 0 : 1).ThenBy(s => -s.Peak).Take(7).ToList();
             if (l.Count == 0) { v.Text(S.Blind ? "hidden while the blind test runs" : "no app has audio open", 0, v.W, Col.DarkGray); return; }
             foreach (var s in l)
             {
-                int nw = Ui.S(120), dw = s.OnTarget ? 0 : Ui.S(86), mw = v.W - nw - Ui.S(20) - dw - Ui.S(54);
+                int nw = Ui.S(96), dw = s.OnTarget ? 0 : Ui.S(88), mw = v.W - nw - Ui.S(20) - dw - Ui.S(54);
                 v.Dot(0, s.Active ? Col.Green : Col.DarkGray); v.Text(s.Process, Ui.S(14), nw - Ui.S(8), s.Active ? Col.White : Col.DarkGray, Ui.Left, true);
                 if (s.Active) { v.Meter(nw + Ui.S(14), mw, s.Peak, s.Peak); v.Text(Ui.Db(s.Peak), nw + Ui.S(14) + mw + Ui.S(4), Ui.S(44), Col.White, Ui.Right); } else v.Text("paused", nw + Ui.S(14), Ui.S(80), Col.DarkGray);
                 if (dw > 0) v.Text("other output", v.W - dw, dw, Col.Yellow, Ui.Right);
@@ -181,7 +167,7 @@ namespace RoomfillDash
 
         void Share(Cv v, string label, double x, string say, Col c, string key, double lo, double hi)
         {
-            int l = Ui.S(96), b = Ui.S(80), n = Ui.S(74); v.Label(label); v.Bar(l, b, x, c); v.Text(say, l + b, n - Ui.S(8), Col.White, Ui.Right); v.Spark(l + b + n, v.W - l - b - n, hist[key], lo, hi, c); v.Next();
+            int l = Ui.S(Cv.Side), b = Ui.S(50), n = Ui.S(74); v.Label(label); v.Bar(l, b, x, c); v.Text(say, l + b, n - Ui.S(8), Col.White, Ui.Right); v.Spark(l + b + n, v.W - l - b - n, hist[key], lo, hi, c); v.Next();
         }
         void DrawUpmix(Cv v)
         {
@@ -190,12 +176,12 @@ namespace RoomfillDash
             Share(v, "Width", 1 - shm.Corr, Ui.N("corr {0:0.00}", shm.Corr), Col.Cyan, "corr", 1, -1);
             Share(v, "To centre", shm.CentreShare, Ui.N("{0:0}%", 100 * shm.CentreShare), Col.White, "centre", 0, 1);
             Share(v, "To rears", shm.RearShare, Ui.N("{0:0}%", 100 * shm.RearShare), Col.Cyan, "rear", 0, .6);
-            float[] p = shm.Params, a = shm.Applied; int t = (v.W - Ui.S(96)) / 3;
-            v.Label("Dials"); string[] dn = { "centre", "rears", "lock" }; for (int i = 0; i < 3; i++) v.Text(Ui.N("{0} {1:0.00}", dn[i], p[2 + i] + a[i]), Ui.S(96) + i * t, t); v.Next();
-            if (c.Mode == "ai") { v.Label("By scene"); for (int i = 0; i < 3; i++) v.Text(Ui.N("{0:+0.00;-0.00;0.00}", a[i]), Ui.S(96) + i * t, t, Col.Magenta); v.Next(); }
+            float[] p = shm.Params, a = shm.Applied; int sx = Ui.S(48), t = (v.W - sx) / 3;
+            v.Label("Dials"); string[] dn = { "centre", "rears", "lock" }; for (int i = 0; i < 3; i++) v.Text(Ui.N("{0} {1:0.00}", dn[i], p[2 + i] + a[i]), sx + i * t, t); v.Next();
+            if (c.Mode == "ai") { v.Label("Scene"); for (int i = 0; i < 3; i++) v.Text(Ui.N("{0:+0.00;-0.00;0.00}", a[i]), sx + i * t, t, Col.Magenta); v.Next(); }
             bool acts = shm.Mode == 1 || shm.Mode == 2;
             if (c.ExtrasReached && c.Mode != "off" && c.Night > 0) v.Row("Night mode", acts && shm.NightDb < -0.5 ? Ui.N("holding back {0:0.0} dB", -shm.NightDb) : "on, nothing too loud", acts && shm.NightDb < -0.5 ? Col.Yellow : Col.White);
-            if (c.ExtrasReached && c.Mode != "off" && c.Boost > 0) v.Row("Voices", Ui.N("+{0:0.#} dB over the rest", 6 * c.Boost) + (shm.Mode == 1 && (c.Mode != "ai" || shm.NnWeight < 0.3) ? " (waits for the AI)" : ""));
+            if (c.ExtrasReached && c.Mode != "off" && c.Boost > 0) v.Row("Voices", Ui.N("+{0:0.#} dB ", 6 * c.Boost) + (shm.Mode == 1 && (c.Mode != "ai" || shm.NnWeight < 0.3) ? "(waits for the AI)" : "over the rest"));
             var up = TimeSpan.FromSeconds(shm.Hops / 100.0); v.Row("Upmixed", (up.TotalHours >= 1 ? Ui.N("{0} h {1:00} m", (int)up.TotalHours, up.Minutes) : Ui.N("{0} m {1:00} s", up.Minutes, up.Seconds)) + Ui.N(" so far, {0:0}% wet", 100 * shm.MixW), Col.Gray);
         }
 
@@ -205,36 +191,35 @@ namespace RoomfillDash
             string no = S.Blind ? "hidden while the blind test runs" : !c.AiInstalled ? "not installed (reinstall without -NoAI)" : c.Mode != "ai" ? "off in this mode" : shm == null || !shm.SideFresh ? (Live ? "the AI is NOT running" : "waiting for sound") : "";
             if (no.Length > 0) { v.Text(no, 0, v.W, no.Contains("NOT") ? Col.Red : Col.DarkGray); return; }
             int ss = Math.Max(0, Math.Min(3, shm.SideState)); Col sc = ss == 1 ? Col.Green : ss == 2 ? Col.Yellow : Col.DarkGray;
-            v.Label("State"); v.Dot(Ui.S(96), sc); v.Text(new[] { "starting", "active", "yielding", "idle" }[ss], Ui.S(110), Ui.S(66), sc); v.Text((shm.Flags & 8) != 0 ? "on GPU (DirectML)" : "on CPU", Ui.S(176), v.W - Ui.S(176), Col.Gray); v.Next();
+            v.Label("State"); v.Dot(Ui.S(Cv.Side), sc); v.Text(new[] { "starting", "active", "yielding", "idle" }[ss], Ui.S(103), Ui.S(56), sc); v.Text((shm.Flags & 8) != 0 ? "on GPU (DirectML)" : "on CPU", Ui.S(160), v.W - Ui.S(160), Col.Gray); v.Next();
             if (ss == 2) v.Row("Paused for", shm.Reason, Col.Yellow, true);
             if (ss == 1)
             {
                 float d = Live ? shm.Dialogue : 0; Share(v, "Dialogue", d, Ui.N("{0:0}%", 100 * d), Col.Yellow, "dlg", 0, 1);
-                int l = Ui.S(96); v.Label("Inference"); v.Text(Ui.N("{0:0.0} ms", shm.InferMs), l, Ui.S(60)); v.Text(Ui.N("w {0:0.00} age {1:0}", shm.NnWeight, shm.MaskAge), l + Ui.S(60), Ui.S(94), Col.DarkGray); v.Spark(l + Ui.S(154), v.W - l - Ui.S(154), hist["infer"], 0, 40, Col.Cyan); v.Next();
+                int l = Ui.S(Cv.Side); v.Label("Inference"); v.Text(Ui.N("{0:0.0} ms", shm.InferMs), l, Ui.S(58)); v.Text(Ui.N("w {0:0.00} age {1:0}", shm.NnWeight, shm.MaskAge), l + Ui.S(59), Ui.S(90), Col.DarkGray); v.Spark(l + Ui.S(151), v.W - l - Ui.S(151), hist["infer"], 0, 40, Col.Cyan); v.Next();
             }
             if ((shm.Flags & 32) == 0) { v.Row("Scene", "classifier not loaded", Col.DarkGray); return; }
-            int half = (v.W - Ui.S(96)) / 2;
             for (int i = 0; i < 4; i++)
             {
-                if (i % 2 == 0) v.Label(i == 0 ? "Scene" : ""); bool on = shm.SceneId == i + 1; int x = Ui.S(96) + (i % 2) * half;
-                v.Text(Dashboard.SceneNames[i], x, Ui.S(54), on ? Col.Magenta : Col.DarkGray); v.Bar(x + Ui.S(55), half - Ui.S(103), shm.Score[i], on ? Col.Magenta : Col.DarkGray); v.Text(Ui.N("{0:0.00}", shm.Score[i]), x + half - Ui.S(44), Ui.S(36), on ? Col.White : Col.DarkGray);
-                if (i % 2 == 1) v.Next();
+                bool on = shm.SceneId == i + 1; int x = Ui.S(Cv.Side); if (i == 0) v.Label("Scene");
+                v.Text(Dashboard.SceneNames[i], x, Ui.S(50), on ? Col.Magenta : Col.DarkGray); v.Bar(x + Ui.S(52), v.W - x - Ui.S(92), shm.Score[i], on ? Col.Magenta : Col.DarkGray); v.Text(Ui.N("{0:0.00}", shm.Score[i]), v.W - Ui.S(36), Ui.S(36), on ? Col.White : Col.DarkGray, Ui.Right); v.Next();
             }
         }
 
         void DrawRes(Cv v)
         {
-            var shm = S.C.Shm; var c = S.C; int l = Ui.S(96);
+            var shm = S.C.Shm; var c = S.C; int l = Ui.S(Cv.Side);
             if (shm != null && shm.TeleFresh)
             {
-                v.Row("AI process", Ui.N("CPU {0:0.0}%   {1:0} MB   GPU time {2:0}%", shm.OwnCpu, shm.OwnMb, shm.Duty));
-                int half = (v.W - l) / 2; v.Label("This PC"); v.Text(Ui.N("CPU {0:0}%", shm.CpuOther), l, Ui.S(66)); v.Spark(l + Ui.S(66), half - Ui.S(74), hist["cpu"], 0, 100, Col.Gray);
+                v.Row("AI process", Ui.N("CPU {0:0.0}%  {1:0} MB  GPU {2:0}%", shm.OwnCpu, shm.OwnMb, shm.Duty));
+                int half = (v.W - l) / 2; v.Label("This PC"); v.Text(Ui.N("CPU {0:0}%", shm.CpuOther), l, Ui.S(66)); v.Spark(l + Ui.S(66), half - Ui.S(72), hist["cpu"], 0, 100, Col.Gray);
                 v.Text(shm.Gpu < 0 ? "GPU -" : Ui.N("GPU {0:0}%", shm.Gpu), l + half, Ui.S(66)); v.Spark(l + half + Ui.S(66), half - Ui.S(66), hist["gpu"], 0, 100, Col.Gray); v.Next();
                 v.Row("Graphics", (shm.VramTot > 0 ? Ui.N("memory {0:0.0} of {1:0.0} GB   ", shm.Vram / 1024, shm.VramTot / 1024) : "") + (shm.Temp > 0 ? Ui.N("{0:0} \u00B0C", shm.Temp) : ""), shm.Temp > 80 ? Col.Yellow : Col.White);
-                string why = (shm.Flags & 1) != 0 ? "never yields while VLC plays" : (shm.Flags & 2) != 0 ? "armed; a Steam game runs" : (shm.Flags & 4) != 0 ? "armed; a fullscreen app runs" : "armed: yields to games, heavy load";
+                string why = (shm.Flags & 1) != 0 ? "never yields while VLC plays" : (shm.Flags & 2) != 0 ? "armed; a Steam game runs" : (shm.Flags & 4) != 0 ? "armed; a fullscreen app runs" : "armed for games, heavy load";
                 v.Row("Yield guard", shm.SideState == 2 ? "yielding to " + shm.Reason : why, shm.SideState == 2 ? Col.Yellow : Col.Gray, shm.SideState == 2);
             }
             else v.Row("AI process", S.Blind ? "hidden during the test" : c.Mode == "ai" ? "reports once sound has played" : "not used in this mode", Col.DarkGray);
+            v.Row("TV format", c.Layout + (c.K.Format.Length > 0 ? " \u2192 " + c.K.Format.Replace(" 48000 Hz", "") : ""), Col.Gray, true);
             v.Row("Audio engine", c.Audiodg == "-" ? "-" : c.Audiodg == "asleep" ? "asleep" : "CPU " + c.Audiodg, Col.Gray);
             var w = c.Web;
             if (w == null || !w.Running) v.Row("Phone page", "off", Col.DarkGray);
@@ -246,7 +231,7 @@ namespace RoomfillDash
         void DrawEvents(Cv v)
         {
             if (S.Events.Count == 0) { v.Text("changes appear here as they happen", 0, v.W, Col.DarkGray); return; }
-            foreach (var e in S.Events.Take(6)) { v.Text(e.Item1, 0, Ui.S(58), Col.DarkGray); v.Text(Ui.Clean(e.Item2), Ui.S(62), v.W - Ui.S(62), e.Item3, Ui.Left, true); v.Next(); }
+            foreach (var e in S.Events.Take(Math.Max(1, (events.Height - Ui.S(Card.Head)) / Ui.S(Card.RowH)))) { v.Text(e.Item1, 0, Ui.S(62), Col.DarkGray); v.Text(Ui.Clean(e.Item2), Ui.S(66), v.W - Ui.S(66), e.Item3, Ui.Left, true); v.Next(); }
         }
 
         public override bool Key(Keys k)
@@ -321,8 +306,8 @@ namespace RoomfillDash
         }
         protected override int Lay(int w)
         {
-            int p = Ui.S(16), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(6);
-            y = Flow(new Control[] { start, ok, silent, repeat, stop }.Where(Seen), p, y, iw, Ui.S(8)) + Ui.S(14); if (y < Ui.S(60)) y = Ui.S(60);
+            int p = Ui.S(12), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(6);
+            y = Flow(new Control[] { start, ok, silent, repeat, stop }.Where(Seen), p, y, iw, Ui.S(8)) + Ui.S(10);
             int mw = w >= Ui.S(720) ? iw * 6 / 10 : iw; At(map, p, y, mw, Ui.S(RoomMap.Need + 30));
             if (mw < iw) { int sw = iw - mw - p; At(side, p + mw + p, y, sw, side.HeightFor(sw) + 4); return Math.Max(map.Bottom, side.Bottom) + p; }
             At(side, p, map.Bottom + p, iw, side.HeightFor(iw) + 4); return side.Bottom + p;
@@ -390,38 +375,38 @@ namespace RoomfillDash
                 result.Begin(); result.Add(a.Summary, Col.White); foreach (string n in a.Notes) result.Warn(n); result.End();
             }
             bool busy = r.Phase == "playing" || r.Phase == "probing" || r.Phase == "uploading" || r.Phase == "analyzing"; See(progress, busy);
-            progress.Title = r.Phase == "probing" ? "Checking the level" : r.Phase == "uploading" ? "Receiving the recording" : r.Phase == "analyzing" ? "Working it out" : "Measuring seat " + r.CurrentSeat; progress.Invalidate(); mic.Invalidate();
+            progress.Title = r.Phase == "probing" ? "Checking the level" : r.Phase == "uploading" ? "Receiving the recording" : r.Phase == "analyzing" ? "Working it out" : "Measuring seat " + r.CurrentSeat; progress.Tick(); mic.Tick();
         }
         void DrawProgress(Cv v)
         {
-            var r = S.Room; int l = Ui.S(130);
-            if (r.Phase == "uploading") { v.Text(r.UploadedBytes / 1024 + " of " + r.UploadTotalBytes / 1024 + " KB", 0, l); v.Bar(l, v.W - l, r.UploadTotalBytes > 0 ? (double)r.UploadedBytes / r.UploadTotalBytes : 0, Col.Green); }
+            var r = S.Room; int l = Ui.S(120);
+            if (r.Phase == "uploading") { v.Text(Ui.N("{0:0.0} of {1:0.0} MB", r.UploadedBytes / 1048576.0, r.UploadTotalBytes / 1048576.0), 0, l); v.Bar(l, v.W - l, r.UploadTotalBytes > 0 ? (double)r.UploadedBytes / r.UploadTotalBytes : 0, Col.Green); }
             else { v.Text((r.ActiveChannel.Length > 0 ? r.ActiveChannel + "  " : "") + r.ProgressPct + "%", 0, l, Col.White, Ui.Left, true); v.Bar(l, v.W - l, r.ProgressPct / 100.0, Col.Cyan); }
-            v.Next(); v.Text("Keep the room quiet, and the phone flat where your head goes.", 0, v.W, Col.Gray, Ui.Left, true);
+            v.Next(); v.Text("Quiet, please. Don't move the phone.", 0, v.W, Col.Gray);
         }
         void DrawMic(Cv v)
         {
             var m = S.Room.Mic ?? new ProbeMicStatus(); var p = S.Room.ProbeResult;
             if (!m.MicOk) v.Text(S.WebOn ? "waiting: open Room check on the phone" : "the phone page is off", 0, v.W, Col.DarkGray);
             else if (!m.ProcessingOff) v.Text("refused, the phone processes the sound: " + m.BadFlags, 0, v.W, Col.Red, Ui.Left, true);
-            else { double a = Math.Pow(10, Math.Max(-120, m.RmsDb) / 20); v.Text("raw, " + m.SampleRate + " Hz", 0, Ui.S(120), Col.Green); v.Meter(Ui.S(124), v.W - Ui.S(180), a, a); v.Text(Ui.Db(a), v.W - Ui.S(50), Ui.S(50), m.Clipping ? Col.Red : Col.White, Ui.Right); }
+            else { double a = Math.Pow(10, Math.Max(-120, m.RmsDb) / 20); v.Text("raw, " + m.SampleRate + " Hz", 0, Ui.S(100), Col.Green); v.Meter(Ui.S(104), v.W - Ui.S(158), a, a); v.Text(Ui.Db(a), v.W - Ui.S(50), Ui.S(50), m.Clipping ? Col.Red : Col.White, Ui.Right); }
             v.Next();
-            if (p != null) v.Text(Ui.N("level {0:0} dBFS: {1:0} dB above the noise, {2}", p.LevelDb, p.SnrDb, p.Ok ? "loud enough" : "too quiet"), 0, v.W, p.Ok ? Col.Green : Col.Yellow);
+            if (p != null) v.Text(Ui.N("{0:0} dBFS, {1:0} dB over noise: {2}", p.LevelDb, p.SnrDb, p.Ok ? "good" : "too quiet"), 0, v.W, p.Ok ? Col.Green : Col.Yellow);
         }
         protected override int Lay(int w)
         {
-            int p = Ui.S(16), iw = w - 2 * p; bool two = w >= Ui.S(860); int lw = two ? (iw - p) * 55 / 100 : iw, y = Ui.S(4);
-            int h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(8); int top = y;
-            int nw = Ui.S(150), bw = Ui.S(80), bh = Ui.S(32);
+            int p = Ui.S(12), iw = w - 2 * p; bool two = w >= Ui.S(860); int lw = two ? (iw - p) * 55 / 100 : iw, y = Ui.S(4); bool many = use.Count > 6;      // then the button for none goes beside the headline
+            int h = head.HeightFor(iw); At(head, p, y, many ? iw - Ui.S(150) : iw, h); if (many) At(off, p + iw - Ui.S(140), y, Ui.S(140), Ui.S(Btn.High)); y += h + Ui.S(many ? 4 : 8); int top = y;
+            int nw = Ui.S(140), bw = Ui.S(72), bh = Ui.S(Btn.High);
             for (int i = 0; i < use.Count; i++)
             {
-                int tw = lw - nw - bw - Ui.S(24), th = info[i].HeightFor(tw); At(use[i], p, y, nw, bh); At(info[i], p + nw + Ui.S(12), y + Math.Max(0, (bh - th) / 2 + Ui.S(2)), tw, Math.Max(bh, th)); At(ren[i], p + lw - bw, y, bw, bh); y += Math.Max(bh, th) + Ui.S(6);
+                int tw = lw - nw - bw - Ui.S(24), th = info[i].HeightFor(tw), dy = Math.Max(0, (bh - th) / 2 + Ui.S(2)); At(use[i], p, y, nw, bh); At(info[i], p + nw + Ui.S(12), y + dy, tw, Math.Max(bh, th) - dy); At(ren[i], p + lw - bw, y, bw, bh); y += Math.Max(bh, th) + Ui.S(many ? 2 : 4);
             }
-            if (use.Count > 0) { At(off, p, y, nw, bh); y += bh + Ui.S(16); } See(off, use.Count > 0 || S.Room.ActiveSeat != 0);
-            if (use.Count == 0 && S.Room.ActiveSeat != 0) { At(off, p, y, nw, bh); y += bh + Ui.S(16); }
+            if (use.Count > 0 && !many) { At(off, p, y, nw, bh); y += bh + Ui.S(10); } See(off, use.Count > 0 || S.Room.ActiveSeat != 0);
+            if (use.Count == 0 && S.Room.ActiveSeat != 0) { At(off, p, y, nw, bh); y += bh + Ui.S(10); }
             var row = new List<Control> { phone, firewall }; if (S.Room.Active) row.Insert(0, stop); y = Flow(row, p, y, lw, Ui.S(8)) + Ui.S(12);
-            if (S.Room.Active || S.Room.Phase == "uploading") { At(progress, p, y, lw, Card.For(2)); y += Card.For(2) + Ui.S(Gap); }
-            At(mic, p, y, lw, Card.For(2)); y += Card.For(2) + Ui.S(Gap); h = side.HeightFor(lw); At(side, p, y, lw, h + 4); y += h + p;
+            bool run = S.Room.Active || S.Room.Phase == "uploading" || S.Room.Phase == "analyzing"; int half = run ? (lw - Ui.S(Gap)) / 2 : lw;
+            if (run) At(progress, p, y, half, Card.For(2)); At(mic, p + lw - half, y, half, Card.For(2)); y += Card.For(2) + Ui.S(Gap); h = side.HeightFor(lw); At(side, p, y, lw, h + 4); y += h + p;
             if (S.Room.InUse == null || !S.Room.InUse.Fix.Ok) return y;
             int mx = two ? p + lw + p : p, mw = two ? iw - lw - p : iw, my = two ? top : y; At(map, mx, my, mw, Ui.S(RoomMap.Need)); h = result.HeightFor(mw); At(result, mx, map.Bottom + Ui.S(10), mw, h + 4);
             return Math.Max(y, result.Bottom + p);
@@ -487,7 +472,7 @@ namespace RoomfillDash
         protected override void Show(State s)
         {
             head.Begin(); head.Add("What the AI hears as speech", Col.White, Ui.Title); if (s.Blind) head.Add(s.D.Head, Col.Cyan); else { var t = DialogueView.Status(s.C, last); head.Add(t.T, t.C); } head.End();
-            ai.Put("AI on", s.C.Mode == "ai", !s.Blind && s.C.AiInstalled && !s.C.Suspended && s.Busy.Length == 0); nums.Invalidate();
+            ai.Put("AI on", s.C.Mode == "ai", !s.Blind && s.C.AiInstalled && !s.C.Suspended && s.Busy.Length == 0); nums.Tick();
         }
         void DrawNums(Cv v)
         {
@@ -499,8 +484,8 @@ namespace RoomfillDash
         }
         protected override int Lay(int w)
         {
-            int p = Ui.S(16), iw = w - 2 * p, tw = iw - ai.Width - p, h = head.HeightFor(tw), y = Ui.S(4); At(head, p, y, tw, h); At(ai, p + iw - ai.Width, y, ai.Width, ai.Height); y += Math.Max(h, ai.Height) + Ui.S(8);
-            int ph = Math.Max(Ui.S(240), Height - y - Card.For(2) - Ui.S(Gap) - p); At(pic, p, y, iw, ph); y += ph + Ui.S(Gap); At(nums, p, y, iw, Card.For(2)); return y + Card.For(2) + p;
+            int p = Ui.S(12), iw = w - 2 * p, tw = iw - ai.Width - p, h = head.HeightFor(tw), y = Ui.S(4); At(head, p, y, tw, h); At(ai, p + iw - ai.Width, y, ai.Width, ai.Height); y += Math.Max(h, ai.Height) + Ui.S(8);
+            int ph = Math.Max(Ui.S(200), Height - y - Card.For(2) - Ui.S(Gap) - p); At(pic, p, y, iw, ph); y += ph + Ui.S(Gap); At(nums, p, y, iw, Card.For(2)); return y + Card.For(2) + p;
         }
         public override bool Key(Keys k) { if (k != Keys.A) return false; H.Do("ai_toggle"); return true; }
     }
@@ -543,7 +528,7 @@ namespace RoomfillDash
             }
             head.End(); body.End();
             See(start, !s.Active); start.Put(s.Phase == "idle" ? "Start the test" : "Start again", false, true); start.Fit(); See(stop, s.Active); foreach (var x in new[] { a, b, pa, pb, none }) See(x, t);
-            See(prog, s.Active && !t); prog.Invalidate(); See(reveal, end); reveal.Invalidate(); See(body, end);
+            See(prog, s.Active && !t); prog.Tick(); See(reveal, end); reveal.Tick(); See(body, end);
             string la = Ear(s.Side == "A", s.HeardA), lb = Ear(s.Side == "B", s.HeardB); if (a.Lines[0] != la) { a.Lines = new[] { la }; a.Invalidate(); } if (b.Lines[0] != lb) { b.Lines = new[] { lb }; b.Invalidate(); }
             bool can = s.HeardA && s.HeardB; a.Put("A", s.Side == "A", true); b.Put("B", s.Side == "B", true); pa.Put("A is better", false, can); pb.Put("B is better", false, can); none.Put("No difference", false, can);
         }
@@ -559,7 +544,7 @@ namespace RoomfillDash
         }
         protected override int Lay(int w)
         {
-            int p = Ui.S(16), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(8);
+            int p = Ui.S(12), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(8);
             if (Trial)
             {
                 int tw = Math.Min(Ui.S(300), (iw - p) / 2); At(a, p, y, tw, Ui.S(130)); At(b, p + tw + p, y, tw, Ui.S(130)); y += Ui.S(130) + p;
@@ -568,7 +553,7 @@ namespace RoomfillDash
             if (S.Ab.Active) { At(prog, p, y, Math.Min(iw, Ui.S(500)), Card.For(1)); y += Card.For(1) + p; At(stop, p, y, stop.Width, stop.Height); return y + stop.Height + p; }
             At(start, p, y, start.Width, start.Height); y += start.Height + Ui.S(12);
             if (S.Ab.Phase == "idle" || S.Ab.Reveal.Count == 0) return y;
-            int rh = Card.For(S.Ab.Reveal.Count); h = body.HeightFor(iw); At(body, p, y, iw, h); y += h + Ui.S(12); At(reveal, p, y, iw, rh); return y + rh + p;
+            int rh = Card.For(S.Ab.Reveal.Count), bw = (iw - p) / 2; h = body.HeightFor(bw); At(body, p, y, bw, h); At(reveal, p + bw + p, y, bw, rh); return y + Math.Max(h, rh) + p;
         }
         public override bool Key(Keys k)
         {
@@ -626,7 +611,7 @@ namespace RoomfillDash
         }
         protected override int Lay(int w)
         {
-            int p = Ui.S(16), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(8);
+            int p = Ui.S(12), iw = w - 2 * p, y = Ui.S(4), h = head.HeightFor(iw); At(head, p, y, iw, h); y += h + Ui.S(8);
             var row = new List<Control> { onoff, fix }; if (S.WebOn) { row.Add(copy); if (S.C.Web.Paired) row.Add(forget); } y = Flow(row, p, y, iw, Ui.S(8)) + p; if (!S.WebOn) return y;
             int c = Ui.S(290); At(code, p, y, c, c); int x = w >= Ui.S(620) ? p + c + Ui.S(24) : p, sy = x > p ? y : y + c + p, sw = w - x - p; h = side.HeightFor(sw); At(side, x, sy, sw, h + 4); return Math.Max(y + c, sy + h) + p;
         }

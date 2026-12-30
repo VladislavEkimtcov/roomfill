@@ -56,10 +56,12 @@ namespace RoomfillDash
         /// <summary>Text that had to be cut although it wasn't expected to; the self-test wants none.</summary>
         public static readonly List<string> Cut = new List<string>();
 
+        /// <summary>Drawing on no Graphics only adds up what would be drawn, to see whether it changed.</summary>
+        public static int Dry; public static void Mark(int x) { unchecked { Dry = Dry * 31 + x; } } public static void Mark(string t) { Mark((t ?? "").GetHashCode()); }
         public static int S(double n) { return (int)Math.Round(n * K); }
         public static void Setup(int dpi, bool dark)
         {
-            K = dpi / 96f; T = Theme.Make(dark);
+            K = dpi / 96f; T = Theme.Make(dark); BufferedGraphicsManager.Current.MaximumBuffer = new Size(S(420), S(260));      // kept, so a card needs no new one each time
             Body = F("Segoe UI", 13); Small = F("Segoe UI", 12); Bold = F("Segoe UI Semibold", 13); Title = F("Segoe UI Semibold", 16); Big = F("Segoe UI Semibold", 26); Icons = F("Segoe MDL2 Assets", 16);
         }
         static Font F(string name, float px) { return new Font(name, px * K, FontStyle.Regular, GraphicsUnit.Pixel); }
@@ -71,11 +73,11 @@ namespace RoomfillDash
         /// <summary>One line, centred in height. mayCut: a name from outside, which may be of any length.</summary>
         public static void Text(Graphics g, string t, Font f, Rectangle r, Color c, TextFormatFlags side = Left, bool mayCut = false)
         {
-            if (string.IsNullOrEmpty(t)) return;
+            if (string.IsNullOrEmpty(t)) return; if (g == null) { Mark(t); Mark(r.X ^ r.Y << 14); Mark(c.ToArgb()); return; }
             if (!mayCut && Width(t, f) > r.Width + 1) Cut.Add(t + "  (" + Width(t, f) + " > " + r.Width + ")");
             TextRenderer.DrawText(g, t, f, r, c, Plain | side | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
         }
-        public static void Wrapped(Graphics g, string t, Font f, Rectangle r, Color c) { if (!string.IsNullOrEmpty(t)) TextRenderer.DrawText(g, t, f, r, c, Plain | TextFormatFlags.WordBreak); }
+        public static void Wrapped(Graphics g, string t, Font f, Rectangle r, Color c) { if (g == null) { Mark(t); Mark(r.Y); Mark(c.ToArgb()); } else if (!string.IsNullOrEmpty(t)) TextRenderer.DrawText(g, t, f, r, c, Plain | TextFormatFlags.WordBreak); }
 
         static readonly Regex keyHint = new Regex(@"\s*\[(\w+)\]\s*([^\[\]]*)$"), anyKey = new Regex(@"\[(\w)\] ?");
         /// <summary>Texts name the key for what they suggest ("... is not hooked.  [R] repair"). At the end of a headline that becomes a button.</summary>
@@ -102,7 +104,7 @@ namespace RoomfillDash
     public class Btn : Button
     {
         public bool On, Nav, Tile, Still; public string Icon = "", Hint = ""; public string[] Lines = new string[0]; public Col Ink = Col.White; public Col[] LineInk = new Col[0];
-        bool over, down;
+        public const int High = 28; bool over, down;
         public Btn(string text, Action click, string hint = "")
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -110,7 +112,7 @@ namespace RoomfillDash
             if (click != null) Click += delegate { click(); };
             Fit();
         }
-        public Btn Fit(int min = 0) { Size = new Size(Math.Max(Ui.S(min), Ui.Width(Text, Font) + Ui.S(26) + (Icon.Length > 0 ? Ui.S(24) : 0)), Ui.S(32)); return this; }
+        public Btn Fit(int min = 0) { Size = new Size(Math.Max(Ui.S(min), Ui.Width(Text, Font) + Ui.S(20) + (Icon.Length > 0 ? Ui.S(24) : 0)), Ui.S(High)); return this; }
         public void Put(string text, bool on, bool enabled)
         {
             if (Text != text) { Text = text; Invalidate(); }
@@ -132,11 +134,11 @@ namespace RoomfillDash
             var r = ClientRectangle;
             if (Nav) { if (On) using (var b = new SolidBrush(t.Accent)) g.FillRectangle(b, 0, Ui.S(8), Ui.S(3), Height - Ui.S(16)); }
             else using (var p = new Pen(Still && Ink != Col.White ? t.Of(Ink) : fill ? bg : t.Line)) g.DrawRectangle(p, 0, 0, r.Width - 1, r.Height - 1);
-            int x = Nav ? Ui.S(16) : Ui.S(8);
+            int x = Nav ? Ui.S(12) : Ui.S(4);
             if (Nav)
             {
                 Ui.Text(g, Icon, Ui.Icons, new Rectangle(x, 0, Ui.S(24), r.Height), ink, Ui.Left, true);
-                Ui.Text(g, Text, On ? Ui.Bold : Ui.Body, new Rectangle(x + Ui.S(28), 0, r.Width - x - Ui.S(30), r.Height), ink);
+                Ui.Text(g, Text, On ? Ui.Bold : Ui.Body, new Rectangle(x + Ui.S(26), 0, r.Width - x - Ui.S(28), r.Height), ink);
             }
             else if (Lines.Length > 0)
             {
@@ -161,10 +163,10 @@ namespace RoomfillDash
         readonly bool Joined;
         public void Arrange()
         {
-            int x = 0; foreach (Control c in Controls) { c.Location = new Point(x, Ui.S(20)); x += c.Width + (Joined ? -1 : Ui.S(6)); }
-            Size = new Size(Math.Max(x + (Joined ? 1 : -Ui.S(6)), Ui.Width(head, Ui.Small) + 2), Ui.S(52));
+            int x = 0; foreach (Control c in Controls) { c.Location = new Point(x, Ui.S(17)); x += c.Width + (Joined ? -1 : Ui.S(6)); }
+            Size = new Size(Math.Max(x + (Joined ? 1 : -Ui.S(6)), Ui.Width(head, Ui.Small) + 2), Ui.S(17) + Controls[0].Height);
         }
-        protected override void OnPaint(PaintEventArgs e) { e.Graphics.Clear(Ui.T.Bg); Ui.Text(e.Graphics, head, Ui.Small, new Rectangle(0, 0, Width, Ui.S(17)), Ui.T.Dim); }
+        protected override void OnPaint(PaintEventArgs e) { e.Graphics.Clear(Ui.T.Bg); Ui.Text(e.Graphics, head, Ui.Small, new Rectangle(0, 0, Width, Ui.S(16)), Ui.T.Dim); }
     }
 
     /// <summary>Lines of text, wrapped to the width, each in its own colour.</summary>
@@ -198,17 +200,19 @@ namespace RoomfillDash
     public class Card : Control
     {
         public string Title, Note = ""; public Action<Cv> Draw;
-        public const int Head = 32, Pad = 12, RowH = 20;
+        public const int Head = 24, Pad = 10, RowH = 17; int First { get { return Ui.S(Title.Length > 0 ? Head : 6); } } int sig;
         public Card(string title, Action<Cv> draw) { Title = title; Draw = draw; AccessibleName = title; SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); SetStyle(ControlStyles.Selectable, false); TabStop = false; }
-        public static int For(int rows) { return Ui.S(Head) + rows * Ui.S(RowH) + Ui.S(10); }
+        public static int For(int rows) { return Ui.S(Head) + rows * Ui.S(RowH) + Ui.S(6); }
+        /// <summary>Draws again only if it would look different: at 4K that is most of what an open window costs.</summary>
+        public void Tick() { Ui.Dry = 17; Ui.Mark(Title); Ui.Mark(Note); if (Draw != null) Draw(new Cv(null, Ui.S(Pad), First, Width - 2 * Ui.S(Pad))); if (Ui.Dry != sig) { sig = Ui.Dry; Invalidate(); } }
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics; g.Clear(Ui.T.Card); int p = Ui.S(Pad);
             using (var pen = new Pen(Ui.T.Line)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
             int tw = Ui.Width(Title, Ui.Bold);
-            Ui.Text(g, Title, Ui.Bold, new Rectangle(p, Ui.S(4), Width - 2 * p, Ui.S(24)), Ui.T.Text);
-            Ui.Text(g, Note, Ui.Small, new Rectangle(p + tw + p, Ui.S(4), Width - 3 * p - tw, Ui.S(24)), Ui.T.Faint, Ui.Right, true);
-            if (Draw != null) Draw(new Cv(g, p, Ui.S(Head), Width - 2 * p));
+            Ui.Text(g, Title, Ui.Bold, new Rectangle(p, Ui.S(3), Width - 2 * p, Ui.S(20)), Ui.T.Text);
+            Ui.Text(g, Note, Ui.Small, new Rectangle(p + tw + p, Ui.S(3), Width - 3 * p - tw, Ui.S(20)), Ui.T.Faint, Ui.Right, true);
+            if (Draw != null) Draw(new Cv(g, p, First, Width - 2 * p));
         }
     }
 
@@ -220,13 +224,14 @@ namespace RoomfillDash
         public void Next() { Y += h; }
         public Rectangle R(int x, int w) { return new Rectangle(X + x, Y, w, h); }
         public void Text(string t, int x, int w, Col c = Col.White, TextFormatFlags side = Ui.Left, bool mayCut = false) { Ui.Text(G, t, Ui.Body, R(x, w), Ui.T.Of(c), side, mayCut); }
-        public void Label(string t) { Text(t, 0, Ui.S(92), Col.Gray); }
+        public void Label(string t) { Text(t, 0, Ui.S(Side - 2), Col.Gray); }
+        public const int Side = 90;      // where the values start
         /// <summary>A label and a line of text that takes the rest of the row.</summary>
-        public void Row(string label, string t, Col c = Col.White, bool mayCut = false) { Label(label); Text(t, Ui.S(96), W - Ui.S(96), c, Ui.Left, mayCut); Next(); }
+        public void Row(string label, string t, Col c = Col.White, bool mayCut = false) { Label(label); Text(t, Ui.S(Side), W - Ui.S(Side), c, Ui.Left, mayCut); Next(); }
         Rectangle Slot(int x, int w, double part = .4) { int hh = Math.Max(3, (int)(h * part)); return new Rectangle(X + x, Y + (h - hh) / 2, w, hh); }
         public void Bar(int x, int w, double v, Col c)
         {
-            var r = Slot(x, w); if (!(v > 0)) v = 0; if (v > 1) v = 1;
+            var r = Slot(x, w); if (!(v > 0)) v = 0; if (v > 1) v = 1; if (G == null) { Ui.Mark((int)Math.Round(r.Width * v)); Ui.Mark((int)c ^ r.Y << 8); return; }
             using (var b = new SolidBrush(Ui.T.Track)) G.FillRectangle(b, r);
             using (var b = new SolidBrush(Ui.T.Of(c))) G.FillRectangle(b, r.X, r.Y, (int)Math.Round(r.Width * v), r.Height);
         }
@@ -234,7 +239,7 @@ namespace RoomfillDash
         public void Meter(int x, int w, double rms, double peak)
         {
             var r = Slot(x, w, .5); Func<double, int> at = delegate(double a) { double d = a <= 1e-6 ? -120 : 20 * Math.Log10(a); return (int)Math.Round(Math.Max(0, Math.Min(1, (d + 60) / 60)) * r.Width); };
-            int f = at(rms), pk = at(peak), y = r.Width * 42 / 60, z = r.Width * 54 / 60;
+            int f = at(rms), pk = at(peak), y = r.Width * 42 / 60, z = r.Width * 54 / 60; if (G == null) { Ui.Mark(f); Ui.Mark(pk); return; }
             using (var b = new SolidBrush(Ui.T.Track)) G.FillRectangle(b, r);
             using (var b = new SolidBrush(Ui.T.Good)) G.FillRectangle(b, r.X, r.Y, Math.Min(f, y), r.Height);
             if (f > y) using (var b = new SolidBrush(Ui.T.Warn)) G.FillRectangle(b, r.X + y, r.Y, Math.Min(f, z) - y, r.Height);
@@ -244,14 +249,14 @@ namespace RoomfillDash
         /// <summary>The last minute or so, newest at the right.</summary>
         public void Spark(int x, int w, float[] v, double lo, double hi, Col c)
         {
-            var r = Slot(x, w, .8); if (v == null || v.Length < 2 || w < 4) return;
+            var r = Slot(x, w, .8); if (v == null || v.Length < 2 || w < 4) return; if (G == null) { foreach (float q in v) Ui.Mark((int)(q * 200)); return; }
             var p = new List<PointF>(); float dx = (float)r.Width / (History.Keep - 1), x0 = r.Right - dx * (v.Length - 1);
             for (int i = 0; i < v.Length; i++) { double q = (v[i] - lo) / (hi - lo); if (!(q > 0)) q = 0; if (q > 1) q = 1; p.Add(new PointF(x0 + i * dx, (float)(r.Bottom - 1 - q * (r.Height - 2)))); }
             var old = G.SmoothingMode; G.SmoothingMode = SmoothingMode.AntiAlias;
             using (var pen = new Pen(Ui.T.Of(c), Math.Max(1f, Ui.K * 1.2f))) G.DrawLines(pen, p.ToArray());
             G.SmoothingMode = old;
         }
-        public void Dot(int x, Col c) { var old = G.SmoothingMode; G.SmoothingMode = SmoothingMode.AntiAlias; int d = Ui.S(8); using (var b = new SolidBrush(Ui.T.Of(c))) G.FillEllipse(b, X + x, Y + (h - d) / 2f, d, d); G.SmoothingMode = old; }
+        public void Dot(int x, Col c) { if (G == null) { Ui.Mark((int)c); return; } var old = G.SmoothingMode; G.SmoothingMode = SmoothingMode.AntiAlias; int d = Ui.S(8); using (var b = new SolidBrush(Ui.T.Of(c))) G.FillEllipse(b, X + x, Y + (h - d) / 2f, d, d); G.SmoothingMode = old; }
     }
 
     public class History
@@ -283,7 +288,8 @@ namespace RoomfillDash
             foreach (string n in names)
             {
                 var x = b[n]; bool show = ch == 8 || (n != "BL" && n != "BR"); if (moved) x.Visible = show; if (!show) continue;
-                var y = f(n) ?? new Box(); x.Lines = y.Lines; x.LineInk = y.Ink; x.Ink = y.C; x.On = y.Lit; x.Still = !ask; x.TabStop = ask; x.Cursor = ask ? Cursors.Hand : Cursors.Default;
+                var y = f(n) ?? new Box(); string say = string.Join("|", y.Lines) + string.Join("", y.Ink.Select(q => (int)q + ",").ToArray()) + (int)y.C + y.Lit + ask; if (x.Tag as string == say) continue; x.Tag = say;
+                x.Lines = y.Lines; x.LineInk = y.Ink; x.Ink = y.C; x.On = y.Lit; x.Still = !ask; x.TabStop = ask; x.Cursor = ask ? Cursors.Hand : Cursors.Default;
                 x.AccessibleName = SpeakerName(n) + " " + string.Join(" ", y.Lines); x.Invalidate();
             }
             if (moved) { PerformLayout(); Invalidate(); }

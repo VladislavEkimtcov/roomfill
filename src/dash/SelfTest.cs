@@ -189,6 +189,7 @@ namespace RoomfillDash
             foreach (string ph in new[] { "idle", "error", "starting", "playing", "waiting", "done", "aborted" }) foreach (int ch in new[] { 6, 8 }) { string p = ph; int n = ch; add("speakers", p + " " + n, delegate(State s) { s.Spk = Spk(p, n); }); }
             add("room", "no seats", delegate(State s) { s.Room = new RoomProbeSnapshot { PreflightIssues = new List<string> { "the TV is not the Windows output: switch back first", "vlc is playing: pause it first" } }; });
             add("room", "seat in use", delegate(State s) { }); add("room", "7.1", delegate(State s) { s.Room = Seats(3, 8); }); add("room", "off", delegate(State s) { s.Room = Seats(0); }); add("room", "own room.txt", delegate(State s) { s.Room = Seats(-1); });
+            add("room", "nine seats", delegate(State s) { var a = Seats(1); for (int i = 4; i <= 9; i++) a.Seats.Add(new SavedSeat { Id = i, Name = "Seat " + i, Fix = a.Seats[0].Fix, Measured = a.Seats[0].Measured }); s.Room = a; });
             add("room", "measuring", delegate(State s) { s.Room = Seats(1); s.Room.Phase = "playing"; s.Room.ActiveChannel = "FL + FR (pair)"; s.Room.ProgressPct = 42; s.Room.Mic = new ProbeMicStatus { MicOk = true, ProcessingOff = true, SampleRate = 48000, RmsDb = -31 }; s.Room.ProbeResult = new ProbeLevelResult { LevelDb = -18, SnrDb = 31, Ok = true }; });
             add("room", "uploading, bad mic", delegate(State s) { s.Room = Seats(1); s.Room.Phase = "uploading"; s.Room.UploadedBytes = 5000000; s.Room.UploadTotalBytes = 12000000; s.Room.Error = "the recording is too short"; s.Room.Mic = new ProbeMicStatus { MicOk = true, BadFlags = "echoCancellation, noiseSuppression, autoGainControl" }; });
             add("dialogue", "active", delegate(State s) { }); add("dialogue", "off", delegate(State s) { s.C.Mode = "off"; s.D = Dashboard.Diagnose(s.C); });
@@ -207,6 +208,7 @@ namespace RoomfillDash
         /// <summary>What is wrong with how a window is laid out: things outside their parent, on top of each other, or cut text.</summary>
         static string Flaw(MainForm f)
         {
+            if (f.Current.Used > f.Current.Height) return "needs scrolling: " + f.Current.Used + " > " + f.Current.Height;
             foreach (Control c in MainForm.All(f).Where(x => x.Visible))
             {
                 if (c.Parent is Page) continue;       // a page's body scrolls
@@ -219,7 +221,7 @@ namespace RoomfillDash
         static Bitmap Photo(MainForm f, Scene s) { Ui.Cut.Clear(); f.Go(s.Page); f.Put(s.S); if (f.Current is DialoguePage) ((DialoguePage)f.Current).Picture(Voice()); f.PerformLayout(); var b = new Bitmap(f.ClientSize.Width, f.ClientSize.Height); f.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); return b; }
 
         class View { public int Dpi, W, H; public bool Dark; }
-        static readonly View[] Views = { new View { Dpi = 96, W = 760, H = 480 }, new View { Dpi = 96, W = 1140, H = 850, Dark = true }, new View { Dpi = 96, W = 1800, H = 1000 }, new View { Dpi = 120, W = 940, H = 640, Dark = true }, new View { Dpi = 144, W = 1140, H = 850 }, new View { Dpi = 288, W = 1140, H = 700, Dark = true } };
+        static readonly View[] Views = { new View { Dpi = 96, W = 760, H = 480 }, new View { Dpi = 96, W = 1120, H = 620, Dark = true }, new View { Dpi = 96, W = 1800, H = 1000 }, new View { Dpi = 120, W = 940, H = 640, Dark = true }, new View { Dpi = 144, W = 1140, H = 850 }, new View { Dpi = 288, W = 1150, H = 665, Dark = true } };
 
         /// <summary>Every page in every situation at one size: nothing may be cut, overlap or fail.</summary>
         static int Look(List<Case> cases, View v)
@@ -227,7 +229,7 @@ namespace RoomfillDash
             var bad = new List<string>(); var scenes = Scenes(cases);
             using (var f = new MainForm(null, v.Dpi, v.Dark))
             {
-                f.ClientSize = new Size(Ui.S(v.W), Ui.S(v.H)); f.Show(); if (f.ClientSize.Width != Ui.S(v.W)) bad.Add("size: the window is " + f.ClientSize);
+                f.ClientSize = new Size(v.W * v.Dpi / 96, v.H * v.Dpi / 96); f.Show(); f.Refit(); if (f.ClientSize.Width != v.W * v.Dpi / 96) bad.Add("size: the window is " + f.ClientSize);
                 foreach (var s in scenes) { try { using (Photo(f, s)) { } string w = Flaw(f); if (w.Length > 0) bad.Add(s.Name + ": " + w); } catch (Exception e) { bad.Add(s.Name + ": " + e); } }
             }
             Console.WriteLine((bad.Count == 0 ? "PASS  " : "FAIL  ") + "window: every page in " + scenes.Count + " situations at " + v.W + "x" + v.H + ", " + v.Dpi + " dpi, " + (v.Dark ? "dark" : "light") + (bad.Count == 0 ? "" : "  (" + bad.Count + ": " + string.Join("\n        ", bad.GroupBy(x => x.Substring(x.IndexOf(": ") + 2)).Take(12).Select(g => g.Count() + "x " + g.First()).ToArray()) + ")"));
@@ -272,10 +274,10 @@ namespace RoomfillDash
         public static int Shots(string dir)
         {
             Directory.CreateDirectory(dir); var scenes = Scenes(Cases()); foreach (var x in scenes) foreach (var q in x.S.Room.Seats) if (q.Id == 1) q.Name = "Sofa";
-            foreach (var v in new[] { new { Dpi = 96, W = 1180, H = 920, Dark = true, N = "dark" }, new { Dpi = 96, W = 1140, H = 850, Dark = false, N = "light" }, new { Dpi = 144, W = 940, H = 640, Dark = false, N = "small" } })
+            foreach (var v in new[] { new { Dpi = 96, W = 1200, H = 670, Dark = true, N = "dark" }, new { Dpi = 96, W = 1120, H = 620, Dark = false, N = "light" }, new { Dpi = 144, W = 940, H = 640, Dark = false, N = "small" } })
                 using (var f = new MainForm(null, v.Dpi, v.Dark))
                 {
-                    f.ClientSize = new Size(Ui.S(v.W), Ui.S(v.H)); f.Show(); for (int i = 0; i < 130; i++) { var s = scenes.First(x => x.Name == "status, upmixing with AI").S; s.C.Shm.Corr = (float)(.6 + .3 * Math.Sin(i * .15)); s.C.Shm.CentreShare = (float)(.4 + .15 * Math.Sin(i * .3)); s.C.Shm.Dialogue = (float)(.5 + .4 * Math.Sin(i * .4)); s.C.Shm.CpuOther = (float)(25 + 9 * Math.Sin(i * .5)); f.Put(s); }
+                    f.ClientSize = new Size(v.W * v.Dpi / 96, v.H * v.Dpi / 96); f.Show(); f.Refit(); for (int i = 0; i < 130; i++) { var s = scenes.First(x => x.Name == "status, upmixing with AI").S; s.C.Shm.Corr = (float)(.6 + .3 * Math.Sin(i * .15)); s.C.Shm.CentreShare = (float)(.4 + .15 * Math.Sin(i * .3)); s.C.Shm.Dialogue = (float)(.5 + .4 * Math.Sin(i * .4)); s.C.Shm.CpuOther = (float)(25 + 9 * Math.Sin(i * .5)); f.Put(s); }
                     foreach (var s in scenes) using (var b = Photo(f, s)) b.Save(Path.Combine(dir, v.N + " " + Regex.Replace(s.Name, @"[^\w, .+-]", "") + ".png"));
                 }
             var up = scenes.Where(s => s.Page == "status").GroupBy(s => RoomIcon.For(s.S).Key).Select(g => g.First()).ToList();
