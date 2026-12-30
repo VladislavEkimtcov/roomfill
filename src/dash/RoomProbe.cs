@@ -1077,11 +1077,19 @@ namespace RoomfillDash
             exists = true;
             try
             {
-                string txt = File.ReadAllText(roomTxtPath);
+                string txt = Read(roomTxtPath);
                 if (txt.Contains("# roomfill-room-enabled=0")) { active = false; return; }
                 active = Regex.IsMatch(txt, @"^\s*(Preamp|Delay):", RegexOptions.Multiline | RegexOptions.IgnoreCase);
             }
             catch { }
+        }
+
+        // The window, the phone page and Equalizer APO all look at room.txt while a seat is switched: a look must not stop the
+        // write (File.ReadAllText would), and a write waits a moment for whoever has it open.
+        public static string Read(string path) { using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) using (var r = new StreamReader(f, Encoding.UTF8)) return r.ReadToEnd(); }
+        static void Write(string path, string text)
+        {
+            for (int i = 0; ; i++) try { File.WriteAllText(path, text, new UTF8Encoding(false)); return; } catch (IOException) { if (i >= 20) throw; Thread.Sleep(25); }
         }
 
         /// <summary>Which seat room.txt is for (0: none, or made by hand) and which optimizer wrote it.</summary>
@@ -1090,7 +1098,7 @@ namespace RoomfillDash
             optimizer = 0; int seat = 0;
             try
             {
-                string txt = File.Exists(roomTxtPath) ? File.ReadAllText(roomTxtPath) : "";
+                string txt = File.Exists(roomTxtPath) ? Read(roomTxtPath) : "";
                 var m = Regex.Match(txt, @"^# Seat: (\d+)", RegexOptions.Multiline); if (m.Success) seat = int.Parse(m.Groups[1].Value);
                 m = Regex.Match(txt, @"^# Optimizer: (\d+)", RegexOptions.Multiline); if (m.Success) optimizer = int.Parse(m.Groups[1].Value);
             }
@@ -1127,7 +1135,7 @@ namespace RoomfillDash
                         outLines.Add(raw);
                 }
                 if (!sawFlag) outLines.Insert(0, "# roomfill-room-enabled=" + (enabled ? "1" : "0"));
-                File.WriteAllText(roomTxtPath, string.Join("\r\n", outLines.ToArray()) + "\r\n", new UTF8Encoding(false));
+                Write(roomTxtPath, string.Join("\r\n", outLines.ToArray()) + "\r\n");
                 return true;
             }
             catch (Exception ex)
@@ -1162,7 +1170,7 @@ namespace RoomfillDash
                     backupPath = roomTxtPath + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
                     File.Copy(roomTxtPath, backupPath, true);
                 }
-                File.WriteAllText(roomTxtPath, content, new UTF8Encoding(false));
+                Write(roomTxtPath, content);
                 return true;
             }
             catch (Exception ex)
@@ -1999,9 +2007,6 @@ namespace RoomfillDash
 
     public static class RoomProbeSelfTest
     {
-        /// <summary>Reads a file that the controller may be writing at this moment, without getting in its way.</summary>
-        static string ReadShared(string path) { try { using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) using (var r = new StreamReader(f)) return r.ReadToEnd(); } catch (IOException) { return ""; } }
-
         public static int Run()
         {
             int fail = 0;
@@ -2211,19 +2216,22 @@ namespace RoomfillDash
                 var a1 = make(); a1.StartSeatPlay(1, true, "test", out er, out cde, "\u041a\u0440\u0435\u0441\u043b\u043e [1]\t"); until(a1, q => !q.Active); upload(a1, 1, 0.1f); until(a1, q => q.Phase == "ready" && File.Exists(Path.Combine(dir, "seats.txt")));
                 var s1 = a1.Snapshot();
                 Check("seats: measured, named and kept", s1.Seats.Count == 1 && s1.Seats[0].Name == "\u041a\u0440\u0435\u0441\u043b\u043e  1" && s1.Seats[0].Fix.Ok && s1.CurrentSeat == 2 && File.Exists(Path.Combine(dir, "seats.txt")) && s1.ActiveSeat == 0, ref fail);
-                Check("seats: used", a1.UseSeat(1, "test", out er, out cde) && a1.Snapshot().ActiveSeat == 1 && ReadShared(rtx).Contains("Preamp: -6.0"), ref fail);
+                Check("seats: used", a1.UseSeat(1, "test", out er, out cde) && a1.Snapshot().ActiveSeat == 1 && RoomTxtStore.Read(rtx).Contains("Preamp: -6.0"), ref fail);
+                bool looking = true; int looks = 0; var eyes = Enumerable.Range(0, 3).Select(i => { var th = new Thread((ThreadStart)delegate { while (looking) { a1.Snapshot(); Interlocked.Increment(ref looks); } }) { IsBackground = true }; th.Start(); return th; }).ToList();
+                int refused = 0; for (int i = 0; i < 100; i++) if (!a1.UseSeat(i % 2 == 0 ? 0 : 1, "test", out er, out cde)) refused++; looking = false; foreach (var th in eyes) th.Join();
+                Check("seats: switching works while others look (" + looks + " looks, " + refused + " refused)", refused == 0 && looks > 20 && a1.Snapshot().ActiveSeat == 1, ref fail);
                 Check("seats: an unknown one is refused", !a1.UseSeat(4, "test", out er, out cde) && cde == 404, ref fail);
                 string first = s1.Seats[0].Wav; upload(a1, 1, 0f); until(a1, q => q.Error.Length > 0);
                 Check("seats: a failed repeat leaves the old one and its recording", a1.Snapshot().Error.Contains("earlier measurement stays") && a1.Snapshot().Seats[0].Wav == first && a1.Snapshot().Seats[0].Fix.Ok && File.Exists(first), ref fail);
                 a1.RenameSeat(1, "Wall", out er);
                 Check("seats: the switch goes round", a1.NextSeat("t").Contains("off") && a1.Snapshot().ActiveSeat == 0 && a1.NextSeat("t").Contains("Wall") && a1.Snapshot().ActiveSeat == 1, ref fail);
-                File.WriteAllText(rtx, ReadShared(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
-                string sf = Path.Combine(dir, "seats.txt"), cur = "\t" + RoomProbeAnalyzer.Version + "\tFL,"; bool kept = ReadShared(sf).Contains(cur);
+                File.WriteAllText(rtx, RoomTxtStore.Read(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
+                string sf = Path.Combine(dir, "seats.txt"), cur = "\t" + RoomProbeAnalyzer.Version + "\tFL,"; bool kept = RoomTxtStore.Read(sf).Contains(cur);
                 var a3 = make(); a3.Load(); Check("seats: a restart has them at once", kept && !a3.Snapshot().Learning && a3.Snapshot().Seats[0].Fix.Ok && a3.Snapshot().Seats[0].Fix.Summary == s1.Seats[0].Fix.Summary, ref fail);
-                until(a3, q => ReadShared(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version)); File.WriteAllText(rtx, ReadShared(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
-                File.WriteAllText(sf, ReadShared(sf).Replace(cur, "\t1\tFL,"));
-                var a2 = make(); a2.Load(); Check("seats: an older analysis is learned anew", a2.Snapshot().Learning, ref fail); until(a2, q => !q.Learning && ReadShared(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version));
-                Check("seats: ... from the recording, and renews the correction in use", ReadShared(sf).Contains(cur) && a2.Snapshot().Seats.Count == 1 && a2.Snapshot().InUse != null && a2.Snapshot().InUse.Name == "Wall" && a2.Snapshot().Seats[0].Fix.Ok && ReadShared(rtx).Contains("Preamp: -6.0"), ref fail);
+                until(a3, q => RoomTxtStore.Read(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version)); File.WriteAllText(rtx, RoomTxtStore.Read(rtx).Replace("# Optimizer: " + RoomProbeAnalyzer.Version, "# Optimizer: 1").Replace("Preamp: -6.0", "Preamp: -1.0"));
+                File.WriteAllText(sf, RoomTxtStore.Read(sf).Replace(cur, "\t1\tFL,"));
+                var a2 = make(); a2.Load(); Check("seats: an older analysis is learned anew", a2.Snapshot().Learning, ref fail); until(a2, q => !q.Learning && RoomTxtStore.Read(rtx).Contains("Optimizer: " + RoomProbeAnalyzer.Version));
+                Check("seats: ... from the recording, and renews the correction in use", RoomTxtStore.Read(sf).Contains(cur) && a2.Snapshot().Seats.Count == 1 && a2.Snapshot().InUse != null && a2.Snapshot().InUse.Name == "Wall" && a2.Snapshot().Seats[0].Fix.Ok && RoomTxtStore.Read(rtx).Contains("Preamp: -6.0"), ref fail);
                 var js = new StringBuilder(); RoomProbeJson.Seats(js, a2.Snapshot());
                 Check("seats: json for the switcher", js.ToString().Contains("\"activeSeat\":1") && js.ToString().Contains("\"name\":\"Wall\"") && js.ToString().Contains("\"fix\":{\"FL\":[-6"), ref fail);
                 Check("seats: removing the one in use turns it off, the recording stays", a2.RemoveSeat(1, "t", out er) && a2.Snapshot().ActiveSeat == 0 && a2.Snapshot().Seats.Count == 0 && File.Exists(first), ref fail);
