@@ -19,7 +19,7 @@ jobs:
         run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:winexe /out:RoomfillDesk.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll src\desk\Desk.cs && start /wait RoomfillDesk.exe --selftest desk.txt && type desk.txt && findstr /c:"ALL PASSED" desk.txt
       - name: Window compiles with the stock compiler and passes its self-test
         shell: cmd
-        run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:winexe /out:RoomfillDash.exe /win32manifest:src\dash\app.manifest /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\dash\*.cs && RoomfillDash.exe --selftest > dash.txt & type dash.txt && findstr /c:"ALL PASSED" dash.txt
+        run: C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /optimize /target:winexe /out:RoomfillDash.exe /win32manifest:src\dash\app.manifest /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\dash\*.cs && RoomfillDash.exe --selftest > dash.txt 2>&1 & type dash.txt && findstr /c:"ALL PASSED" dash.txt
       - name: Updates and healing (no installation needed)
         shell: powershell
         run: .\tests\care.ps1

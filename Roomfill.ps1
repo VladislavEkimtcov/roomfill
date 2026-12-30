@@ -9765,7 +9765,8 @@ namespace RoomfillDash
             using (var r = new Rig())
             {
                 r.Go(); string was = r.Text();
-                using (File.Open(r.F.Target, FileMode.Open, FileAccess.Read, FileShare.Read)) { r.T.Listen("B", "tui", out err, out code); Thread.Sleep(150); }
+                FileStream held = null; Until(delegate { try { held = File.Open(r.F.Target, FileMode.Open, FileAccess.Read, FileShare.Read); return true; } catch (IOException) { return false; } });      // the test may just be writing it
+                using (held) { r.T.Listen("B", "tui", out err, out code); Thread.Sleep(150); }
                 Check(Until(delegate { return r.Text() != was; }) && r.T.Locked, "another program reading the mode file only delays a switch", r.T.Snapshot().Error);
             }
             using (var r = new Rig())
@@ -11863,7 +11864,7 @@ namespace RoomfillDash
             Console.WriteLine((tk ? "PASS  " : "FAIL  ") + "night mode / voices are read from tuning.txt, voices go off, +3, +6"); if (!tk) fail++;
             // --only a,b runs just those parts, so that they can run side by side
             string want = part.FirstOrDefault(x => x.StartsWith("--only=")); var only = want == null ? null : want.Substring(7).Split(',');
-            Action<string, Func<int>> run = delegate(string n, Func<int> f) { if (only != null && !only.Contains(n)) return; var t0 = Stopwatch.StartNew(); fail += f(); Console.WriteLine(Ui.N("      {0}: {1:0.0} s", n, t0.Elapsed.TotalSeconds)); };
+            Action<string, Func<int>> run = delegate(string n, Func<int> f) { if (only != null && !only.Contains(n)) return; var t0 = Stopwatch.StartNew(); try { fail += f(); } catch (Exception e) { fail++; Console.WriteLine("FAIL  " + n + " broke off: " + e); } Console.WriteLine(Ui.N("      {0}: {1:0.0} s", n, t0.Elapsed.TotalSeconds)); };
             for (int i = 0; i < Views.Length; i++) { int n = i; run("view" + n, delegate { return Look(cases, Views[n]); }); }
             run("window", delegate { return Window(cases); }); run("qr", QrSelfTest.Run); run("speakers", SpeakerTestSelfTest.Run); run("room", RoomProbeSelfTest.Run); run("web", WebSelfTest.Run); run("dialogue", DialogueSelfTest.Run); run("ab", AbSelfTest.Run);
             var ui = UpdateInfo.Parse("state=ready\r\nversion=1.2.3\r\n"); bool uk = ui.Ready && ui.Version == "1.2.3" && !UpdateInfo.Parse("").Ready && UpdateInfo.Parse(null).State == "" && UpdateInfo.Parse("state=failed\nversion=2").Text("1").T.Contains("1 kept");

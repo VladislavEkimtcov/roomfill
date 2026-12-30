@@ -596,7 +596,8 @@ namespace RoomfillDash
             using (var r = new Rig())
             {
                 r.Go(); string was = r.Text();
-                using (File.Open(r.F.Target, FileMode.Open, FileAccess.Read, FileShare.Read)) { r.T.Listen("B", "tui", out err, out code); Thread.Sleep(150); }
+                FileStream held = null; Until(delegate { try { held = File.Open(r.F.Target, FileMode.Open, FileAccess.Read, FileShare.Read); return true; } catch (IOException) { return false; } });      // the test may just be writing it
+                using (held) { r.T.Listen("B", "tui", out err, out code); Thread.Sleep(150); }
                 Check(Until(delegate { return r.Text() != was; }) && r.T.Locked, "another program reading the mode file only delays a switch", r.T.Snapshot().Error);
             }
             using (var r = new Rig())
