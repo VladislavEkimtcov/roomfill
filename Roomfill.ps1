@@ -11367,7 +11367,7 @@ namespace RoomfillDash
         const int W = 264, H = 190, Head = 28, Pad = 12, Bar = 78;      // at 96 dpi
         readonly bool test; readonly ContextMenuStrip menu = new ContextMenuStrip(); readonly System.Windows.Forms.Timer beat = new System.Windows.Forms.Timer { Interval = 66 };
         ChannelDist said = new ChannelDist(), now = new ChannelDist();      // four times a second for what is read, faster for the meters
-        int dpi = 96, drawn; bool dark, dragging, over, overX; Point grab; Theme t; Font bold, small, tiny, icons;
+        int dpi = 96, words, bars; bool dark, dragging, over, overX; Point grab; Theme t; Font bold, small, tiny, icons;
         public Action OpenMain = delegate { }, HideSelf = delegate { };
 
         /// <param name="testDpi">the self-test's scale; 0 = the screen's</param>
@@ -11418,12 +11418,15 @@ namespace RoomfillDash
             var m = ShmView.Read(); if (m == null || !m.PluginFresh || (m.Channels == 8 ? 8 : 6) != said.Channels) return;      // the next look says what is wrong
             now.Take(m); Changed();
         }
-        /// <summary>Draws again only if something would look different.</summary>
+        Rectangle Meters { get { return new Rectangle(S(Pad), S(Head) + S(6), ClientSize.Width - 2 * S(Pad), S(Bar)); } }
+        /// <summary>Draws again only what would look different: mostly just the meters, without any text.</summary>
         void Changed()
         {
             int k = 17; Action<int> mark = delegate(int x) { unchecked { k = k * 31 + x; } }; mark(said.Title.GetHashCode()); mark((int)said.Ink); mark(said.Centre * 1000 + said.Surround); mark(said.Front); mark(said.HasData ? 1 : 0);
-            foreach (string n in said.Room) { mark((int)(ChannelDist.High(now.Rms[n]) * S(Bar))); mark((int)(ChannelDist.High(now.Peak[n]) * S(Bar))); mark(Say(said.Rms[n]).GetHashCode()); }
-            if (k != drawn) { drawn = k; Invalidate(); }
+            foreach (string n in said.Room) mark(Say(said.Rms[n]).GetHashCode());
+            int w = k; k = 17; foreach (string n in said.Room) { mark((int)(ChannelDist.High(now.Rms[n]) * S(Bar))); mark((int)(ChannelDist.High(now.Peak[n]) * S(Bar))); }
+            if (w != words) Invalidate(); else if (k != bars) Invalidate(Meters);
+            words = w; bars = k;
         }
         static string Say(float a) { return ChannelDist.High(a) <= 0 ? "\u2013" : Math.Round(20 * Math.Log10(a)).ToString("0", CultureInfo.InvariantCulture).Replace("-", "\u2212"); }
         protected override void OnVisibleChanged(EventArgs e) { if (!Visible) { beat.Stop(); over = overX = dragging = false; } base.OnVisibleChanged(e); }
@@ -11464,13 +11467,18 @@ namespace RoomfillDash
         // ---------------------------------------------------------------- drawing
         static void Box(Graphics g, Color c, int x, int y, int w, int h) { if (w > 0 && h > 0) using (var b = new SolidBrush(c)) g.FillRectangle(b, x, y, w, h); }
 
-        protected override void OnPaint(PaintEventArgs e)
+        void Header(Graphics g, int w, int p, int iw, int dot)
         {
-            var g = e.Graphics; int w = ClientSize.Width, p = S(Pad), iw = w - 2 * p, dot = S(8), x, y; g.Clear(t.Card);
             g.SmoothingMode = SmoothingMode.AntiAlias; using (var b = new SolidBrush(t.Of(said.Ink))) g.FillEllipse(b, p, (S(Head) - dot) / 2 + S(2), dot, dot); g.SmoothingMode = SmoothingMode.None;
             Ui.Text(g, said.Title, bold, new Rectangle(p + dot + S(7), S(2), iw - dot - S(7) - S(18), S(Head)), t.Text);
             if (over) { if (overX) Box(g, t.Hover, Cross.X, Cross.Y, Cross.Width, Cross.Height); Ui.Text(g, "\uE8BB", icons, Cross, overX ? t.Text : t.Dim, Ui.Center, true); }
             using (var pen = new Pen(t.Line)) g.DrawRectangle(pen, 0, 0, w - 1, ClientSize.Height - 1);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; int w = ClientSize.Width, p = S(Pad), iw = w - 2 * p, dot = S(8), x, y; bool all = !Meters.Contains(e.ClipRectangle); g.Clear(t.Card);
+            if (all) Header(g, w, p, iw, dot);
             if (said.Hidden) { Ui.Text(g, "Levels are hidden until it ends", small, new Rectangle(p, S(Head), iw, ClientSize.Height - 2 * S(Head)), t.Dim, Ui.Center); return; }
 
             // one column per speaker, as they stand in the room; the sub a little apart
@@ -11480,10 +11488,12 @@ namespace RoomfillDash
                 string name = room[i]; int cx = left + i * cell + (name == "LFE" ? gap : 0); x = cx + (cell - bw) / 2; Color ink = ChannelDist.InkOf(name, t);
                 int f = (int)(ChannelDist.High(now.Rms[name]) * bh), pk = (int)(ChannelDist.High(now.Peak[name]) * bh);
                 Box(g, t.Track, x, top, bw, bh); Box(g, ink, x, top + bh - f, bw, f); if (pk > f) Box(g, ink, x, top + bh - pk, bw, S(2));
-                bool on = ChannelDist.High(said.Rms[name]) > 0;
+                if (!all) continue; bool on = ChannelDist.High(said.Rms[name]) > 0;
                 Ui.Text(g, name == "LFE" ? "Sub" : name, tiny, new Rectangle(cx, top + bh + S(3), cell, S(15)), on ? t.Text : t.Faint, Ui.Center);
                 Ui.Text(g, Say(said.Rms[name]), small, new Rectangle(cx, top + bh + S(17), cell, S(14)), on ? t.Dim : t.Faint, Ui.Center);
             }
+
+            if (!all) return;
 
             // how it is shared out; the words under the bar are its key
             y = top + bh + S(38); int sh = S(6), c = iw * said.Centre / 100, r = iw * said.Surround / 100, slit = S(2);
