@@ -39,6 +39,8 @@ Afterwards, running it (or **Roomfill** on the desktop) opens the window, `Roomf
 
 **The icon** in the notification area shows five speakers around you: all lit while surround plays, only the front two for original stereo, a red middle when something is broken, grey when paused. Click it for the window, right-click it for modes, night mode, voices, seats and the rest. Closing the window leaves the icon running, and the phone page with it; **Exit** is in the menu. **Start with Windows** is there too, off unless you tick it. A second start brings the running one to the front.
 
+**The channel overlay** (**Overlay** in the window, **Channel overlay** in the icon's menu, or `Y`; off by default) is a small window on top of everything else: one meter per speaker as they stand in the room, with its level in dBFS and its peak, and how the sound is shared between front, centre and surrounds (the sub isn't counted). Drag it anywhere, it remembers the place; double-click opens Roomfill, the cross or a right-click hides it. It never takes the focus from a player. During a blind test it shows nothing. A game in exclusive full screen covers it.
+
 Everything fits on one screen, nothing scrolls: a smaller window gets smaller text instead. The window follows Windows' light or dark colours and the scale of the screen it is on. On the developer's PC (i5-2400) it took 1 to 4% of one CPU core while open and under 1% with only the icon.
 
 The pages: **Status** (below), **Speaker test**, **Seats and room**, **Dialogue** (the last 12 seconds as a spectrogram, tinted where the AI hears speech), **Blind test** and **Phone**. On the status page:
@@ -60,7 +62,7 @@ The pages: **Status** (below), **Speaker test**, **Seats and room**, **Dialogue*
 
 **Blind A/B test (the Blind test page, or the A/B tab on the phone):** play something in stereo and find out whether you really prefer the original, the upmix, or the upmix with AI. Roomfill first makes them equally loud on what is playing (about 20 seconds), then hides two of them behind A and B, nine times. Neither screen shows which is which until the end, when you get the votes per pair and whether they could be chance. Votes are kept in `C:\ProgramData\Roomfill\ab.csv`. Your mode comes back when the test ends; if Roomfill was killed, it comes back at the next start.
 
-**Keys**, for a keyboard on the sofa: `1` / `2` surround or original stereo, `Space` switches between them, `A` AI on or off, `N` night mode, `V` voices, `C` next seat, `L` stereo output (for example, headphones gaming) and back, `O` makes the TV the Windows output, `E` tuning, `G` logs, `R` repair, `S` suspend, `U` update. `H` `T` `M` `D` `B` `P` open the pages, `Esc` goes back or stops a test. The same things work as commands:
+**Keys**, for a keyboard on the sofa: `1` / `2` surround or original stereo, `Space` switches between them, `A` AI on or off, `N` night mode, `V` voices, `C` next seat, `L` stereo output (for example, headphones gaming) and back, `O` makes the TV the Windows output, `E` tuning, `G` logs, `R` repair, `S` suspend, `U` update, `Y` channel overlay. `H` `T` `M` `D` `B` `P` open the pages, `Esc` goes back or stops a test. The same things work as commands:
 
 ```powershell
 Roomfill.ps1 dashboard -Once # the state as plain text, for logs or ssh
@@ -175,7 +177,8 @@ Measured on an i5-2400 with a GT 1030:
 src/plugin/      roomfill.cpp (+ minimal VST2 ABI, shared-memory layout), test_host.cpp, build.cmd (VS 2022 Build Tools)
 src/sidecar/     roomfill_ai.py   (--offline, --scene, --bench, --selftest)
 src/keeper/      Keeper.cs        (--status, --once, --unhook)
-src/dash/        App.cs           the window, the opaque channel overlay, the icon and its menu, start-up (--tray, --overlay, --once, --selftest [--only=...], --shots folder)
+src/dash/        App.cs           the window, the icon and its menu, start-up (--tray, --overlay, --once, --selftest [--only=...], --shots folder)
+                 Overlay.cs       the channel overlay
                  Pages.cs, Ui.cs  the six pages; colours, buttons, cards and the icon's drawing
                  Engine.cs        what the window asks for: looks 4 times a second, runs the commands
                  Dash.cs          readings and diagnosis: shared memory, Core Audio, keeper, the headline

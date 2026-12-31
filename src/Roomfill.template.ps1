@@ -584,6 +584,9 @@ $DashSrc["Ui.cs"] = @'
 $DashSrc["Pages.cs"] = @'
 @@PAGES@@
 '@
+$DashSrc["Overlay.cs"] = @'
+@@OVERLAY@@
+'@
 $DashSrc["App.cs"] = @'
 @@APP@@
 '@

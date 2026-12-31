@@ -280,32 +280,35 @@ namespace RoomfillDash
                 m.Items.Clear(); Menus.Fill(m.Items, blind, log.Add, delegate { }, delegate { }, true, delegate { ovHit++; });
                 check(!m.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Channel overlay"), "tray menu: hides Channel overlay during a blind test", "");
             }
-            var d51 = ChannelDist.From(up);
-            double sum51 = ChannelDist.Order51.Sum(n => (double)d51.Share[n]);
-            check(d51.HasData && d51.FromPlugin && d51.Channels == 6 && Math.Abs(sum51 - 1.0) < 0.01 && d51.ModeLabel.Contains("5.1 upmix"), "overlay: 5.1 plugin distribution sums to 100%", Ui.N("{0:0.000} {1}", sum51, d51.ModeLabel));
-            var st71 = Make(cases.First(t => t.N == "7.1 output"));
-            st71.C.Shm.OutRms = new float[] { .1f, .1f, .1f, 0f, .5f, .5f, .2f, .2f }; // BL/BR (4,5) > SL/SR (6,7)
-            var d71 = ChannelDist.From(st71);
-            check(d71.Channels == 8 && d71.Rms["BL"] > d71.Rms["SL"], "overlay: 7.1 plugin order maps BL/BR and SL/SR accurately", Ui.N("BL={0:0.00} SL={1:0.00}", d71.Rms["BL"], d71.Rms["SL"]));
-            var stWin = Make(cases.First(t => t.N == "upmixing with AI"));
-            stWin.C.Shm = null;
-            stWin.C.Au = new Snap { TargetPeaks = new float[] { .1f, .1f, .2f, 0f, .4f, .4f, .15f, .15f } }; // Win order: SL/SR (4,5) > BL/BR (6,7)
-            var dWin = ChannelDist.From(stWin);
-            check(dWin.HasData && !dWin.FromPlugin && dWin.Channels == 8 && dWin.Rms["SL"] > dWin.Rms["BL"], "overlay: Windows peak fallback maps SL/SR and BL/BR accurately", Ui.N("SL={0:0.00} BL={1:0.00}", dWin.Rms["SL"], dWin.Rms["BL"]));
-            var dBlind = ChannelDist.From(blind);
-            check(dBlind.Hidden && !dBlind.HasData && ChannelDist.Order71.All(n => dBlind.Share[n] == 0f), "overlay: hides distribution during a blind test", "");
-            bool ovPaintOk = true;
-            foreach (var ovCfg in new[] { new { Dpi = 96, Dark = true }, new { Dpi = 144, Dark = false } })
-            {
-                using (var ov = new OverlayForm(ovCfg.Dpi, ovCfg.Dark))
-                {
-                    if (ov.Opacity != 1.0) ovPaintOk = false;
-                    ov.Show();
-                    foreach (var st in new[] { up, st71, stWin, blind }) { ov.Put(st); using (var b = new Bitmap(ov.ClientSize.Width, ov.ClientSize.Height)) ov.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); }
-                }
-            }
-            check(ovPaintOk, "overlay: renders opaque (Opacity=1.0) in dark and light themes", "");
+            cases = Cases(); var d51 = ChannelDist.From(up); check(d51.FromPlugin && d51.Channels == 6 && d51.Front + d51.Centre + d51.Surround == 100 && d51.Centre > d51.Front && d51.Title == "5.1 upmix with AI", "overlay: 5.1 shares add up to 100%", Ui.N("{0} {1} {2} {3}", d51.Front, d51.Centre, d51.Surround, d51.Title));
+            var lfe = Make(cases.First(c => c.N == "real 5.1 playing")); lfe.C.Shm.OutRms = new float[] { .1f, .1f, 0, .9f, 0, 0, 0, 0 }; var dl = ChannelDist.From(lfe); check(dl.Front == 100 && dl.Title == "Real 5.1", "overlay: the sub doesn't count as front", dl.Front + " " + dl.Title);
+            var st71 = Make(cases.First(c => c.N == "7.1 output")); st71.C.Shm.OutRms = new float[] { .1f, .1f, .1f, 0f, .5f, .5f, .2f, .2f }; var d71 = ChannelDist.From(st71);
+            check(d71.Channels == 8 && d71.Rms["BL"] == .5f && d71.Rms["SR"] == .2f, "overlay: 7.1 in the plugin's order", Ui.N("BL={0:0.00} SR={1:0.00}", d71.Rms["BL"], d71.Rms["SR"]));
+            var win = Make(cases.First(c => c.N == "upmixing with AI")); win.C.Shm = null; win.C.Au = new Snap { TargetPeaks = new float[] { .1f, .1f, .2f, 0f, .4f, .4f, .15f, .15f } }; var dw = ChannelDist.From(win);
+            check(dw.HasData && !dw.FromPlugin && dw.Channels == 8 && dw.Rms["SL"] == .4f && dw.Rms["BL"] == .15f, "overlay: 7.1 in Windows' order", Ui.N("SL={0:0.00} BL={1:0.00}", dw.Rms["SL"], dw.Rms["BL"]));
+            var db = ChannelDist.From(blind); check(db.Hidden && !db.HasData && db.Silent && db.Rms.Values.All(v => v == 0f), "overlay: says nothing during a blind test", "");
+            var hush = Make(cases.First(c => c.N == "idle")); hush.C.Shm.OutRms = new float[8]; hush.C.Shm.OutPeak = new float[8]; var dh = ChannelDist.From(hush); check(dh.Silent && dh.Title == "Nothing playing", "overlay: silence has no shares", dh.Front + " " + dh.Title);
+            check(OverlayForm.Inside(new Rectangle(3000, 1900, 792, 570), new Rectangle(0, 0, 1920, 1040)) == new Point(1128, 470) && OverlayForm.Inside(new Rectangle(50, 60, 792, 570), new Rectangle(0, 0, 1920, 1040)) == new Point(50, 60), "overlay: comes back in when the screen gets smaller", "");
+            var odd = Make(cases.First(c => c.N == "7.1 output")); for (int i = 0; i < 8; i++) { odd.C.Shm.OutRms[i] = i % 2 == 0 ? float.NaN : 1e-3f; odd.C.Shm.OutPeak[i] = float.PositiveInfinity; }
+            string flaw = ""; foreach (var v in OverlayScenes()) foreach (int dpi in new[] { 96, 120, 144, 192, 288 }) foreach (bool dark in new[] { true, false })
+                try { Ui.Cut.Clear(); using (OverlayPhoto(v.Item2, dpi, dark)) { } if (Ui.Cut.Count > 0) flaw += v.Item1 + " " + dpi + ": " + Ui.Cut[0] + "; "; } catch (Exception e) { flaw += v.Item1 + ": " + e.Message + "; "; }
+            try { using (OverlayPhoto(odd, 96, true)) { } } catch (Exception e) { flaw += "odd values: " + e.Message; }
+            Ui.Cut.Clear(); check(flaw == "", "overlay: every situation at five scales, dark and light", flaw);
             return fail;
+        }
+
+        static List<Tuple<string, State>> OverlayScenes()
+        {
+            var cases = Cases(); var l = new[] { "upmixing with AI", "real 5.1 playing", "7.1 output", "original stereo mode", "idle" }.Select(n => Tuple.Create(n, Make(cases.First(c => c.N == n)))).ToList();
+            l[0].Item2.C.Shm.OutRms = new float[] { .06f, .05f, .11f, .02f, .035f, .03f, 0, 0 }; l[2].Item2.C.Shm.OutRms = new float[] { .06f, .05f, .11f, .02f, .02f, .02f, .03f, .03f }; l[2].Item2.C.Shm.OutPeak = new float[] { .2f, .2f, .4f, .05f, .08f, .08f, .1f, .1f };
+            l[4].Item2.C.Shm.OutRms = new float[8]; l[4].Item2.C.Shm.OutPeak = new float[8];
+            var win = Make(cases.First(c => c.N == "upmixing with AI")); win.C.Shm = null; l.Add(Tuple.Create("from Windows", win)); var none = Make(cases.First(c => c.N == "upmixing with AI")); none.C.Shm = null; none.C.Au = null; l.Add(Tuple.Create("no data", none));
+            var full = Make(Cases().First(c => c.N == "real 5.1 playing")); full.C.Shm.OutRms = new float[] { 0, 0, 0, 1, 1e-3f, 1, 0, 0 }; full.C.Shm.OutPeak = new float[] { 1, 1, 1, 1, 1, 1, 0, 0 }; l.Add(Tuple.Create("all surround", full));
+            l.Add(Tuple.Create("blind", Scenes(cases).First(s => s.S.Blind && s.S.Ab.Phase == "trial").S)); return l;
+        }
+        static Bitmap OverlayPhoto(State s, int dpi, bool dark)
+        {
+            using (var o = new OverlayForm(dpi, dark)) { o.Show(); o.Put(s); var b = new Bitmap(o.ClientSize.Width, o.ClientSize.Height); o.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); return b; }
         }
 
         /// <summary>--shots folder: the pages as pictures, for the README and for looking them over.</summary>
@@ -318,6 +321,7 @@ namespace RoomfillDash
                     f.ClientSize = new Size(v.W * v.Dpi / 96, v.H * v.Dpi / 96); f.Show(); f.Refit(); for (int i = 0; i < 130; i++) { var s = scenes.First(x => x.Name == "status, upmixing with AI").S; s.C.Shm.Corr = (float)(.6 + .3 * Math.Sin(i * .15)); s.C.Shm.CentreShare = (float)(.4 + .15 * Math.Sin(i * .3)); s.C.Shm.Dialogue = (float)(.5 + .4 * Math.Sin(i * .4)); s.C.Shm.CpuOther = (float)(25 + 9 * Math.Sin(i * .5)); f.Put(s); }
                     foreach (var s in scenes) using (var b = Photo(f, s)) b.Save(Path.Combine(dir, v.N + " " + Regex.Replace(s.Name, @"[^\w, .+-]", "") + ".png"));
                 }
+            var ov = OverlayScenes(); using (var b = new Bitmap(ov.Count * 544, 784)) using (var g = Graphics.FromImage(b)) { g.Clear(Color.SteelBlue); for (int i = 0; i < ov.Count; i++) foreach (bool dark in new[] { true, false }) using (var o = OverlayPhoto(ov[i].Item2, 192, dark)) g.DrawImage(o, i * 544 + 8, dark ? 8 : 396, o.Width, o.Height); b.Save(Path.Combine(dir, "overlay.png")); }
             var up = scenes.Where(s => s.Page == "status").GroupBy(s => RoomIcon.For(s.S).Key).Select(g => g.First()).ToList();
             using (var b = new Bitmap(up.Count * 100, 200)) using (var g = Graphics.FromImage(b)) { g.Clear(Color.FromArgb(0x1F, 0x1F, 0x1F)); g.FillRectangle(Brushes.WhiteSmoke, 0, 100, b.Width, 100); for (int i = 0; i < up.Count; i++) { var k = RoomIcon.For(up[i].S); foreach (int y in new[] { 0, 100 }) { using (var x = RoomIcon.Picture(16, k, false)) g.DrawImage(x, i * 100 + 6, y + 40, 16, 16); using (var x = RoomIcon.Picture(64, k, false)) g.DrawImage(x, i * 100 + 30, y + 18, 64, 64); } Console.WriteLine(i + ": " + up[i].Name); } b.Save(Path.Combine(dir, "icons.png")); }
             using (var b = RoomIcon.Picture(256, new Look { Lit = "C FL FR SL SR", C = Col.Green, Middle = Col.Cyan }, true)) b.Save(Path.Combine(dir, "app.png"));
