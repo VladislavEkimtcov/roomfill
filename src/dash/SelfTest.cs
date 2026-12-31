@@ -267,6 +267,44 @@ namespace RoomfillDash
             using (var ms = new MemoryStream()) { RoomIcon.Write(ms); ms.Position = 0; using (var i = new Icon(ms, 32, 32)) check(i.Width == 32 && ms.Length > 2000 && ms.Length < 60000, "program icon", i.Width + " px, " + ms.Length + " bytes"); }
             char key; string label, text = Ui.Split("HALTED   the TV output is not hooked into the audio engine.  [R] repair", out key, out label); check(key == 'r' && label == "Repair" && text == "HALTED the TV output is not hooked into the audio engine.", "a headline's advice becomes a button", key + "/" + label + "/" + text);
             text = Ui.Split("AI PAUSED: the PC is busy.", out key, out label); check(key == '\0' && label == "" && text == "AI PAUSED: the PC is busy.", "one without advice stays as it is", text);
+            // opaque channel distribution overlay
+            bool yHit = false;
+            using (var f = new MainForm(null, 96, false)) { f.ToggleOverlay = delegate { yHit = true; }; f.ClientSize = new Size(1140, 850); f.Show(); f.Key(Keys.Y); check(yHit, "window: Y toggles the overlay", ""); }
+            int ovHit = 0;
+            using (var m = new ContextMenuStrip())
+            {
+                Menus.Fill(m.Items, up, log.Add, delegate { }, delegate { }, true, delegate { ovHit++; });
+                var ovItem = m.Items.OfType<ToolStripMenuItem>().FirstOrDefault(x => x.Text == "Channel overlay");
+                if (ovItem != null) ovItem.PerformClick();
+                check(ovItem != null && ovItem.Checked && ovHit == 1, "tray menu: Channel overlay toggles and shows tick", "");
+                m.Items.Clear(); Menus.Fill(m.Items, blind, log.Add, delegate { }, delegate { }, true, delegate { ovHit++; });
+                check(!m.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Channel overlay"), "tray menu: hides Channel overlay during a blind test", "");
+            }
+            var d51 = ChannelDist.From(up);
+            double sum51 = ChannelDist.Order51.Sum(n => (double)d51.Share[n]);
+            check(d51.HasData && d51.FromPlugin && d51.Channels == 6 && Math.Abs(sum51 - 1.0) < 0.01 && d51.ModeLabel.Contains("5.1 upmix"), "overlay: 5.1 plugin distribution sums to 100%", Ui.N("{0:0.000} {1}", sum51, d51.ModeLabel));
+            var st71 = Make(cases.First(t => t.N == "7.1 output"));
+            st71.C.Shm.OutRms = new float[] { .1f, .1f, .1f, 0f, .5f, .5f, .2f, .2f }; // BL/BR (4,5) > SL/SR (6,7)
+            var d71 = ChannelDist.From(st71);
+            check(d71.Channels == 8 && d71.Rms["BL"] > d71.Rms["SL"], "overlay: 7.1 plugin order maps BL/BR and SL/SR accurately", Ui.N("BL={0:0.00} SL={1:0.00}", d71.Rms["BL"], d71.Rms["SL"]));
+            var stWin = Make(cases.First(t => t.N == "upmixing with AI"));
+            stWin.C.Shm = null;
+            stWin.C.Au = new Snap { TargetPeaks = new float[] { .1f, .1f, .2f, 0f, .4f, .4f, .15f, .15f } }; // Win order: SL/SR (4,5) > BL/BR (6,7)
+            var dWin = ChannelDist.From(stWin);
+            check(dWin.HasData && !dWin.FromPlugin && dWin.Channels == 8 && dWin.Rms["SL"] > dWin.Rms["BL"], "overlay: Windows peak fallback maps SL/SR and BL/BR accurately", Ui.N("SL={0:0.00} BL={1:0.00}", dWin.Rms["SL"], dWin.Rms["BL"]));
+            var dBlind = ChannelDist.From(blind);
+            check(dBlind.Hidden && !dBlind.HasData && ChannelDist.Order71.All(n => dBlind.Share[n] == 0f), "overlay: hides distribution during a blind test", "");
+            bool ovPaintOk = true;
+            foreach (var ovCfg in new[] { new { Dpi = 96, Dark = true }, new { Dpi = 144, Dark = false } })
+            {
+                using (var ov = new OverlayForm(ovCfg.Dpi, ovCfg.Dark))
+                {
+                    if (ov.Opacity != 1.0) ovPaintOk = false;
+                    ov.Show();
+                    foreach (var st in new[] { up, st71, stWin, blind }) { ov.Put(st); using (var b = new Bitmap(ov.ClientSize.Width, ov.ClientSize.Height)) ov.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); }
+                }
+            }
+            check(ovPaintOk, "overlay: renders opaque (Opacity=1.0) in dark and light themes", "");
             return fail;
         }
 

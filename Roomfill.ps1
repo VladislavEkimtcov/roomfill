@@ -11296,6 +11296,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -11389,7 +11390,7 @@ namespace RoomfillDash
         }
 
         /// <summary>The menu of the icon, made anew from the latest state each time it opens.</summary>
-        public static void Fill(ToolStripItemCollection m, State s, Action<string> run, Action<string> go, Action exit)
+        public static void Fill(ToolStripItemCollection m, State s, Action<string> run, Action<string> go, Action exit, bool overlayOn = false, Action toggleOverlay = null)
         {
             char k; string l, head = Ui.Split(s.D.Head, out k, out l); if (head.Length > 70) head = head.Substring(0, 67).TrimEnd() + "...";
             var open = Item("Open Roomfill", delegate { go(""); }); open.Font = new Font(open.Font, FontStyle.Bold); m.Add(open); m.Add(Item(head.Length > 0 ? head : "starting ...", null, false, false)); m.Add(new ToolStripSeparator());
@@ -11403,6 +11404,7 @@ namespace RoomfillDash
             foreach (int x in new[] { 0, 3, 6 }) { int n = x; v.DropDownItems.Add(Item(n == 0 ? "Normal" : "+" + n + " dB", delegate { run("boost " + n); }, b == n)); } m.Add(v);
             var seat = Item("Seat: " + (s.Room.InUse != null ? s.Room.InUse.Name : s.Room.ActiveSeat < 0 ? "your own" : "off"), null); Seats(seat.DropDownItems, s, run); m.Add(seat);
             m.Add(Item("Stereo only", delegate { run("layout"); }, c.Layout == "stereo", can, "Sets the TV output to two channels, for example for a headphone game."));
+            if (toggleOverlay != null) m.Add(Item("Channel overlay", toggleOverlay, overlayOn, true, "Shows the upmixer/surround channel distribution as an opaque always-on-top overlay."));
             if (c.Au != null && c.Au.Target != null && c.Au.Target.Active && c.Au.Default != null && c.Au.Default.Id != c.Au.Target.Id) m.Add(Item("Play on the TV", delegate { run("output_tv"); }, false, true, "Makes the TV the Windows output."));
             m.Add(new ToolStripSeparator());
             foreach (var p in new[] { new[] { "speakers", "Speaker test ..." }, new[] { "room", "Seats and room check ..." }, new[] { "dialogue", "Dialogue view ..." }, new[] { "ab", "Blind test ..." }, new[] { "phone", "Phone ..." } }) { string to = p[0]; m.Add(Item(p[1], delegate { go(to); })); }
@@ -11457,7 +11459,8 @@ namespace RoomfillDash
         static readonly Keys[] keys = { Keys.H, Keys.T, Keys.M, Keys.D, Keys.B, Keys.P };
         public readonly Hands Hands = new Hands(); int dpi; bool dark; readonly bool test; State last = new State();
         Header head; public string Headline { get { return head.Word; } }
-        Bar bar; Rail rail; Btn[] nav; Page[] pages; Btn repair, suspend, update, tuning, logs, tv; ToolTip tips; int cur; bool hadBlind;
+        Bar bar; Rail rail; Btn[] nav; Page[] pages; Btn repair, suspend, update, tuning, logs, tv, overlay; ToolTip tips; int cur; bool hadBlind;
+        public Action ToggleOverlay; public bool OverlayOn;
         public Page Current { get { return pages[cur]; } }
         public string PageName { get { return Names[cur]; } }
 
@@ -11481,7 +11484,8 @@ namespace RoomfillDash
             nav = new Btn[pages.Length]; for (int i = 0; i < nav.Length; i++) { int n = i; nav[i] = new Btn(titles[i], delegate { Go(Names[n]); }, keys[i].ToString()) { Nav = true, Icon = glyphs[i] }; }
             repair = new Btn("Repair", delegate { Hands.Do("repair"); }, "Puts back whatever is missing. Windows asks for an administrator.  (R)"); suspend = new Btn("Suspend", delegate { Hands.Do(last.C.Suspended ? "resume" : "suspend"); }, "Switches everything off until you resume. Windows asks for an administrator.  (S)"); update = new Btn("Update now", delegate { Hands.Do("update"); }, "Installs the new version at once instead of when nothing plays  (U)"); update.Visible = false;
             tuning = new Btn("Tuning", delegate { Hands.Do("tuning"); }, "Opens tuning.txt  (E)"); logs = new Btn("Logs", delegate { Hands.Do("logs"); }, "Opens the log folder  (G)"); tv = new Btn("Play on the TV", delegate { Hands.Do("output_tv"); }, "Makes the TV the Windows output  (O)"); tv.Visible = false;
-            rail.Controls.AddRange(nav); rail.Controls.AddRange(new Control[] { tv, update, tuning, logs, repair, suspend }); Controls.AddRange(new Control[] { rail, head, bar }); Controls.AddRange(pages);
+            overlay = new Btn("Overlay", delegate { if (ToggleOverlay != null) ToggleOverlay(); }, "Shows the upmixer/surround channel distribution as an opaque overlay  (Y)");
+            rail.Controls.AddRange(nav); rail.Controls.AddRange(new Control[] { tv, update, overlay, tuning, logs, repair, suspend }); Controls.AddRange(new Control[] { rail, head, bar }); Controls.AddRange(pages);
             foreach (Btn b in All(this).OfType<Btn>()) if (b.Hint.Length > 0) tips.SetToolTip(b, b.Hint);
             for (int i = 0; i < pages.Length; i++) { pages[i].Visible = i == cur; nav[i].Put(titles[i], i == cur, true); } ResumeLayout(false); Place2(); Put(last); if (Visible) pages[cur].Front(true);
         }
@@ -11494,7 +11498,7 @@ namespace RoomfillDash
             for (int i = 0; i < nav.Length; i++) nav[i].Bounds = new Rectangle(0, Ui.S(6) + i * Ui.S(36), rw, Ui.S(36));
             int m = Ui.S(10), g = Ui.S(6), bt = Ui.S(Btn.High), half = (rw - 2 * m - g) / 2, y = h - bh - m - bt;
             repair.Bounds = new Rectangle(m, y, half, bt); suspend.Bounds = new Rectangle(rw - m - half, y, half, bt); y -= bt + g; tuning.Bounds = new Rectangle(m, y, half, bt); logs.Bounds = new Rectangle(rw - m - half, y, half, bt);
-            y -= bt + g; update.Bounds = new Rectangle(m, y, rw - 2 * m, bt); y -= bt + g; tv.Bounds = new Rectangle(m, y, rw - 2 * m, bt);
+            y -= bt + g; overlay.Bounds = new Rectangle(m, y, rw - 2 * m, bt); y -= bt + g; update.Bounds = new Rectangle(m, y, rw - 2 * m, bt); y -= bt + g; tv.Bounds = new Rectangle(m, y, rw - 2 * m, bt);
             foreach (var p in pages) p.Bounds = new Rectangle(rw, hh, w - rw, h - hh - bh);
         }
         /// <summary>The least room everything needs, at 96 dpi. A smaller window gets a smaller scale instead of scroll bars.</summary>
@@ -11511,6 +11515,7 @@ namespace RoomfillDash
             if (s.Blind && !hadBlind) Go("ab"); hadBlind = s.Blind;      // started from the phone, perhaps
             head.Put(s); var c = s.C; pages[cur].Put(s);
             repair.Put("Repair", false, !c.Suspended && !s.Blind); suspend.Put(c.Suspended ? "Resume" : "Suspend", c.Suspended, !s.Blind); update.Visible = c.Update.Ready && !s.Blind;
+            overlay.Put("Overlay", OverlayOn, true);
             tv.Visible = !s.Blind && c.Au != null && c.Au.Target != null && c.Au.Target.Active && (c.Au.Default == null || c.Au.Default.Id != c.Au.Target.Id);
             string up = c.Update.Text(c.Installed).T, ver = c.Version.Length > 0 ? "Roomfill " + c.Version : "";
             if (c.Installed.Length > 0 && c.Version.Length > 0 && c.Installed != c.Version) up = "installed is " + c.Installed + ": repair updates it";
@@ -11538,9 +11543,11 @@ namespace RoomfillDash
             int i = Array.IndexOf(keys, k); if (i >= 0) { Go(Names[i]); return true; }
             if (k == Keys.Escape && cur != 0) { Go("status"); return true; }
             if (k == Keys.Space) { Hands.Do("toggle"); return true; }
+            if (k == Keys.Y && ToggleOverlay != null) { ToggleOverlay(); return true; }
             if (k == Keys.R || k == Keys.S || k == Keys.U) { Press(char.ToLowerInvariant((char)k)); return true; }
             return false;
         }
+        public void SetOverlayOn(bool on) { OverlayOn = on; if (overlay != null) overlay.Put("Overlay", on, true); }
         protected override bool ProcessCmdKey(ref Message m, Keys k)
         {
             if ((k & Keys.Modifiers) == 0)
@@ -11598,32 +11605,349 @@ namespace RoomfillDash
         public static Control ActiveControlDeep(this Control c) { return MainForm.All(c).FirstOrDefault(x => x.Focused); }
     }
 
+    // ======================================================================== opaque channel distribution overlay
+    /// <summary>Normalized per-channel surround distribution, safe for both 5.1 and 7.1 and both plugin and Windows peak sources.</summary>
+    public sealed class ChannelDist
+    {
+        public static readonly string[] Order51 = { "FL", "C", "FR", "LFE", "SL", "SR" };
+        public static readonly string[] Order71 = { "FL", "C", "FR", "LFE", "SL", "SR", "BL", "BR" };
+        public bool HasData, FromPlugin, Hidden;
+        public int Channels = 6;
+        public string ModeLabel = "waiting";
+        public Col StatusCol = Col.DarkGray;
+        public float CentreShare, RearShare, Width, Corr;
+        public readonly Dictionary<string, float> Rms = new Dictionary<string, float>();
+        public readonly Dictionary<string, float> Peak = new Dictionary<string, float>();
+        public readonly Dictionary<string, float> Share = new Dictionary<string, float>();
+
+        static float Clean(float v) { return float.IsNaN(v) || float.IsInfinity(v) || v < 0f ? 0f : v; }
+
+        public static ChannelDist From(State s)
+        {
+            var d = new ChannelDist();
+            foreach (string n in Order71) { d.Rms[n] = 0f; d.Peak[n] = 0f; d.Share[n] = 0f; }
+            if (s == null) return d;
+            if (s.Blind) { d.Hidden = true; d.ModeLabel = "blind test"; d.StatusCol = Col.Cyan; return d; }
+
+            var c = s.C; var shm = c.Shm; var au = c.Au;
+            bool live = shm != null && shm.PluginFresh;
+            if (live)
+            {
+                d.FromPlugin = true;
+                d.Channels = shm.Channels == 8 ? 8 : 6;
+                string[] src = d.Channels == 8 ? new[] { "FL", "FR", "C", "LFE", "BL", "BR", "SL", "SR" } : new[] { "FL", "FR", "C", "LFE", "SL", "SR" };
+                for (int i = 0; i < src.Length; i++) { d.Rms[src[i]] = Clean(shm.OutRms[i]); d.Peak[src[i]] = Clean(shm.OutPeak[i]); }
+                d.Corr = float.IsNaN(shm.Corr) || float.IsInfinity(shm.Corr) ? 0f : Math.Max(-1f, Math.Min(1f, shm.Corr));
+                d.Width = Math.Max(0f, Math.Min(1f, 1f - d.Corr));
+                d.CentreShare = Math.Max(0f, Math.Min(1f, Clean(shm.CentreShare)));
+                d.RearShare = Math.Max(0f, Math.Min(1f, Clean(shm.RearShare)));
+                d.HasData = true;
+                string lay = d.Channels == 8 ? "7.1" : "5.1";
+                if (shm.Mode == 1) { d.ModeLabel = lay + " upmix" + (c.Mode == "ai" && shm.SideFresh && shm.SideState == 1 ? " · AI" : " · DSP"); d.StatusCol = Col.Green; }
+                else if (shm.Mode == 2) { d.ModeLabel = "real " + lay; d.StatusCol = Col.Cyan; }
+                else if (shm.Mode == 3) { d.ModeLabel = lay + " idle"; d.StatusCol = Col.DarkGray; }
+                else if (shm.Mode == 4) { d.ModeLabel = "stereo"; d.StatusCol = Col.Yellow; }
+                else { d.ModeLabel = "bypass"; d.StatusCol = Col.Gray; }
+            }
+            else if (au != null && au.TargetPeaks != null && au.TargetPeaks.Length > 0)
+            {
+                d.Channels = au.TargetPeaks.Length >= 8 ? 8 : 6;
+                string[] src = { "FL", "FR", "C", "LFE", "SL", "SR", "BL", "BR" };
+                for (int i = 0; i < Math.Min(src.Length, au.TargetPeaks.Length); i++) { float v = Clean(au.TargetPeaks[i]); d.Rms[src[i]] = v; d.Peak[src[i]] = v; }
+                d.HasData = true;
+                d.ModeLabel = c.Mode == "off" ? "stereo (win)" : (d.Channels == 8 ? "7.1 (win)" : "5.1 (win)");
+                d.StatusCol = c.Mode == "off" ? Col.Cyan : Col.Gray;
+            }
+            else
+            {
+                d.ModeLabel = c.Mode == "off" ? "stereo" : "waiting";
+                d.StatusCol = Col.DarkGray;
+            }
+
+            if (d.HasData)
+            {
+                double total = 0;
+                string[] names = d.Channels == 8 ? Order71 : Order51;
+                foreach (string n in names) { double v = d.Rms[n]; total += v * v; }
+                if (total > 1e-12)
+                {
+                    foreach (string n in names) { double v = d.Rms[n]; d.Share[n] = (float)(v * v / total); }
+                    if (!d.FromPlugin)
+                    {
+                        d.CentreShare = d.Share["C"];
+                        d.RearShare = d.Channels == 8 ? d.Share["SL"] + d.Share["SR"] + d.Share["BL"] + d.Share["BR"] : d.Share["SL"] + d.Share["SR"];
+                    }
+                }
+            }
+            return d;
+        }
+    }
+
+    /// <summary>Compact, always-on-top, opaque floating overlay showing live upmixer/surround channel distribution.</summary>
+    public sealed class OverlayForm : Form
+    {
+        readonly bool test; readonly ContextMenuStrip ctx = new ContextMenuStrip();
+        State state = new State(); ChannelDist dist = new ChannelDist();
+        int dpi; bool dark, dragging; Point dragStart;
+        public Action OpenMain = delegate { }, HideSelf = delegate { };
+
+        public OverlayForm(int testDpi = 0, bool testDark = false)
+        {
+            test = testDpi > 0;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = !test;
+            Opacity = 1.0;
+            Text = "Roomfill Overlay";
+            dpi = test ? testDpi : 96;
+            dark = test ? testDark : Theme.WindowsIsDark();
+            ApplyScale();
+            if (test) Location = new Point(-20000, -20000);
+            else Place();
+            ctx.Opening += delegate(object o, CancelEventArgs a)
+            {
+                Menus.Dress(ctx);
+                foreach (var i in ctx.Items.Cast<ToolStripItem>().ToList()) { ctx.Items.Remove(i); i.Dispose(); }
+                ctx.Items.Add(Menus.Item("Open Roomfill", delegate { OpenMain(); }));
+                ctx.Items.Add(Menus.Item("Hide overlay", delegate { HideSelf(); }));
+                a.Cancel = false;
+            };
+            ContextMenuStrip = ctx;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        void ApplyScale()
+        {
+            float k = dpi / 96f;
+            ClientSize = new Size((int)Math.Round(250 * k), (int)Math.Round(206 * k));
+        }
+
+        int S(double n) { return (int)Math.Round(n * dpi / 96f); }
+
+        public void Put(State s)
+        {
+            state = s ?? new State();
+            dist = ChannelDist.From(state);
+            Invalidate();
+        }
+
+        void Place()
+        {
+            string raw = Prefs.Get("OverlayPos");
+            if (raw.Length > 0)
+            {
+                string[] parts = raw.Split(','); int x, y;
+                if (parts.Length == 2 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out x) && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out y))
+                {
+                    var r = new Rectangle(x, y, Width, Height);
+                    if (Screen.AllScreens.Any(sc => { var hit = Rectangle.Intersect(sc.WorkingArea, r); return hit.Width > 40 && hit.Height > 40; })) { Location = new Point(x, y); return; }
+                }
+            }
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(wa.Right - Width - S(16), wa.Top + S(16));
+        }
+
+        public void Remember()
+        {
+            if (test) return;
+            Prefs.Set("OverlayPos", Location.X.ToString(CultureInfo.InvariantCulture) + "," + Location.Y.ToString(CultureInfo.InvariantCulture));
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { dragging = true; dragStart = e.Location; }
+            base.OnMouseDown(e);
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (dragging) Location = new Point(Location.X + e.X - dragStart.X, Location.Y + e.Y - dragStart.Y);
+            base.OnMouseMove(e);
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (dragging) { dragging = false; Remember(); }
+            base.OnMouseUp(e);
+        }
+        protected override void OnDoubleClick(EventArgs e) { OpenMain(); base.OnDoubleClick(e); }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x02E0 && !test)
+            {
+                int d = (int)(m.WParam.ToInt64() & 0xFFFF);
+                if (d >= 96 && d != dpi) { dpi = d; ApplyScale(); Invalidate(); }
+                return;
+            }
+            base.WndProc(ref m);
+            if (m.Msg == 0x001A && !test && Theme.WindowsIsDark() != dark) { dark = !dark; Invalidate(); }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) ctx.Dispose();
+            base.Dispose(disposing);
+        }
+
+        static double DbNorm(float a)
+        {
+            if (!(a > 1e-6f)) return 0;
+            double db = 20.0 * Math.Log10(a);
+            return Math.Max(0, Math.Min(1, (db + 54.0) / 54.0));
+        }
+
+        static Color NodeFill(Theme t, float rms, bool rear)
+        {
+            double n = DbNorm(rms);
+            if (n < 0.04) return t.Track;
+            if (n > 0.89) return t.Bad;
+            if (n > 0.67) return t.Warn;
+            return rear ? t.Accent : t.Good;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            var t = Theme.Make(dark);
+            g.Clear(t.Card);
+            using (var pen = new Pen(t.Line)) g.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+
+            float k = dpi / 96f;
+            using (var fTitle = new Font("Segoe UI Semibold", 11.5f * k, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fLabel = new Font("Segoe UI Semibold", 10.5f * k, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fSmall = new Font("Segoe UI", 10f * k, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                int p = S(8), headH = S(22), footH = S(30);
+                // Header bar
+                using (var br = new SolidBrush(t.Rail)) g.FillRectangle(br, 1, 1, ClientSize.Width - 2, headH);
+                using (var pen = new Pen(t.Line)) g.DrawLine(pen, 1, headH + 1, ClientSize.Width - 2, headH + 1);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                int dot = S(7);
+                using (var br = new SolidBrush(t.Of(dist.StatusCol))) g.FillEllipse(br, p, (headH - dot) / 2 + 1, dot, dot);
+                TextRenderer.DrawText(g, dist.ModeLabel, fTitle, new Rectangle(p + dot + S(6), 1, ClientSize.Width - 2 * p - dot - S(6), headH), t.Text, TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+
+                var map = new Rectangle(p, headH + S(6), ClientSize.Width - 2 * p, ClientSize.Height - headH - footH - S(10));
+                if (dist.Hidden)
+                {
+                    TextRenderer.DrawText(g, "hidden (blind test)", fTitle, map, t.Dim, TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    return;
+                }
+                if (!dist.HasData)
+                {
+                    TextRenderer.DrawText(g, "waiting for sound", fTitle, map, t.Dim, TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    return;
+                }
+
+                // Listener dot
+                int ly = map.Top + (int)(map.Height * 0.62), lx = map.Left + map.Width / 2, ld = S(10);
+                using (var br = new SolidBrush(t.Dim)) g.FillEllipse(br, lx - ld / 2, ly - ld / 2, ld, ld);
+
+                // Speaker boxes positioned around listener
+                int bw = S(56), bh = S(30);
+                Action<string, double, double, bool> spk = delegate(string name, double nx, double ny, bool rear)
+                {
+                    int x = map.Left + (int)Math.Round(nx * (map.Width - bw));
+                    int y = map.Top + (int)Math.Round(ny * (map.Height - bh));
+                    var r = new Rectangle(x, y, bw, bh);
+                    float rms = dist.Rms[name], peak = dist.Peak[name], sh = dist.Share[name];
+                    using (var br = new SolidBrush(t.Bg)) g.FillRectangle(br, r);
+                    int barH = S(5);
+                    var barR = new Rectangle(r.X + 2, r.Bottom - barH - 2, r.Width - 4, barH);
+                    using (var br = new SolidBrush(t.Track)) g.FillRectangle(br, barR);
+                    double fill = DbNorm(rms);
+                    if (fill > 0) using (var br = new SolidBrush(NodeFill(t, rms, rear))) g.FillRectangle(br, barR.X, barR.Y, (int)Math.Round(barR.Width * fill), barR.Height);
+                    double pk = DbNorm(peak);
+                    if (pk > 0.04) using (var br = new SolidBrush(pk > 0.89 ? t.Bad : pk > 0.67 ? t.Warn : t.Text)) g.FillRectangle(br, barR.X + Math.Min((int)Math.Round(pk * barR.Width), barR.Width - 2), barR.Y, 2, barR.Height);
+                    using (var pen = new Pen(fill > 0.04 ? NodeFill(t, rms, rear) : t.Line)) g.DrawRectangle(pen, r.X, r.Y, r.Width - 1, r.Height - 1);
+                    string shortName = name == "LFE" ? "SUB" : name;
+                    string pct = sh >= 0.005f ? ((int)Math.Round(100f * sh)).ToString(CultureInfo.InvariantCulture) + "%" : "0%";
+                    var topR = new Rectangle(r.X + 3, r.Y + 2, r.Width / 2 - 2, r.Height - barH - 4);
+                    var pctR = new Rectangle(r.X + r.Width / 2 - 1, r.Y + 2, r.Width / 2 - 2, r.Height - barH - 4);
+                    TextRenderer.DrawText(g, shortName, fLabel, topR, fill > 0.04 ? t.Text : t.Faint, TextFormatFlags.NoPrefix | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                    TextRenderer.DrawText(g, pct, fSmall, pctR, fill > 0.04 ? t.Dim : t.Faint, TextFormatFlags.NoPrefix | TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+                };
+
+                spk("FL", 0.0, 0.02, false);
+                spk("C", 0.5, 0.0, false);
+                spk("FR", 1.0, 0.02, false);
+                spk("LFE", 0.5, 0.30, false);
+                if (dist.Channels == 8)
+                {
+                    spk("SL", 0.0, 0.56, true);
+                    spk("SR", 1.0, 0.56, true);
+                    spk("BL", 0.16, 1.0, true);
+                    spk("BR", 0.84, 1.0, true);
+                }
+                else
+                {
+                    spk("SL", 0.0, 0.96, true);
+                    spk("SR", 1.0, 0.96, true);
+                }
+
+                // Footer summary + stacked distribution bar (C / F / R)
+                int fy = ClientSize.Height - footH;
+                using (var pen = new Pen(t.Line)) g.DrawLine(pen, 1, fy, ClientSize.Width - 2, fy);
+                double cSh = dist.Share["C"], rSh = dist.Channels == 8 ? dist.Share["SL"] + dist.Share["SR"] + dist.Share["BL"] + dist.Share["BR"] : dist.Share["SL"] + dist.Share["SR"];
+                double fSh = Math.Max(0, 1.0 - cSh - rSh);
+                int sbarX = p, sbarY = fy + S(5), sbarW = ClientSize.Width - 2 * p, sbarH = S(5);
+                using (var br = new SolidBrush(t.Track)) g.FillRectangle(br, sbarX, sbarY, sbarW, sbarH);
+                int cw = (int)Math.Round(sbarW * Math.Max(0, Math.Min(1, cSh)));
+                int fw = (int)Math.Round(sbarW * Math.Max(0, Math.Min(1, fSh)));
+                int rw = Math.Max(0, sbarW - cw - fw);
+                if (cw > 0) using (var br = new SolidBrush(t.Good)) g.FillRectangle(br, sbarX, sbarY, cw, sbarH);
+                if (fw > 0) using (var br = new SolidBrush(t.Dim)) g.FillRectangle(br, sbarX + cw, sbarY, fw, sbarH);
+                if (rw > 0 && rSh > 0.005) using (var br = new SolidBrush(t.Accent)) g.FillRectangle(br, sbarX + cw + fw, sbarY, rw, sbarH);
+
+                string summary = dist.FromPlugin
+                    ? string.Format(CultureInfo.InvariantCulture, "C {0:0}%   R {1:0}%   W {2:0}%", 100f * dist.CentreShare, 100f * dist.RearShare, 100f * dist.Width)
+                    : string.Format(CultureInfo.InvariantCulture, "C {0:0}%   F {1:0}%   R {2:0}%", 100.0 * cSh, 100.0 * fSh, 100.0 * rSh);
+                TextRenderer.DrawText(g, summary, fSmall, new Rectangle(p, fy + S(11), ClientSize.Width - 2 * p, S(16)), t.Dim, TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            }
+        }
+    }
+
     // ======================================================================== the icon in the notification area
     public sealed class TrayApp : ApplicationContext
     {
-        readonly Engine engine; readonly SingleInstance one; readonly NotifyIcon icon = new NotifyIcon(); readonly ContextMenuStrip menu = new ContextMenuStrip(); readonly MainForm form; readonly SynchronizationContext ui;
+        readonly Engine engine; readonly SingleInstance one; readonly NotifyIcon icon = new NotifyIcon(); readonly ContextMenuStrip menu = new ContextMenuStrip(); readonly MainForm form; readonly OverlayForm overlay; readonly SynchronizationContext ui;
         State last = new State(); State next; string shown = ""; bool leaving;
         /// <summary>A newer program is in this one's place: start it when this one has ended.</summary>
         public bool Restart; public bool WindowOpen, WebOn;
 
-        public TrayApp(Engine e, SingleInstance s, bool hidden)
+        public TrayApp(Engine e, SingleInstance s, bool hidden, bool startOverlay = false)
         {
             engine = e; one = s; ui = SynchronizationContext.Current; form = new MainForm(e); engine.Window = form.Handle;
-            Menus.Fill(menu.Items, last, engine.Do, Open, Exit); menu.ShowItemToolTips = true;
-            menu.Opening += delegate(object o, CancelEventArgs a) { Menus.Dress(menu); foreach (var i in menu.Items.Cast<ToolStripItem>().ToList()) { menu.Items.Remove(i); i.Dispose(); } Menus.Fill(menu.Items, last, engine.Do, Open, Exit); a.Cancel = false; };
+            overlay = new OverlayForm { OpenMain = delegate { Open(""); }, HideSelf = delegate { SetOverlay(false); } };
+            form.ToggleOverlay = delegate { SetOverlay(!overlay.Visible); };
+            Menus.Fill(menu.Items, last, engine.Do, Open, Exit, overlay.Visible, delegate { SetOverlay(!overlay.Visible); }); menu.ShowItemToolTips = true;
+            menu.Opening += delegate(object o, CancelEventArgs a) { Menus.Dress(menu); foreach (var i in menu.Items.Cast<ToolStripItem>().ToList()) { menu.Items.Remove(i); i.Dispose(); } Menus.Fill(menu.Items, last, engine.Do, Open, Exit, overlay.Visible, delegate { SetOverlay(!overlay.Visible); }); a.Cancel = false; };
             icon.ContextMenuStrip = menu; icon.MouseClick += delegate(object o, MouseEventArgs a) { if (a.Button == MouseButtons.Left) Open(""); }; icon.BalloonTipClicked += delegate { Open(""); };
             Show(last); icon.Visible = true;
             form.FormClosing += Closing; form.VisibleChanged += delegate { Watch(); }; form.Resize += delegate { Watch(); };
+            overlay.VisibleChanged += delegate { Watch(); };
             engine.Updated += delegate(State x) { if (Interlocked.Exchange(ref next, x) == null) ui.Post(delegate { var n = Interlocked.Exchange(ref next, null); if (n != null && !leaving) Show(n); }, null); };
             engine.Replaced += delegate { ui.Post(delegate { if (!leaving) { Restart = true; Exit(); } }, null); };
             one.Asked += delegate { ui.Post(delegate { if (!leaving) Open(""); }, null); };
-            SystemEvents.SessionEnding += Ending; engine.Start(); if (!hidden) Open("");
+            SystemEvents.SessionEnding += Ending; engine.Start();
+            if (startOverlay || Prefs.Get("Overlay") == "1") SetOverlay(true);
+            if (!hidden) Open("");
         }
-        void Watch() { if (!leaving) engine.Watching = form.Visible && form.WindowState != FormWindowState.Minimized; }
+        void Watch() { if (!leaving) engine.Watching = (form.Visible && form.WindowState != FormWindowState.Minimized) || overlay.Visible; }
+        void SetOverlay(bool on)
+        {
+            Prefs.Set("Overlay", on ? "1" : "0");
+            form.SetOverlayOn(on);
+            if (on) { overlay.Put(last); if (!overlay.Visible) overlay.Show(); }
+            else { overlay.Remember(); if (overlay.Visible) overlay.Hide(); }
+            Watch();
+        }
 
         void Show(State s)
         {
-            last = s; if (form.Visible) form.Put(s);
+            last = s; if (form.Visible) form.Put(s); if (overlay.Visible) overlay.Put(s);
             var k = s.D.Stages.Count == 0 && !s.Blind && !s.C.Suspended ? new Look { Lit = "", C = Col.Gray, Middle = Col.Gray } : RoomIcon.For(s); int size = SystemInformation.SmallIconSize.Width; string key = k.Key + "@" + size;
             if (key != shown) { shown = key; var old = icon.Icon; icon.Icon = RoomIcon.Tray(size, k); if (old != null) old.Dispose(); }
             char c; string l, t = "Roomfill: " + Ui.Split(s.D.Head.Length > 0 ? s.D.Head : "starting", out c, out l); if (t.Length > 63) t = t.Substring(0, 60).TrimEnd() + "..."; if (icon.Text != t) icon.Text = t;
@@ -11647,9 +11971,9 @@ namespace RoomfillDash
 
         void Exit()
         {
-            if (leaving) return; WindowOpen = form.Visible; WebOn = engine.WebRunning; leaving = true; form.Remember(); form.Hide();
+            if (leaving) return; WindowOpen = form.Visible; WebOn = engine.WebRunning; leaving = true; form.Remember(); form.Hide(); overlay.Remember(); overlay.Hide();
             engine.Dispose();      // waits until a running test has put the mode back
-            SystemEvents.SessionEnding -= Ending; icon.Visible = false; icon.Dispose(); menu.Dispose(); form.Dispose(); ExitThread();
+            SystemEvents.SessionEnding -= Ending; icon.Visible = false; icon.Dispose(); menu.Dispose(); overlay.Dispose(); form.Dispose(); ExitThread();
         }
     }
 
@@ -11693,7 +12017,7 @@ namespace RoomfillDash
             {
                 if (!one.Take()) return 0;
                 SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-                using (var app = new TrayApp(new Engine(script, version, on.Contains("--companion"), port), one, on.Contains("--tray"))) { Application.Run(app); restart = app.Restart; open = app.WindowOpen; web = app.WebOn; }
+                using (var app = new TrayApp(new Engine(script, version, on.Contains("--companion"), port), one, on.Contains("--tray"), on.Contains("--overlay"))) { Application.Run(app); restart = app.Restart; open = app.WindowOpen; web = app.WebOn; }
             }
             if (restart) try { using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--script \"" + script + "\"" + (web ? " --companion" : "") + (open ? "" : " --tray")) { UseShellExecute = false })) { } } catch (Exception e) { Install.Log("restart: " + e.Message); }
             return 0;
@@ -12005,6 +12329,44 @@ namespace RoomfillDash
             using (var ms = new MemoryStream()) { RoomIcon.Write(ms); ms.Position = 0; using (var i = new Icon(ms, 32, 32)) check(i.Width == 32 && ms.Length > 2000 && ms.Length < 60000, "program icon", i.Width + " px, " + ms.Length + " bytes"); }
             char key; string label, text = Ui.Split("HALTED   the TV output is not hooked into the audio engine.  [R] repair", out key, out label); check(key == 'r' && label == "Repair" && text == "HALTED the TV output is not hooked into the audio engine.", "a headline's advice becomes a button", key + "/" + label + "/" + text);
             text = Ui.Split("AI PAUSED: the PC is busy.", out key, out label); check(key == '\0' && label == "" && text == "AI PAUSED: the PC is busy.", "one without advice stays as it is", text);
+            // opaque channel distribution overlay
+            bool yHit = false;
+            using (var f = new MainForm(null, 96, false)) { f.ToggleOverlay = delegate { yHit = true; }; f.ClientSize = new Size(1140, 850); f.Show(); f.Key(Keys.Y); check(yHit, "window: Y toggles the overlay", ""); }
+            int ovHit = 0;
+            using (var m = new ContextMenuStrip())
+            {
+                Menus.Fill(m.Items, up, log.Add, delegate { }, delegate { }, true, delegate { ovHit++; });
+                var ovItem = m.Items.OfType<ToolStripMenuItem>().FirstOrDefault(x => x.Text == "Channel overlay");
+                if (ovItem != null) ovItem.PerformClick();
+                check(ovItem != null && ovItem.Checked && ovHit == 1, "tray menu: Channel overlay toggles and shows tick", "");
+                m.Items.Clear(); Menus.Fill(m.Items, blind, log.Add, delegate { }, delegate { }, true, delegate { ovHit++; });
+                check(!m.Items.OfType<ToolStripMenuItem>().Any(x => x.Text == "Channel overlay"), "tray menu: hides Channel overlay during a blind test", "");
+            }
+            var d51 = ChannelDist.From(up);
+            double sum51 = ChannelDist.Order51.Sum(n => (double)d51.Share[n]);
+            check(d51.HasData && d51.FromPlugin && d51.Channels == 6 && Math.Abs(sum51 - 1.0) < 0.01 && d51.ModeLabel.Contains("5.1 upmix"), "overlay: 5.1 plugin distribution sums to 100%", Ui.N("{0:0.000} {1}", sum51, d51.ModeLabel));
+            var st71 = Make(cases.First(t => t.N == "7.1 output"));
+            st71.C.Shm.OutRms = new float[] { .1f, .1f, .1f, 0f, .5f, .5f, .2f, .2f }; // BL/BR (4,5) > SL/SR (6,7)
+            var d71 = ChannelDist.From(st71);
+            check(d71.Channels == 8 && d71.Rms["BL"] > d71.Rms["SL"], "overlay: 7.1 plugin order maps BL/BR and SL/SR accurately", Ui.N("BL={0:0.00} SL={1:0.00}", d71.Rms["BL"], d71.Rms["SL"]));
+            var stWin = Make(cases.First(t => t.N == "upmixing with AI"));
+            stWin.C.Shm = null;
+            stWin.C.Au = new Snap { TargetPeaks = new float[] { .1f, .1f, .2f, 0f, .4f, .4f, .15f, .15f } }; // Win order: SL/SR (4,5) > BL/BR (6,7)
+            var dWin = ChannelDist.From(stWin);
+            check(dWin.HasData && !dWin.FromPlugin && dWin.Channels == 8 && dWin.Rms["SL"] > dWin.Rms["BL"], "overlay: Windows peak fallback maps SL/SR and BL/BR accurately", Ui.N("SL={0:0.00} BL={1:0.00}", dWin.Rms["SL"], dWin.Rms["BL"]));
+            var dBlind = ChannelDist.From(blind);
+            check(dBlind.Hidden && !dBlind.HasData && ChannelDist.Order71.All(n => dBlind.Share[n] == 0f), "overlay: hides distribution during a blind test", "");
+            bool ovPaintOk = true;
+            foreach (var ovCfg in new[] { new { Dpi = 96, Dark = true }, new { Dpi = 144, Dark = false } })
+            {
+                using (var ov = new OverlayForm(ovCfg.Dpi, ovCfg.Dark))
+                {
+                    if (ov.Opacity != 1.0) ovPaintOk = false;
+                    ov.Show();
+                    foreach (var st in new[] { up, st71, stWin, blind }) { ov.Put(st); using (var b = new Bitmap(ov.ClientSize.Width, ov.ClientSize.Height)) ov.DrawToBitmap(b, new Rectangle(Point.Empty, b.Size)); }
+                }
+            }
+            check(ovPaintOk, "overlay: renders opaque (Opacity=1.0) in dark and light themes", "");
             return fail;
         }
 

@@ -175,7 +175,7 @@ Measured on an i5-2400 with a GT 1030:
 src/plugin/      roomfill.cpp (+ minimal VST2 ABI, shared-memory layout), test_host.cpp, build.cmd (VS 2022 Build Tools)
 src/sidecar/     roomfill_ai.py   (--offline, --scene, --bench, --selftest)
 src/keeper/      Keeper.cs        (--status, --once, --unhook)
-src/dash/        App.cs           the window, the icon and its menu, start-up (--tray, --once, --selftest [--only=...], --shots folder)
+src/dash/        App.cs           the window, the opaque channel overlay, the icon and its menu, start-up (--tray, --overlay, --once, --selftest [--only=...], --shots folder)
                  Pages.cs, Ui.cs  the six pages; colours, buttons, cards and the icon's drawing
                  Engine.cs        what the window asks for: looks 4 times a second, runs the commands
                  Dash.cs          readings and diagnosis: shared memory, Core Audio, keeper, the headline
